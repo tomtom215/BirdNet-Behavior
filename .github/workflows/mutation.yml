@@ -163,7 +163,7 @@ jobs:
           toolchain: stable
           components: clippy, rustfmt, rust-src
       - name: Install cargo-mutants
-        uses: taiki-e/install-action@c509219cf42fba86913069efd0ade2458c59337b # v2.90.1
+        uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2.90.11
         with:
           tool: cargo-mutants@27.1.0
       # By hash, not only by version: `pyyaml==6.0.3` would install whatever file
@@ -725,7 +725,7 @@ jobs:
             ${{ runner.os }}-mutants-registry-v1-
 
       - name: Install cargo-mutants
-        uses: taiki-e/install-action@c509219cf42fba86913069efd0ade2458c59337b # v2.90.1
+        uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2.90.11
         with:
           tool: cargo-mutants@27.1.0
 
