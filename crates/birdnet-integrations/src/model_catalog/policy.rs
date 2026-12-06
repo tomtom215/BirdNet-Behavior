@@ -55,8 +55,33 @@ const DEFAULT_WAITS: [Duration; 2] = [Duration::from_secs(30), Duration::from_se
 /// failed attempt is lines in the journal.
 const DEFAULT_REPAIR_INTERVAL: Duration = Duration::from_secs(60 * 60);
 
+/// Strip userinfo (`user:pass@`) and query string (`?token=...`) from a URL
+/// before logging or formatting it in errors (`MDL-22`).
+#[must_use]
+pub fn redact_url(raw: &str) -> String {
+    if let Ok(mut parsed) = reqwest::Url::parse(raw) {
+        if !parsed.username().is_empty() || parsed.password().is_some() {
+            let _ = parsed.set_username("***");
+            let _ = parsed.set_password(None);
+        }
+        if parsed.query().is_some() {
+            parsed.set_query(None);
+        }
+        parsed.into()
+    } else {
+        // Fallback for non-URL strings: drop query and mask credentials before '@'.
+        let no_query = raw.split('?').next().unwrap_or(raw);
+        if let Some((scheme_user, rest)) = no_query.split_once('@')
+            && let Some((scheme, _)) = scheme_user.split_once("://")
+        {
+            return format!("{scheme}://***@{rest}");
+        }
+        no_query.to_string()
+    }
+}
+
 /// The network side of an install: timeouts, retries and an operator's mirror.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct FetchPolicy {
     /// How long opening a connection may take.
     pub connect_timeout: Duration,
@@ -75,6 +100,19 @@ pub struct FetchPolicy {
     /// How often a running station looks at its model files again, and tries
     /// once more to fetch one that is still unavailable (MDL-10).
     pub repair_interval: Duration,
+}
+
+impl std::fmt::Debug for FetchPolicy {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("FetchPolicy")
+            .field("connect_timeout", &self.connect_timeout)
+            .field("stall_timeout", &self.stall_timeout)
+            .field("retry_waits", &self.retry_waits)
+            .field("mirror", &self.mirror.as_deref().map(redact_url))
+            .field("mirror_only", &self.mirror_only)
+            .field("repair_interval", &self.repair_interval)
+            .finish()
+    }
 }
 
 impl Default for FetchPolicy {
@@ -264,5 +302,22 @@ mod tests {
         assert!(p.origins_for("m.onnx", &["https://a/x"]).is_empty());
         assert!(FetchPolicy::default().can_fetch());
         assert!(p.one_round().retry_waits.is_empty());
+    }
+
+    #[test]
+    fn mirror_credentials_are_redacted_in_debug_and_urls() {
+        let secret_url = "https://alice:top-secret-pw@mirror.lan:8443/models/m.onnx?token=xyz99";
+        let redacted = redact_url(secret_url);
+        assert!(!redacted.contains("top-secret-pw"), "{redacted}");
+        assert!(!redacted.contains("xyz99"), "{redacted}");
+        assert!(
+            redacted.contains("mirror.lan:8443/models/m.onnx"),
+            "{redacted}"
+        );
+
+        let p = with(&[(MIRROR_ENV, secret_url)]);
+        let dbg = format!("{p:?}");
+        assert!(!dbg.contains("top-secret-pw"), "{dbg}");
+        assert!(!dbg.contains("xyz99"), "{dbg}");
     }
 }

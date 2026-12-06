@@ -114,7 +114,7 @@ SERVICE_WAS_RUNNING=0
 # ---------------------------------------------------------------------------
 CLASSIFIER_V24="birdnet-v24"
 CLASSIFIER_V3="birdnet-v3"
-DEFAULT_CLASSIFIER="${CLASSIFIER_V24}"
+DEFAULT_CLASSIFIER="${CLASSIFIER_V3}"
 
 # What the operator asked for (--classifier, else BIRDNET_CLASSIFIER); empty
 # means "no preference". resolve_classifier turns it, together with whatever
@@ -132,23 +132,20 @@ V24_MODEL_FILE="birdnet-v24.onnx"
 V24_LABELS_FILE="birdnet-v24_labels.txt"
 V24_RANGE_FILE="birdnet-v24-range-v2.onnx"
 
-# BirdNET+ V3.0 preview (opt-in; what every install before V2.4 became the
-# default runs): FP32 ONNX (~541 MB) + labels, and the BirdNET geomodel V3.0.2
-# (~14 MB) + its own labels, which score a different species list (12 012
-# against 11 560) and are matched to the classifier's by name.
+# BirdNET+ V3.0.1 Global 12K (the default for new installs): FP16 ONNX (~174 MB,
+# Apache-2.0, 3.0 s windows at 32 kHz) + labels, and BirdNET+ Geomodel V4.0
+# (~19 MB, Apache-2.0, 17 612 species joined deterministically by birdnet_id).
 V3_MODEL_ID="birdnet-v3"
 V3_GEOMODEL_ID="birdnet-v3-geomodel"
 V3_MODEL_FILE="birdnet-v3.onnx"
 V3_LABELS_FILE="birdnet-v3_labels.csv"
 GEOMODEL_FILE="birdnet-v3-geomodel.onnx"
 GEOMODEL_LABELS_FILE="birdnet-v3-geomodel_labels.txt"
-# The names this installer gave those four files before the binary installed
-# them (the publishers' own names). A station's config may name them; the
-# update moves it onto the names above once the binary has adopted the files.
-V3_LEGACY_MODEL_FILE="BirdNET+_V3.0-preview3_Global_11K_FP32.onnx"
-V3_LEGACY_LABELS_FILE="BirdNET+_V3.0-preview3_Global_11K_Labels.csv"
-GEOMODEL_LEGACY_FILE="BirdNET+_Geomodel_V3.0.2_Global_12K_FP32.onnx"
-GEOMODEL_LEGACY_LABELS_FILE="BirdNET+_Geomodel_V3.0.2_Global_12K_Labels.txt"
+# Upstream filenames adopted in place by `--install-model` when already present.
+V3_LEGACY_MODEL_FILE="BirdNET+_V3.0_Global_12K_FP16.onnx"
+V3_LEGACY_LABELS_FILE="BirdNET+_V3.0_Global_12K_Labels.csv"
+GEOMODEL_LEGACY_FILE="BirdNET+_Geomodel_V4.0_Global_17K_FP16.onnx"
+GEOMODEL_LEGACY_LABELS_FILE="BirdNET+_Geomodel_V4.0_Global_17K_Labels.txt"
 
 # ---------------------------------------------------------------------------
 # When the classifier cannot be installed (OOB-20; decision 7 of 2026-11-25).

@@ -227,7 +227,7 @@ PLIST
     echo "     System Settings → Privacy & Security → Microphone."
     echo "  4. Open http://localhost:8502"
     echo "     The classifier's files are in ${MAC_DATA_DIR}/models; MODEL_PATH in the config names them."
-    echo "     New installs take --classifier birdnet-v24 (default) or birdnet-v3; an existing config is kept."
+    echo "     New installs take --classifier birdnet-v3 (default) or birdnet-v24; an existing config is kept."
     echo "  Uninstall any time with:  ./uninstall.sh   (or --purge to remove data too)"
 }
 

@@ -228,13 +228,50 @@ pub const SOUND_CLASSES: &[&str] = &[
     "Zipper_(clothing)",
 ];
 
+/// Additional non-animal sound class names shipped in downloaded
+/// `BirdNET+ V3.0.1` label CSVs that are not present in the bundled V2.4 or
+/// Perch v2 label files. Kept separate from [`SOUND_CLASSES`] so the bundled
+/// label parity test remains exact, while [`is_sound_class`] and
+/// [`is_sound_label`] still catch them even without `taxon_group` metadata.
+const V3_SOUND_CLASSES: &[&str] = &[
+    "Boat",
+    "Chainsaw",
+    "Motor vehicle",
+    "Power tool",
+    "Vehicle horn",
+];
+
+/// Whether a taxonomic group / class column names a non-animal sound category
+/// (`BirdNET+ V3.0.1` labels use `Anthropogenic`, `Geophony`, and `Music`).
+#[must_use]
+pub fn is_non_animal_taxon_group(class: Option<&str>) -> bool {
+    class.is_some_and(|c| {
+        let c = c.trim();
+        c.eq_ignore_ascii_case("Anthropogenic")
+            || c.eq_ignore_ascii_case("Geophony")
+            || c.eq_ignore_ascii_case("Music")
+    })
+}
+
 /// Whether a label names a sound or a person rather than a taxon: one of
-/// [`SOUND_CLASSES`], or a human class ([`names_a_human`]).
+/// [`SOUND_CLASSES`], a `BirdNET+ V3.0.1` sound class, or a human class
+/// ([`names_a_human`]).
 #[must_use]
 pub fn is_sound_class(scientific_name: &str, common_name: &str) -> bool {
     let sci = scientific_name.trim();
     names_a_human(sci, common_name)
         || SOUND_CLASSES
             .iter()
+            .chain(V3_SOUND_CLASSES.iter())
             .any(|class| class.eq_ignore_ascii_case(sci))
+}
+
+/// Like [`is_sound_class`], also checking the label's `class` / `taxon_group`.
+///
+/// Ensures `BirdNET+ V3.0.1`'s `Anthropogenic`, `Geophony`, and `Music` entries
+/// are excluded even if new sound names are added in future releases.
+#[must_use]
+pub fn is_sound_label(label: &crate::inference::labels::SpeciesLabel) -> bool {
+    is_non_animal_taxon_group(label.class.as_deref())
+        || is_sound_class(&label.scientific_name, &label.common_name)
 }

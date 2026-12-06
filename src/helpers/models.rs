@@ -1340,8 +1340,8 @@ mod tests {
         for (id, licence) in [
             ("birdnet-v24", "CC BY-NC-SA 4.0"),
             ("birdnet-v24-range-v2", "CC BY-NC-SA 4.0"),
-            ("birdnet-v3", "CC BY-SA 4.0"),
-            ("birdnet-v3-geomodel", "CC BY-SA 4.0, with prohibited uses"),
+            ("birdnet-v3", "Apache-2.0"),
+            ("birdnet-v3-geomodel", "Apache-2.0"),
             ("perch-v2", "Apache-2.0"),
         ] {
             let block = listed(id);
@@ -1366,13 +1366,16 @@ mod tests {
             "{}",
             listed("perch-v2")
         );
-        for id in ["birdnet-v24", "birdnet-v3"] {
-            assert!(
-                listed(id).contains("    taxonomy: not recorded"),
-                "{id}: {}",
-                listed(id)
-            );
-        }
+        assert!(
+            listed("birdnet-v3").contains("    taxonomy: BirdNET+ Taxonomy v0.5-Nov2026"),
+            "{}",
+            listed("birdnet-v3")
+        );
+        assert!(
+            listed("birdnet-v24").contains("    taxonomy: not recorded"),
+            "{}",
+            listed("birdnet-v24")
+        );
         assert!(!listed("birdnet-v24-range-v2").contains("taxonomy:"));
         assert!(!listed("birdnet-v3-geomodel").contains("taxonomy:"));
     }
@@ -1381,14 +1384,19 @@ mod tests {
     /// labels' too, and which classifier a filter belongs to.
     #[test]
     fn the_listing_shows_every_origin_in_order() {
+        let v24 = listed("birdnet-v24");
+        let release = v24
+            .find("releases/download/models-v2.4/birdnet-v24.onnx")
+            .unwrap_or_else(|| panic!("no release origin:\n{v24}"));
+        let hf = v24
+            .find("huggingface.co/tphakala/BirdNET-v2.4/resolve/")
+            .unwrap_or_else(|| panic!("no HuggingFace origin:\n{v24}"));
+        assert!(release < hf, "{v24}");
         let v3 = listed("birdnet-v3");
-        let release = v3
-            .find("releases/download/models-v3.0-preview3/BirdNET%2B_V3.0-preview3_Global_11K_FP32")
-            .unwrap_or_else(|| panic!("no release origin:\n{v3}"));
-        let zenodo = v3
-            .find("zenodo.org/api/records/18247420/files/BirdNET+_V3.0-preview3_Global_11K_FP32")
-            .unwrap_or_else(|| panic!("no Zenodo origin:\n{v3}"));
-        assert!(release < zenodo, "{v3}");
+        assert!(
+            v3.contains("zenodo.org/api/records/24362980/files/BirdNET+_V3.0_Global_12K_FP16"),
+            "{v3}"
+        );
         assert!(
             v3.contains("    labels downloaded from, in order: "),
             "{v3}"

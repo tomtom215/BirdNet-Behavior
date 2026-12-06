@@ -76,22 +76,22 @@ echo "=== P1. every config in every scenario pairs a classifier with its own fil
 new_sandbox; flow_run "${SB}";                         assert_paired "$(flow_config "${SB}")" "fresh, default"
 new_sandbox; flow_run "${SB}" --classifier birdnet-v3; assert_paired "$(flow_config "${SB}")" "fresh, --classifier birdnet-v3"
 new_sandbox; flow_run "${SB}" --classifier birdnet-v24; assert_paired "$(flow_config "${SB}")" "fresh, --classifier birdnet-v24"
-new_sandbox; FLOW_FAIL_RANGE=1 flow_run "${SB}";       assert_paired "$(flow_config "${SB}")" "fresh V2.4, range filter failed"
+new_sandbox; FLOW_FAIL_RANGE=1 flow_run "${SB}" --classifier birdnet-v24; assert_paired "$(flow_config "${SB}")" "fresh V2.4, range filter failed"
 new_sandbox
 sed "s|@SB@|${SB}|g" "${FIXTURE}" >"$(flow_config "${SB}")"; flow_seed_binary "${SB}"
 flow_run "${SB}";                                      assert_paired "$(flow_config "${SB}")" "V3.0 station updated"
 flow_run "${SB}" --classifier birdnet-v24;             assert_paired "$(flow_config "${SB}")" "V3.0 station updated with --classifier birdnet-v24"
-new_sandbox; flow_run "${SB}"; flow_seed_binary "${SB}"
+new_sandbox; flow_run "${SB}" --classifier birdnet-v24; flow_seed_binary "${SB}"
 flow_run "${SB}";                                      assert_paired "$(flow_config "${SB}")" "V2.4 station updated"
 flow_run "${SB}" --classifier birdnet-v3;              assert_paired "$(flow_config "${SB}")" "V2.4 station updated with --classifier birdnet-v3"
-new_sandbox; FLOW_FAIL_RANGE=1 flow_run "${SB}" >/dev/null 2>&1; flow_seed_binary "${SB}"
+new_sandbox; FLOW_FAIL_RANGE=1 flow_run "${SB}" --classifier birdnet-v24 >/dev/null 2>&1; flow_seed_binary "${SB}"
 flow_run "${SB}" repair;                               assert_paired "$(flow_config "${SB}")" "V2.4 station, range filter retried by repair"
 
 # What was fetched, as well as what was written: the files of the other family
 # must not even be on the disk of a station that cannot use them.
-new_sandbox; flow_run "${SB}"
+new_sandbox; flow_run "${SB}" --classifier birdnet-v24
 if flow_models_match "${SB}" 'v3|V3|Geomodel'; then fail "a V2.4 station has V3.0/geomodel files on disk"; else pass "a V2.4 station has no V3.0/geomodel files on disk"; fi
-new_sandbox; flow_run "${SB}" --classifier birdnet-v3
+new_sandbox; flow_run "${SB}"
 if flow_models_match "${SB}" 'birdnet-v24'; then fail "a V3.0 station has V2.4 files on disk"; else pass "a V3.0 station has no V2.4 files on disk"; fi
 
 # ── P2. the dispatcher ──────────────────────────────────────────────────────

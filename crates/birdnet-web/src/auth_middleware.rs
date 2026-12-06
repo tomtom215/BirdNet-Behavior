@@ -405,26 +405,53 @@ async fn cookie_auth_middleware(request: Request<Body>, next: Next, state: &AppS
 /// credential masked (`settings::handler::load_settings_for`), and so does the
 /// classifier panel, which hides its file paths from a viewer
 /// (`classifier::panel`).
+/// Explicit allow-list of `/admin/*` `GET` paths a read-only `Viewer` may read.
+///
+/// Default-deny: any new `/admin/*` route is refused to viewers unless
+/// explicitly reviewed and added here. Sensitive administrative endpoints
+/// (`/admin/accounts`, `/admin/audit`, `/admin/system/backups*`,
+/// `/admin/support-bundle`, `/admin/doctor*`, `/admin/system/logs*`,
+/// `/admin/https/local-ca.crt`, `/admin/rules/export`, `/admin/rules/list`,
+/// `/admin/migrate/conf/lines`, `/admin/migrate/batches`, `/admin/debug/*`,
+/// `/admin/audio/sources/<id>`) remain admin-only. `/onboarding` and
+/// `/onboarding/done` are passed through on `GET` so their handlers can return
+/// their dedicated 403 `"Setup needs an administrator."` refusal page (their
+/// `POST` endpoints remain blocked by the unsafe-method gate above).
 fn viewer_may_read(path: &str) -> bool {
     if matches!(
         path,
-        "/admin/system/backup/full"
-            | "/admin/support-bundle"
-            | "/admin/rules/export"
-            | "/admin/migrate/conf/lines"
-            | "/admin/doctor"
-            | "/admin/doctor.json"
-            | "/admin/system/boot-id"
-            | "/admin/system/logs"
-            | "/admin/system/logs/page"
-    ) || path.starts_with("/admin/system/backups/")
-    {
-        return false;
+        "/station"
+            | "/station/"
+            | "/station/health"
+            | "/station/capture"
+            | "/station/alerts"
+            | "/station/data"
+            | "/station/settings"
+            | "/onboarding"
+            | "/onboarding/done"
+            | "/admin"
+            | "/admin/"
+            | "/admin/overview"
+            | "/admin/system"
+            | "/admin/settings"
+            | "/admin/audio"
+            | "/admin/species"
+            | "/admin/species/lists"
+            | "/admin/species/filter-test"
+            | "/admin/rules"
+            | "/admin/notifications"
+            | "/admin/backups"
+            | "/admin/migrate"
+            | "/admin/quality"
+            | "/admin/classifier/panel"
+            | "/admin/classifier/status"
+    ) {
+        return true;
     }
     if let Some(rest) = path.strip_prefix("/admin/audio/sources/") {
         return rest.ends_with("/probe");
     }
-    true
+    false
 }
 
 /// The request's `bnb-session` cookie, if it is present and its signature
@@ -585,6 +612,40 @@ mod tests {
                 "{} is hidden from a viewer's nav but the gate lets a viewer GET it",
                 nav.path
             );
+        }
+    }
+
+    #[test]
+    fn viewer_rbac_is_default_deny_for_sensitive_and_unknown_admin_routes() {
+        for forbidden in [
+            "/admin/accounts",
+            "/admin/audit",
+            "/admin/system/backups",
+            "/admin/system/backups/birds.db.bak",
+            "/admin/system/backup/full",
+            "/admin/https/local-ca.crt",
+            "/admin/rules/list",
+            "/admin/rules/export",
+            "/admin/migrate/batches",
+            "/admin/migrate/conf/lines",
+            "/admin/doctor",
+            "/admin/doctor.json",
+            "/admin/system/logs",
+            "/admin/debug/pprof/profile",
+            "/admin/some-future-route",
+        ] {
+            assert!(
+                !viewer_may_read(forbidden),
+                "viewer must be refused {forbidden}"
+            );
+        }
+        for allowed in [
+            "/admin/overview",
+            "/admin/settings",
+            "/admin/classifier/panel",
+            "/admin/audio/sources/cam1/probe",
+        ] {
+            assert!(viewer_may_read(allowed), "viewer should read {allowed}");
         }
     }
 

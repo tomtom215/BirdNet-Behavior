@@ -197,6 +197,8 @@ jobs:
             BNB_FIXTURE_DIR="$RUNNER_TEMP/bnb-base-path" \
             ../../target/debug/examples/screenshot_server \
             > "$RUNNER_TEMP/screenshot-server-bp.log" 2>&1 &
+          BP_PID=$!
+          trap 'kill "$BP_PID" 2>/dev/null || true' EXIT
           for _ in $(seq 1 60); do
             if curl -fsS http://127.0.0.1:8503/bn/species >/dev/null 2>&1; then break; fi
             sleep 2
@@ -216,6 +218,8 @@ jobs:
             BNB_FIXTURE_DIR="$RUNNER_TEMP/bnb-model-faults/as/deep/as/a/real/data/directory" \
             ../../target/debug/examples/screenshot_server \
             > "$RUNNER_TEMP/screenshot-server-models.log" 2>&1 &
+          FAULT_PID=$!
+          trap 'kill "$FAULT_PID" 2>/dev/null || true' EXIT
           for _ in $(seq 1 60); do
             if curl -fsS http://127.0.0.1:8504/ >/dev/null 2>&1; then break; fi
             sleep 2

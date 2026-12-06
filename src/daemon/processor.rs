@@ -559,9 +559,13 @@ pub(super) struct RunProvenance {
     /// bytes, labels and settings every row of this run was made with. Not
     /// optional — the processor is not started without one.
     pub run_id: i64,
-    /// `BirdWeather`'s name for the run's classifier, when it has one
-    /// (`birdweather::algorithm_for_model`); sent on every detection post.
+    /// `BirdWeather`'s name for the run's primary classifier, when it has one
+    /// (`birdweather::algorithm_for_model`).
     pub algorithm: Option<&'static str>,
+    /// Per-classifier `BirdWeather` algorithm name keyed by `model_id`
+    /// (MMP-08), so a detection won by an extra classifier (e.g. Perch v2)
+    /// does not report the primary classifier's algorithm.
+    pub model_algorithms: std::collections::HashMap<String, Option<&'static str>>,
     /// Station latitude, decimal degrees.
     pub lat: Option<f64>,
     /// Station longitude, decimal degrees.
@@ -583,6 +587,18 @@ impl RunProvenance {
             .and_then(|id| self.model_thresholds.get(id))
             .copied()
             .unwrap_or(station)
+    }
+
+    /// `BirdWeather` algorithm string for the classifier that produced a
+    /// detection: the winning classifier's own algorithm when registered in
+    /// `model_algorithms`, falling back to the primary's `algorithm`.
+    fn algorithm_for(&self, model_id: Option<&str>) -> Option<&'static str> {
+        if let Some(id) = model_id
+            && let Some(&algo) = self.model_algorithms.get(id)
+        {
+            return algo;
+        }
+        self.algorithm
     }
 }
 
@@ -806,7 +822,8 @@ pub(super) fn event_processor(
     // What the last stop kept is processed first; once this station stops,
     // what is left is kept for the next start rather than worked through
     // past the unit's stop timeout (`spool`).
-    let mut inbox = crate::daemon::spool::Inbox::new(state.db_path(), state.subscribe_shutdown());
+    let mut inbox = crate::daemon::spool::Inbox::new(state.db_path(), state.subscribe_shutdown())
+        .with_run_id(provenance.run_id);
     loop {
         let event = match inbox.next(&event_rx, RESET_POLL, &mut || {
             dynamic.apply_resets(&state);
@@ -821,6 +838,7 @@ pub(super) fn event_processor(
                 break;
             }
         };
+        let event_run_id = inbox.last_replayed_run_id().unwrap_or(provenance.run_id);
         dynamic.apply_resets(&state);
         let now_ms = crate::daemon::disposition::epoch_ms();
         if dynamic.take_changed() {
@@ -890,7 +908,7 @@ pub(super) fn event_processor(
                     lat: provenance.lat,
                     lon: provenance.lon,
                     week: week_str.parse::<i32>().ok(),
-                    run_id: Some(provenance.run_id),
+                    run_id: Some(event_run_id),
                     // The bar it would have been judged against, and the run's
                     // settings (DD-9): approval copies them onto the detection.
                     cutoff: crate::daemon::disposition::applicable_threshold(
@@ -974,10 +992,10 @@ pub(super) fn event_processor(
                 } else {
                     Some(file_str.as_ref())
                 },
-                lat: None,
-                lon: None,
+                lat: provenance.lat,
+                lon: provenance.lon,
                 week: week_str.parse::<i32>().ok(),
-                run_id: Some(provenance.run_id),
+                run_id: Some(event_run_id),
                 // The bar it would have been judged against, and the run's
                 // settings (DD-9): approval copies them onto the detection.
                 cutoff: crate::daemon::disposition::applicable_threshold(
@@ -1039,10 +1057,10 @@ pub(super) fn event_processor(
                 } else {
                     Some(file_str.as_ref())
                 },
-                lat: None,
-                lon: None,
+                lat: provenance.lat,
+                lon: provenance.lon,
                 week: week_str.parse::<i32>().ok(),
-                run_id: Some(provenance.run_id),
+                run_id: Some(event_run_id),
                 // The bar it would have been judged against, and the run's
                 // settings (DD-9): approval copies them onto the detection.
                 cutoff: crate::daemon::disposition::applicable_threshold(
@@ -1106,7 +1124,7 @@ pub(super) fn event_processor(
                     lat: provenance.lat,
                     lon: provenance.lon,
                     week: week_str.parse::<i32>().ok(),
-                    run_id: Some(provenance.run_id),
+                    run_id: Some(event_run_id),
                     // The per-species bar it failed, and the run's settings
                     // (DD-9): approval copies them onto the detection.
                     cutoff: Some(threshold),
@@ -1295,7 +1313,7 @@ pub(super) fn event_processor(
             ),
             // Which model made it (R-1): the run registered before this
             // processor consumed its first event.
-            run_id: Some(provenance.run_id),
+            run_id: Some(event_run_id),
             // Where the detection sits inside the clip just written (FR-1):
             // the lead-in as extracted, not as configured, and the window's
             // own length. NULL when no clip was written.
@@ -1818,7 +1836,9 @@ pub(super) fn event_processor(
                 lat: bw_position.0,
                 lon: bw_position.1,
                 soundscape: None,
-                algorithm: provenance.algorithm.map(str::to_owned),
+                algorithm: provenance
+                    .algorithm_for(detection.model_id.as_deref())
+                    .map(str::to_owned),
             };
             let client = bw.clone();
             let queue_state = state.clone();
@@ -1983,7 +2003,10 @@ pub(super) fn event_processor(
                 common_name: detection.common_name.clone(),
                 confidence: detection.confidence,
                 confidence_pct: confidence_pct_round(detection.confidence),
-                file_name: detection.file_name_extr.clone(),
+                file_name: detection
+                    .file_name_extr
+                    .clone()
+                    .or_else(|| (!file_str.is_empty()).then(|| file_str.clone())),
                 rtsp_id: event
                     .source_file
                     .file_name()
@@ -4830,6 +4853,7 @@ mod tests {
         super::RunProvenance {
             run_id: register_test_run(state, model_sha256),
             algorithm: None,
+            model_algorithms: HashMap::new(),
             lat: Some(51.48),
             lon: Some(-0.13),
             sensitivity: 1.25,

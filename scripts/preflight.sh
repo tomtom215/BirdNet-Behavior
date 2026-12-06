@@ -127,9 +127,8 @@ if [ "$run_msrv" = 1 ]; then
     gate "MSRV check (ci.yml: MSRV)" msrv_gate
 fi
 if [ "$run_tests" = 1 ]; then
-    gate "unit tests (ci.yml: Tests)" cargo test --workspace --lib --bins
-    gate "integration tests (ci.yml: Tests)" cargo test --workspace --tests
-    gate "full suite, all features (ci.yml: Tests)" cargo test --workspace --all-features
+    gate "unit tests, all features (ci.yml: Tests)" cargo test --workspace --all-features --lib --bins
+    gate "integration tests, all features (ci.yml: Tests)" cargo test --workspace --all-features --tests
 fi
 
 echo

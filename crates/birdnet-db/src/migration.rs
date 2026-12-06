@@ -2914,6 +2914,28 @@ pub const MIGRATIONS: &[Migration] = &[
                     OLD.Sci_Name);
         END;",
     },
+    Migration {
+        version: 67,
+        description: "Record every classifier's identity per analysis run (analysis_run_models)",
+        // MMP-08: `analysis_runs` carries only the primary classifier's name
+        // and SHA-256, so on a multi-model station any detection won by an
+        // extra classifier (e.g. Perch v2) exported with the primary's
+        // `Model_Name` and `Model_SHA256`. This table records every loaded
+        // classifier of a run keyed by `(run_id, model_id)` so exports and
+        // audits can resolve each detection's true model bytes. Purely additive.
+        up_sql: "CREATE TABLE IF NOT EXISTS analysis_run_models (
+            run_id        INTEGER NOT NULL REFERENCES analysis_runs(id) ON DELETE CASCADE,
+            model_id      TEXT    NOT NULL,
+            model_name    TEXT    NOT NULL,
+            model_path    TEXT    NOT NULL,
+            model_sha256  TEXT    NOT NULL,
+            model_bytes   INTEGER NOT NULL,
+            labels_path   TEXT    NOT NULL,
+            labels_sha256 TEXT    NOT NULL,
+            label_count   INTEGER NOT NULL,
+            PRIMARY KEY (run_id, model_id)
+        );",
+    },
 ];
 
 /// A migration that rewrites rows that already exist, rather than only changing

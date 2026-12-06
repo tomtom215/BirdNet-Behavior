@@ -5,10 +5,11 @@
 //! behind the admin gate (see [`gated_router`]). It exists so that a person can
 //! take a station from first boot to listening with a browser and nothing else:
 //!
-//! * **Model.** The bird-identifying model is a 54 MB download the binary does
-//!   not ship. This step shows whether it is installed and, if not, one button
-//!   installs it (progress while it downloads), through the same checked
-//!   installer as `--install-model`. See [`crate::classifier_setup`].
+//! * **Model.** The bird-identifying model and range filter (~202 MB total) are
+//!   downloads the binary does not ship. This step shows whether they are
+//!   installed and, if not, one button installs them (progress while they
+//!   download), through the same checked installer as `--install-model`. See
+//!   [`crate::classifier_setup`].
 //! * **Location.** Coordinates (with a lookup), the station's name and the
 //!   language bird names are shown in.
 //! * **Microphone.** The sound cards the kernel lists that can record are
@@ -1715,9 +1716,9 @@ static ONBOARDING_HTML: crate::seal::Sealed = crate::seal::Sealed::new(
     <section class="ob-step" data-step="2">
       <div class="ob-eyebrow">What it knows</div>
       <h1 class="ob-h">The bird-identifying model.</h1>
-      <p class="ob-p ob-mb-18">This is the part that recognises songs and calls. It is a file the station downloads once, about 84&nbsp;MB, and checks against a fingerprint before using it. You can carry on with the other steps while it downloads.</p>
+      <p class="ob-p ob-mb-18">This is the part that recognises songs and calls. The station downloads the classifier and range filter once (about 202&nbsp;MB total) and checks every file against a SHA-256 fingerprint before using it. You can carry on with the other steps while it downloads.</p>
       <div class="bnb-card pad" data-cls-host>{{model_panel}}</div>
-      <p class="bnb-meta ob-mt-6">BirdNET is licensed CC BY-NC-SA 4.0: free to use, but not for commercial purposes.</p>
+      <p class="bnb-meta ob-mt-6">BirdNET+ V3.0.1 and Geomodel V4.0 are licensed under Apache 2.0.</p>
       {{setup_script}}
     </section>
 

@@ -406,6 +406,7 @@ fn filter_test_body(
             common_name: com_name.clone(),
             // Rebuilt from stored detection rows, which carry no taxonomy;
             // `matches_species` only ever reads the two names.
+            birdnet_id: None,
             class: None,
             species_code: None,
             order: None,

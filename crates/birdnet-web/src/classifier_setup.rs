@@ -929,10 +929,10 @@ mod tests {
         assert!(snap.to_install().next().is_none());
 
         // The engine started with them, the filter on.
-        let model = dir.path().join("birdnet-v24.onnx");
+        let model = dir.path().join(format!("{DEFAULT_CLASSIFIER_ID}.onnx"));
         let started = Layout {
             model: Some(model.clone()),
-            range_filter: Some(dir.path().join("birdnet-v24-range-v2.onnx")),
+            range_filter: Some(dir.path().join(format!("{DEFAULT_RANGE_FILTER_ID}.onnx"))),
             started: true,
             ..layout(dir.path())
         };
@@ -944,7 +944,10 @@ mod tests {
         );
         let snap = setup(started.clone()).snapshot(true, &on);
         assert_eq!(snap.phase, Phase::Ready);
-        assert_eq!(snap.in_use.as_deref(), Some("birdnet-v24.onnx"));
+        assert_eq!(
+            snap.in_use.as_deref(),
+            Some(format!("{DEFAULT_CLASSIFIER_ID}.onnx").as_str())
+        );
         assert_eq!(
             ids(&snap),
             [
@@ -987,10 +990,10 @@ mod tests {
     fn the_filter_is_in_use_only_when_the_station_says_it_is_filtering() {
         let dir = tempfile::tempdir().expect("tempdir");
         put_default(dir.path());
-        let model = dir.path().join("birdnet-v24.onnx");
+        let model = dir.path().join(format!("{DEFAULT_CLASSIFIER_ID}.onnx"));
         let started = Layout {
             model: Some(model.clone()),
-            range_filter: Some(dir.path().join("birdnet-v24-range-v2.onnx")),
+            range_filter: Some(dir.path().join(format!("{DEFAULT_RANGE_FILTER_ID}.onnx"))),
             started: true,
             ..layout(dir.path())
         };
@@ -1172,7 +1175,7 @@ mod tests {
     fn a_labels_file_named_elsewhere_is_not_offered_for_repair() {
         let dir = tempfile::tempdir().expect("tempdir");
         put_default(dir.path());
-        let model = dir.path().join("birdnet-v24.onnx");
+        let model = dir.path().join(format!("{DEFAULT_CLASSIFIER_ID}.onnx"));
         let mut failed = ModelsState {
             classifiers: vec![classifier(
                 "birdnet",
@@ -1205,10 +1208,10 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let ok = |_: &str, _: &Path, _: &mut dyn FnMut(&Progress)| Ok(());
         put_default(dir.path());
-        let model = dir.path().join("birdnet-v24.onnx");
+        let model = dir.path().join(format!("{DEFAULT_CLASSIFIER_ID}.onnx"));
         let started = Layout {
             model: Some(model.clone()),
-            range_filter: Some(dir.path().join("birdnet-v24-range-v2.onnx")),
+            range_filter: Some(dir.path().join(format!("{DEFAULT_RANGE_FILTER_ID}.onnx"))),
             started: true,
             ..layout(dir.path())
         };
@@ -1334,8 +1337,12 @@ mod tests {
                 .and_then(|f| f.set_len(e.model_bytes))
                 .map_err(|e| e.to_string())?;
             if let Some(l) = labels {
-                std::fs::write(l, e.labels_embedded.unwrap_or_default())
-                    .map_err(|e| e.to_string())?;
+                match e.labels_embedded {
+                    Some(text) => std::fs::write(l, text).map_err(|e| e.to_string())?,
+                    None => std::fs::File::create(&l)
+                        .and_then(|f| f.set_len(e.labels_bytes))
+                        .map_err(|e| e.to_string())?,
+                }
             }
             Ok(())
         }
@@ -1381,7 +1388,7 @@ mod tests {
     fn a_filter_installed_beside_a_running_station_waits_for_a_restart() {
         let dir = tempfile::tempdir().expect("tempdir");
         put(dir.path(), DEFAULT_CLASSIFIER_ID);
-        let model = dir.path().join("birdnet-v24.onnx");
+        let model = dir.path().join(format!("{DEFAULT_CLASSIFIER_ID}.onnx"));
         let started = Layout {
             model: Some(model.clone()),
             started: true,

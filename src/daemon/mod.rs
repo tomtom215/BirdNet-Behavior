@@ -884,8 +884,18 @@ fn run_manifest(
     model_thresholds: std::collections::HashMap<String, f32>,
 ) -> run::RunManifest {
     run::RunManifest {
+        primary_id: daemon_config.primary_id.clone(),
         model_path: daemon_config.model_path.clone(),
         labels_path: daemon_config.labels_path.clone(),
+        extra_classifiers: daemon_config
+            .extra_models
+            .iter()
+            .map(|m| run::ExtraClassifierManifest {
+                id: m.id.clone(),
+                model_path: m.model_path.clone(),
+                labels_path: m.labels_path.clone(),
+            })
+            .collect(),
         geomodel_path: state
             .models_state()
             .occurrence_filter

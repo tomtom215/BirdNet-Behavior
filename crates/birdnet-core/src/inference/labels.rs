@@ -54,9 +54,16 @@ pub struct SpeciesLabel {
     pub scientific_name: String,
     /// Common name (e.g., "Eurasian Blackbird").
     pub common_name: String,
+    /// Stable BirdNET taxonomy identifier (e.g. `"BN00001"` for *Abeillia
+    /// abeillei*, `"BN22686"` for *Homo sapiens*), carried by BirdNET+ V3.0.1
+    /// (`birdnet_id` CSV column) and Geomodel V4.0 (column 0 of its TSV).
+    ///
+    /// Joining classifier and geomodel vocabularies on this identifier avoids
+    /// taxonomic name drift completely.
+    pub birdnet_id: Option<String>,
     /// The eBird species code (e.g. `"zothaw"` for *Buteo albonotatus*), when
-    /// the label file carries one: column 1 of the geomodel's tab-separated
-    /// file, or a `species_code` column in a V3.0 CSV. `None` for the V2.4
+    /// the label file carries one: column 1 of the legacy geomodel TSV, or a
+    /// `species_code` / `ebird_code` column in a V3.0 CSV. `None` for the V2.4
     /// text format and for rows without one.
     ///
     /// eBird's species pages are keyed on this code, not on the scientific
@@ -190,8 +197,10 @@ impl LabelSet {
         // Strip BOM for detection.
         let check = content.trim_start_matches('\u{feff}');
         let first = check.lines().find(|l| !l.trim().is_empty()).unwrap_or("");
-        // CSV if the header contains sci_name with any delimiter.
-        if (first.contains(',') || first.contains(';')) && first.to_lowercase().contains("sci_name")
+        // CSV if the header contains sci_name or scientific_name with ',' or ';'.
+        let lower_first = first.to_lowercase();
+        if (first.contains(',') || first.contains(';'))
+            && (lower_first.contains("sci_name") || lower_first.contains("scientific_name"))
         {
             Self::parse_csv(content)
         } else if first.contains('\t') {
@@ -241,6 +250,7 @@ impl LabelSet {
                 scientific_name: sci.to_string(),
                 common_name: com.to_string(),
                 // The V2.4 text format carries no taxonomy and no code.
+                birdnet_id: None,
                 class: None,
                 order: None,
                 species_code: None,
@@ -314,15 +324,25 @@ impl LabelSet {
                 )));
             }
 
+            // Geomodel V4.0 uses `BN00001` taxonomy IDs in column 0 rather than
+            // eBird species codes; keep `BN<digits>` in `birdnet_id` so exact
+            // vocabulary joins work without generating broken eBird URLs.
+            let (birdnet_id, species_code) = match code {
+                Some(c) if is_birdnet_id(c) => (Some(c.to_string()), None),
+                Some(c) => (None, Some(c.to_string())),
+                None => (None, None),
+            };
+
             labels.push(SpeciesLabel {
                 index: labels.len(),
                 scientific_name: sci.to_string(),
                 common_name: com.to_string(),
                 // The geomodel's label file carries no taxonomic columns; the
                 // classifier's CSV is where those come from.
+                birdnet_id,
                 class: None,
                 order: None,
-                species_code: code.map(str::to_string),
+                species_code,
             });
         }
 
@@ -353,29 +373,41 @@ impl LabelSet {
             .find(|l| !l.trim().is_empty())
             .ok_or_else(|| LabelError::Format("CSV file is empty".into()))?;
 
-        // Auto-detect delimiter: prefer ';' (used by Zenodo BirdNET+ export),
-        // fall back to ',' for standard CSV.
+        // Auto-detect delimiter: prefer ';' (used by V3.0-preview3 Zenodo export),
+        // fall back to ',' for standard CSV (including BirdNET+ V3.0.1 Global 12K).
         let delim = if header_line.contains(';') { ';' } else { ',' };
 
-        let headers: Vec<&str> = header_line.split(delim).map(str::trim).collect();
+        let headers: Vec<String> = parse_csv_fields(header_line, delim)
+            .into_iter()
+            .map(|h| h.trim().to_ascii_lowercase())
+            .collect();
 
         let sci_col = headers
             .iter()
-            .position(|h| *h == "sci_name")
-            .ok_or_else(|| LabelError::Format("CSV missing 'sci_name' column".into()))?;
+            .position(|h| h == "sci_name" || h == "scientific_name")
+            .ok_or_else(|| {
+                LabelError::Format("CSV missing 'sci_name' / 'scientific_name' column".into())
+            })?;
 
         let com_col = headers
             .iter()
-            .position(|h| *h == "com_name")
-            .ok_or_else(|| LabelError::Format("CSV missing 'com_name' column".into()))?;
+            .position(|h| h == "com_name" || h == "common_name")
+            .ok_or_else(|| {
+                LabelError::Format("CSV missing 'com_name' / 'common_name' column".into())
+            })?;
 
-        // Optional — the V3.0 Zenodo export has it, other exports may not.
-        let class_col = headers.iter().position(|h| *h == "class");
-        // Optional too, and the highest rank the file offers: there is no
-        // family column to find.
-        let order_col = headers.iter().position(|h| *h == "order");
-        // Optional too: the eBird species code, where an export carries one.
-        let code_col = headers.iter().position(|h| *h == "species_code");
+        // Optional — V3.0 preview3 uses `class`, V3.0.1 uses `taxon_group`.
+        let class_col = headers
+            .iter()
+            .position(|h| h == "class" || h == "taxon_group");
+        // Optional too, and the highest rank preview3 offers.
+        let order_col = headers.iter().position(|h| h == "order");
+        // Optional: eBird species code (`species_code` in legacy CSV, `ebird_code` in V3.0.1).
+        let code_col = headers
+            .iter()
+            .position(|h| h == "species_code" || h == "ebird_code");
+        // Optional: stable BirdNET taxonomy identifier (`BN00001`, ... in V3.0.1).
+        let birdnet_id_col = headers.iter().position(|h| h == "birdnet_id");
 
         let mut labels = Vec::new();
         let mut blank_since_label = false;
@@ -390,7 +422,7 @@ impl LabelSet {
                 return Err(interior_blank(line));
             }
 
-            let fields: Vec<&str> = line.split(delim).collect();
+            let fields = parse_csv_fields(line, delim);
             let sci = fields
                 .get(sci_col)
                 .map(|s| s.trim())
@@ -403,7 +435,7 @@ impl LabelSet {
                 .ok_or_else(|| LabelError::Format(format!("missing com_name in row: {line}")))?;
 
             // Optional: absent from some exports, and never worth failing a
-            // whole 11k-row label file over.
+            // whole 12k-row label file over.
             let class = class_col
                 .and_then(|c| fields.get(c))
                 .map(|s| s.trim())
@@ -419,11 +451,17 @@ impl LabelSet {
                 .map(|s| s.trim())
                 .filter(|s| !s.is_empty())
                 .map(ToString::to_string);
+            let birdnet_id = birdnet_id_col
+                .and_then(|c| fields.get(c))
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string);
 
             labels.push(SpeciesLabel {
                 index: labels.len(),
                 scientific_name: sci.to_string(),
                 common_name: com.to_string(),
+                birdnet_id,
                 class,
                 order,
                 species_code,
@@ -446,6 +484,7 @@ impl LabelSet {
                 index,
                 scientific_name,
                 common_name,
+                birdnet_id: None,
                 class: None,
                 order: None,
                 species_code: None,
@@ -500,6 +539,46 @@ impl LabelSet {
     }
 }
 
+/// Whether a token is a BirdNET taxonomy v0.5 identifier (`BN` followed by one
+/// or more ASCII digits, e.g. `BN00001`, `BN22686`, `BN90067`).
+fn is_birdnet_id(token: &str) -> bool {
+    token
+        .strip_prefix("BN")
+        .is_some_and(|rest| !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// Split one RFC-4180 CSV line on `delim`, honouring `"..."` quoted fields and
+/// `""` escaped quotes so commas inside localised names never shift columns.
+fn parse_csv_fields(line: &str, delim: char) -> Vec<String> {
+    let mut fields = Vec::new();
+    let mut current = String::new();
+    let mut in_quotes = false;
+    let mut chars = line.chars().peekable();
+    while let Some(c) = chars.next() {
+        if in_quotes {
+            if c == '"' {
+                if chars.peek() == Some(&'"') {
+                    let _ = chars.next();
+                    current.push('"');
+                } else {
+                    in_quotes = false;
+                }
+            } else {
+                current.push(c);
+            }
+        } else if c == '"' && current.trim().is_empty() {
+            current.clear();
+            in_quotes = true;
+        } else if c == delim {
+            fields.push(std::mem::take(&mut current));
+        } else {
+            current.push(c);
+        }
+    }
+    fields.push(current);
+    fields
+}
+
 /// A blank line between two labels.
 ///
 /// Labels map to model outputs by position, so skipping it would move every
@@ -517,6 +596,49 @@ fn interior_blank(next: &str) -> LabelError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parses_v301_csv_with_birdnet_id_taxon_group_ebird_code_and_quoted_commas() {
+        let csv = "\
+ix,birdnet_id,scientific_name,common_name,taxon_group,inat_id,ebird_code,common_name_en,common_name_fr
+0,BN00001,Abeillia abeillei,Emerald-chinned Hummingbird,Aves,6028,emchum1,\"Hummingbird, Emerald\",Colibri
+1,BN22686,Homo sapiens,Human,Mammalia,43584,,Human,Humain
+2,BN90023,Chainsaw,Chainsaw,Anthropogenic,,,\"Saw, chain\",Tronçonneuse
+";
+        let set = LabelSet::load_from_str(csv).expect("V3.0.1 CSV parses");
+        assert_eq!(set.len(), 3);
+        let a = set.get(0).unwrap();
+        assert_eq!(a.birdnet_id.as_deref(), Some("BN00001"));
+        assert_eq!(a.scientific_name, "Abeillia abeillei");
+        assert_eq!(a.common_name, "Emerald-chinned Hummingbird");
+        assert_eq!(a.class.as_deref(), Some("Aves"));
+        assert_eq!(a.species_code.as_deref(), Some("emchum1"));
+
+        let h = set.get(1).unwrap();
+        assert_eq!(h.birdnet_id.as_deref(), Some("BN22686"));
+        assert_eq!(h.species_code, None);
+        assert_eq!(h.class.as_deref(), Some("Mammalia"));
+
+        let c = set.get(2).unwrap();
+        assert_eq!(c.class.as_deref(), Some("Anthropogenic"));
+        assert!(crate::detection::sound_class::is_sound_label(c));
+    }
+
+    #[test]
+    fn parses_geomodel_v4_tsv_birdnet_ids_without_polluting_ebird_codes() {
+        let tsv = "\
+BN00001\tAbeillia abeillei\tEmerald-chinned Hummingbird
+zothaw\tButeo albonotatus\tZone-tailed Hawk
+";
+        let set = LabelSet::load_from_str(tsv).expect("TSV parses");
+        let v4 = set.get(0).unwrap();
+        assert_eq!(v4.birdnet_id.as_deref(), Some("BN00001"));
+        assert_eq!(v4.species_code, None);
+
+        let legacy = set.get(1).unwrap();
+        assert_eq!(legacy.birdnet_id, None);
+        assert_eq!(legacy.species_code.as_deref(), Some("zothaw"));
+    }
 
     /// A blank line *between* labels is refused in every format.
     ///

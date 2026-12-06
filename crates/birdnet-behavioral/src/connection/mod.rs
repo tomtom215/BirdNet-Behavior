@@ -287,10 +287,49 @@ static STAGE_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::n
 ///
 /// `rename` also replaces a symlink at the destination rather than writing
 /// through it, so a pre-planted link cannot redirect the write.
+/// Return a process-private `0700` staging directory for embedded DuckDB
+/// extensions, created once per process with `create_dir` (never reusing a
+/// shared predictable `/tmp/birdnet-behavioral-ext` path where another local
+/// user could pre-plant a `.duckdb_extension` for `allow_unsigned_extensions`).
+fn private_extension_dir() -> Result<PathBuf, String> {
+    static DIR: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+    if let Some(existing) = DIR.get()
+        && existing.is_dir()
+    {
+        return Ok(existing.clone());
+    }
+    let base = std::env::temp_dir();
+    let pid = std::process::id();
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    for attempt in 0u32..32 {
+        let candidate = base.join(format!("bnb-ext-{pid}-{nanos:x}-{attempt}"));
+        let mut builder = std::fs::DirBuilder::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt as _;
+            builder.mode(0o700);
+        }
+        match builder.create(&candidate) {
+            Ok(()) => {
+                let _ = DIR.set(candidate.clone());
+                return Ok(candidate);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(e) => {
+                return Err(format!(
+                    "create private temp dir for embedded extension: {e}"
+                ));
+            }
+        }
+    }
+    Err("could not allocate a unique private directory for embedded extension".to_string())
+}
+
 fn stage_extension(bytes: &[u8], file_name: &str) -> Result<PathBuf, String> {
-    let dir = std::env::temp_dir().join("birdnet-behavioral-ext");
-    std::fs::create_dir_all(&dir)
-        .map_err(|e| format!("create temp dir for embedded extension: {e}"))?;
+    let dir = private_extension_dir()?;
 
     let seq = STAGE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let staging = dir.join(format!("{file_name}.{}.{seq}.partial", std::process::id()));

@@ -403,11 +403,11 @@ jobs:
 
       - name: Install native build dependencies
         # cmake + a host C++ compiler build the bundled libduckdb that the
-        # --all-features gate now compiles (analytics). Harmless for the
-        # fmt/doc matrix entries.
+        # --all-features gate now compiles (analytics); ffmpeg exercises the
+        # audio-conversion tests so the release commit does not silently skip them.
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends cmake g++
+          sudo apt-get install -y --no-install-recommends cmake g++ ffmpeg
 
       - name: Cache Cargo
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3

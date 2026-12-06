@@ -237,24 +237,18 @@ jobs:
           else
             echo "::warning::could not fetch ICU; the air-gapped date-window test will skip"
           fi
-      - name: Run unit tests (lib + bins)
-        run: cargo test --workspace --lib --bins
-      - name: Run integration tests (incl. real-binary boot smoke test)
-        # The tests/ suite links libonnxruntime and, via boot_smoke.rs, spawns
+      - name: Run unit tests (lib + bins, all features)
+        run: cargo test --workspace --all-features --lib --bins
+      - name: Run integration tests (all features, incl. real-binary boot smoke test)
+        # The tests/ suite links libonnxruntime and, via boot_smoke, spawns
         # the compiled binary in --web-only mode and curls GET / — exercising
         # the real startup path (clap, config load, migrations, axum::serve)
-        # that the in-process router tests never touch.
-        run: cargo test --workspace --tests
-      - name: Run doc tests
-        run: cargo test --workspace --doc
-      - name: Run full suite with analytics (DuckDB behavioral extension)
-        # Compiles AND runs the analytics code + tests that the default feature
-        # set never builds. This is the gate that would have caught the v0.5.0
-        # bugs (a FunnelParams field that didn't exist, query builders written
-        # against wrong DuckDB signatures). The network-gated live tests skip
-        # gracefully when the community extension is unavailable; with the
-        # extension embedded above, the offline-load test asserts instead.
-        run: cargo test --workspace --all-features
+        # that the in-process router tests never touch. Running once with
+        # `--all-features` exercises both the default analytics engine and the
+        # profiling routes without relinking every test binary a second time.
+        run: cargo test --workspace --all-features --tests
+      - name: Run doc tests (all features)
+        run: cargo test --workspace --all-features --doc
       - name: Prove the behavioral extension loads offline (embedded)
         # Surface the offline-load result explicitly in the log. When the embed
         # step above succeeded this asserts the extension loads from the embedded
@@ -295,14 +289,14 @@ jobs:
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           shared-key: ci-inference
-      # The model is ~541 MB and immutable for a given release tag, so key the
+      # The model is ~174 MB and immutable for a given release tag, so key the
       # cache on its checksum: it is fetched once and reused by every later run.
       - name: Cache the BirdNET model
         id: model-cache
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ runner.temp }}/birdnet-model
-          key: birdnet-model-2a0f9efba1a98e3193ad3dfcb8323116a7de88e39545f3619a7ea46e3bb7d743
+          key: birdnet-model-ae9c42ae50e39f4d70fb1e5a90549456f8357a183450b60afb88d3f1061f8928
       - name: Fetch the BirdNET model and labels
         # Best-effort, matching the behavioural-extension step in the test job:
         # a CDN outage warns instead of failing the build. When the fetch *does*
@@ -313,46 +307,43 @@ jobs:
           dir="$RUNNER_TEMP/birdnet-model"
           model="$dir/model.onnx"
           labels="$dir/labels.csv"
-          sha="2a0f9efba1a98e3193ad3dfcb8323116a7de88e39545f3619a7ea46e3bb7d743"
+          sha="ae9c42ae50e39f4d70fb1e5a90549456f8357a183450b60afb88d3f1061f8928"
+          lsha="88d976477fac81127ac8ac4c215c37749d0a6537944112ea606d321317cb7640"
           mkdir -p "$dir"
-          tag="models-v3.0-preview3"
-          gh="https://github.com/${GITHUB_REPOSITORY}/releases/download/$tag"
-          zen="https://zenodo.org/api/records/18247420/files"
-          mfile="BirdNET%2B_V3.0-preview3_Global_11K_FP32.onnx"
-          lfile="BirdNET%2B_V3.0-preview3_Global_11K_Labels.csv"
+          zen="https://zenodo.org/api/records/24362980/files"
+          mfile="BirdNET%2B_V3.0_Global_12K_FP16.onnx"
+          lfile="BirdNET%2B_V3.0_Global_12K_Labels.csv"
 
           if [ ! -f "$model" ]; then
-            curl -fsSL --retry 3 --retry-delay 5 --max-time 900 -o "$model" "$gh/$mfile" \
-              || curl -fsSL --retry 3 --retry-delay 5 --max-time 900 -o "$model" "$zen/$mfile/content" \
+            curl -fsSL --retry 3 --retry-delay 5 --max-time 900 -o "$model" "$zen/$mfile/content" \
               || { echo "::warning::could not fetch the model; inference tests will skip"; exit 0; }
           fi
           if [ ! -f "$labels" ]; then
-            curl -fsSL --retry 3 --retry-delay 5 --max-time 300 -o "$labels" "$gh/$lfile" \
-              || curl -fsSL --retry 3 --retry-delay 5 --max-time 300 -o "$labels" "$zen/$lfile/content" \
+            curl -fsSL --retry 3 --retry-delay 5 --max-time 300 -o "$labels" "$zen/$lfile/content" \
               || { echo "::warning::could not fetch the labels; inference tests will skip"; exit 0; }
           fi
 
           # A truncated or substituted model must never be allowed to "pass" by
           # silently skipping — a wrong checksum is a hard failure.
           echo "$sha  $model" | sha256sum -c -
+          echo "$lsha  $labels" | sha256sum -c -
 
-          # The geomodel, for the occurrence-filter test. Same release, same
-          # pinned checksums as the model catalogue, and the same rule:
-          # a download failure skips, a wrong checksum fails.
+          # BirdNET+ Geomodel V4.0 FP16, for the occurrence-filter test.
           geo="$dir/geomodel.onnx"
           geolabels="$dir/geomodel-labels.txt"
-          gfile="BirdNET%2B_Geomodel_V3.0.2_Global_12K_FP32.onnx"
-          glfile="BirdNET%2B_Geomodel_V3.0.2_Global_12K_Labels.txt"
+          geo_base="https://github.com/birdnet-team/geomodel/releases/download/v4.0"
+          gfile="BirdNET%2B_Geomodel_V4.0_Global_17K_FP16.onnx"
+          glfile="BirdNET%2B_Geomodel_V4.0_Global_17K_Labels.txt"
           if [ ! -f "$geo" ]; then
-            curl -fsSL --retry 3 --retry-delay 5 --max-time 300 -o "$geo" "$gh/$gfile" \
+            curl -fsSL --retry 3 --retry-delay 5 --max-time 300 -o "$geo" "$geo_base/$gfile" \
               || { echo "::warning::could not fetch the geomodel; inference tests will skip"; exit 0; }
           fi
           if [ ! -f "$geolabels" ]; then
-            curl -fsSL --retry 3 --retry-delay 5 --max-time 300 -o "$geolabels" "$gh/$glfile" \
+            curl -fsSL --retry 3 --retry-delay 5 --max-time 300 -o "$geolabels" "$geo_base/$glfile" \
               || { echo "::warning::could not fetch the geomodel labels; inference tests will skip"; exit 0; }
           fi
-          echo "b151f680a47de5371f39b3df129aea5946ac6baa039582274f833b42eaf992ea  $geo" | sha256sum -c -
-          echo "c15818db07e55978d909a9bcd916cd0615b0183f789227d9516059151787c784  $geolabels" | sha256sum -c -
+          echo "ba77c7e49da88e8aa9874edd9e414e10917e250073b1870d989fa50969be5496  $geo" | sha256sum -c -
+          echo "d29ac5169565bc26c89ec406bc969937622f0e41500ef9a40b959a1ec5e83615  $geolabels" | sha256sum -c -
 
           echo "BIRDNET_TEST_MODEL=$model"  >> "$GITHUB_ENV"
           echo "BIRDNET_TEST_LABELS=$labels" >> "$GITHUB_ENV"
@@ -426,6 +417,7 @@ jobs:
         # every CI run while reporting `10 passed`.
         run: |
           cargo test --test inference_e2e --test pipeline_e2e --test species_filter_e2e \
+            --test v301_geomodel_v4_e2e \
             --test a_lowered_species_threshold_reaches_the_model \
             --test v24_matches_birdnet_pi --test v24_range_filter_matches_birdnet_pi \
             -- --nocapture

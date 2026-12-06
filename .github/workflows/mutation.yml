@@ -127,7 +127,6 @@ concurrency:
 
 permissions:
   contents: read
-  pull-requests: write
   # Check 4 in scripts/check-ci-config.py reads each job's recent wall-clock
   # from the Actions API to compare it against the timeout it declares.
   actions: read
@@ -212,6 +211,9 @@ jobs:
     name: cargo-mutants on ${{ matrix.label }}
     runs-on: ubuntu-24.04
     needs: ffmpeg
+    permissions:
+      contents: read
+      pull-requests: write
     # Matrix-driven so the slow binary-crate shards get a longer budget. The
     # binary-crate shards (the binary's own src/daemon/ + src/capture/* modules)
     # relink the statically-bundled DuckDB per mutant, so the larger files are
@@ -637,8 +639,10 @@ jobs:
         # run every shard's full mutant set, so whole-file coverage stays
         # enforced on a cadence while PR feedback stays fast.
         if: github.event_name == 'pull_request'
+        env:
+          BASE_REF: ${{ github.base_ref }}
         run: |
-          git diff "origin/${{ github.base_ref }}"...HEAD > pr.diff
+          git diff "origin/${BASE_REF}"...HEAD > pr.diff
           echo "diff spans $(grep -c '^+++' pr.diff) file(s)"
 
       - name: Install Rust toolchain

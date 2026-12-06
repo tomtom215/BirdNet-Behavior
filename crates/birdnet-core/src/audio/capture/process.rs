@@ -86,7 +86,7 @@ impl Drop for CaptureProcess {
     }
 }
 
-/// Check if a path has a supported audio extension (.wav / .flac / .mp3).
+/// Check if a path has a supported audio extension (.wav / .flac / .mp3 / .ogg / .opus).
 pub(crate) fn is_audio_file(path: &Path) -> bool {
     path.extension()
         .and_then(|ext| ext.to_str())
@@ -94,6 +94,8 @@ pub(crate) fn is_audio_file(path: &Path) -> bool {
             ext.eq_ignore_ascii_case("wav")
                 || ext.eq_ignore_ascii_case("flac")
                 || ext.eq_ignore_ascii_case("mp3")
+                || ext.eq_ignore_ascii_case("ogg")
+                || ext.eq_ignore_ascii_case("opus")
         })
 }
 

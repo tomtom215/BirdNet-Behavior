@@ -458,8 +458,19 @@ pub(super) fn data_dir_of(db_path: &std::path::Path) -> std::path::PathBuf {
         )
 }
 
-/// [`crate::data_volume::on_container_layer`] for the badge, read once per
-/// database path for the life of the process.
+/// Whether the station's database lives on a container's ephemeral layer.
+///
+/// An in-memory database (`:memory:`, used by test fixtures) has no directory
+/// on disk and must never be probed via the current working directory.
+pub(super) fn on_container_layer_for_db(db_path: &std::path::Path) -> bool {
+    if db_path.as_os_str() == ":memory:" {
+        return false;
+    }
+    crate::data_volume::on_container_layer(&data_dir_of(db_path))
+}
+
+/// [`on_container_layer_for_db`] for the badge, read once per database path
+/// for the life of the process.
 ///
 /// The answer cannot change under a running process (a volume is not mounted
 /// into a container that is already running), and the call reads
@@ -468,12 +479,15 @@ pub(super) fn data_dir_of(db_path: &std::path::Path) -> std::path::PathBuf {
 fn on_container_layer_cached(db_path: &std::path::Path) -> bool {
     static CACHE: std::sync::Mutex<Vec<(std::path::PathBuf, bool)>> =
         std::sync::Mutex::new(Vec::new());
+    if db_path.as_os_str() == ":memory:" {
+        return false;
+    }
     if let Ok(cache) = CACHE.lock()
         && let Some((_, on)) = cache.iter().find(|(p, _)| p == db_path)
     {
         return *on;
     }
-    let on = crate::data_volume::on_container_layer(&data_dir_of(db_path));
+    let on = on_container_layer_for_db(db_path);
     if let Ok(mut cache) = CACHE.lock() {
         cache.retain(|(p, _)| p != db_path);
         cache.push((db_path.to_path_buf(), on));

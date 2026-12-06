@@ -49,8 +49,8 @@
 #   fetch + checksum round-trip — you vouch for the local file), and the
 #   classifier from a model file you already downloaded, which IS checked: it
 #   must have the sha256 and size this release pins, exactly as a download must.
-#   BIRDNET_SKIP_MODEL=1 instead skips the model altogether (~85 MB for BirdNET
-#   V2.4, ~555 MB for the V3.0 preview): place the files in <data>/models and
+#   BIRDNET_SKIP_MODEL=1 instead skips the model altogether (~193 MB for BirdNET+
+#   V3.0.1 + Geomodel V4.0, ~85 MB for BirdNET V2.4): place the files in <data>/models and
 #   restart afterwards.
 #
 # Exit status: 0 installed; 75 installed but the classifier could not be
@@ -62,7 +62,7 @@
 #   BIRDNET_SKIP_MODEL=1         do not download the model (stage it out-of-band)
 #   BIRDNET_LOCAL_MODEL=PATH     install the classifier from this file, as --local-model
 #   BIRDNET_MODEL_RETRY_WAITS="30 90"  seconds between attempts at the model download
-#   BIRDNET_CLASSIFIER=ID        birdnet-v24 (default) or birdnet-v3, as --classifier
+#   BIRDNET_CLASSIFIER=ID        birdnet-v3 (default) or birdnet-v24, as --classifier
 #                                (the flag wins; an existing station keeps its own)
 #   BIRDNET_NONINTERACTIVE=1     never prompt; take env/config/defaults
 #   BIRDNET_LISTEN=HOST:PORT     dashboard bind address (default 0.0.0.0:8502)
@@ -191,7 +191,7 @@ SERVICE_WAS_RUNNING=0
 # ---------------------------------------------------------------------------
 CLASSIFIER_V24="birdnet-v24"
 CLASSIFIER_V3="birdnet-v3"
-DEFAULT_CLASSIFIER="${CLASSIFIER_V24}"
+DEFAULT_CLASSIFIER="${CLASSIFIER_V3}"
 
 # What the operator asked for (--classifier, else BIRDNET_CLASSIFIER); empty
 # means "no preference". resolve_classifier turns it, together with whatever
@@ -209,23 +209,20 @@ V24_MODEL_FILE="birdnet-v24.onnx"
 V24_LABELS_FILE="birdnet-v24_labels.txt"
 V24_RANGE_FILE="birdnet-v24-range-v2.onnx"
 
-# BirdNET+ V3.0 preview (opt-in; what every install before V2.4 became the
-# default runs): FP32 ONNX (~541 MB) + labels, and the BirdNET geomodel V3.0.2
-# (~14 MB) + its own labels, which score a different species list (12 012
-# against 11 560) and are matched to the classifier's by name.
+# BirdNET+ V3.0.1 Global 12K (the default for new installs): FP16 ONNX (~174 MB,
+# Apache-2.0, 3.0 s windows at 32 kHz) + labels, and BirdNET+ Geomodel V4.0
+# (~19 MB, Apache-2.0, 17 612 species joined deterministically by birdnet_id).
 V3_MODEL_ID="birdnet-v3"
 V3_GEOMODEL_ID="birdnet-v3-geomodel"
 V3_MODEL_FILE="birdnet-v3.onnx"
 V3_LABELS_FILE="birdnet-v3_labels.csv"
 GEOMODEL_FILE="birdnet-v3-geomodel.onnx"
 GEOMODEL_LABELS_FILE="birdnet-v3-geomodel_labels.txt"
-# The names this installer gave those four files before the binary installed
-# them (the publishers' own names). A station's config may name them; the
-# update moves it onto the names above once the binary has adopted the files.
-V3_LEGACY_MODEL_FILE="BirdNET+_V3.0-preview3_Global_11K_FP32.onnx"
-V3_LEGACY_LABELS_FILE="BirdNET+_V3.0-preview3_Global_11K_Labels.csv"
-GEOMODEL_LEGACY_FILE="BirdNET+_Geomodel_V3.0.2_Global_12K_FP32.onnx"
-GEOMODEL_LEGACY_LABELS_FILE="BirdNET+_Geomodel_V3.0.2_Global_12K_Labels.txt"
+# Upstream filenames adopted in place by `--install-model` when already present.
+V3_LEGACY_MODEL_FILE="BirdNET+_V3.0_Global_12K_FP16.onnx"
+V3_LEGACY_LABELS_FILE="BirdNET+_V3.0_Global_12K_Labels.csv"
+GEOMODEL_LEGACY_FILE="BirdNET+_Geomodel_V4.0_Global_17K_FP16.onnx"
+GEOMODEL_LEGACY_LABELS_FILE="BirdNET+_Geomodel_V4.0_Global_17K_Labels.txt"
 
 # ---------------------------------------------------------------------------
 # When the classifier cannot be installed (OOB-20; decision 7 of 2026-11-25).
@@ -1245,15 +1242,15 @@ select_classifier() {
             ;;
         birdnet-v3)
             CLASSIFIER="${V3_MODEL_ID}"
-            CLASSIFIER_NAME="BirdNET+ V3.0"
+            CLASSIFIER_NAME="BirdNET+ V3.0.1"
             MODEL_FILE="${V3_MODEL_FILE}"
             LABELS_FILE="${V3_LABELS_FILE}"
             FILTER_ID="${V3_GEOMODEL_ID}"
-            MODEL_SIZE_HINT="~541 MB"
-            REQUIRED_FREE_MB=1100
+            MODEL_SIZE_HINT="~174 MB"
+            REQUIRED_FREE_MB=750
             ;;
         *)
-            fatal "Unknown classifier '$1'. Choose ${CLASSIFIER_V24} (the default) or ${CLASSIFIER_V3}."
+            fatal "Unknown classifier '$1'. Choose ${CLASSIFIER_V3} (the default) or ${CLASSIFIER_V24}."
             ;;
     esac
 }
@@ -1279,7 +1276,7 @@ config_value() {
 resolve_classifier() {
     local requested="${CLASSIFIER_REQUEST}"
     if [ -n "${requested}" ] && ! valid_classifier_id "${requested}"; then
-        fatal "Unknown classifier '${requested}'. Choose ${CLASSIFIER_V24} (the default) or ${CLASSIFIER_V3}."
+        fatal "Unknown classifier '${requested}'. Choose ${CLASSIFIER_V3} (the default) or ${CLASSIFIER_V24}."
     fi
 
     local chosen how kept_model=""
@@ -1297,6 +1294,9 @@ resolve_classifier() {
     elif [ -f "${MODEL_DIR}/${V3_MODEL_FILE}" ] || [ -f "${MODEL_DIR}/${V3_LEGACY_MODEL_FILE}" ]; then
         how="v3-files"
         chosen="${CLASSIFIER_V3}"
+    elif [ -f "${MODEL_DIR}/${V24_MODEL_FILE}" ]; then
+        how="v24-files"
+        chosen="${CLASSIFIER_V24}"
     else
         how="default"
         chosen="${DEFAULT_CLASSIFIER}"
@@ -1334,10 +1334,17 @@ resolve_classifier() {
             info "  a station restored from a backup must not change networks under its history."
             info "  Pass --classifier ${CLASSIFIER_V24} to use BirdNET V2.4 instead."
             ;;
+        v24-files)
+            CLASSIFIER_SUMMARY="$(classifier_summary "${chosen}")"
+            info "Classifier: ${CLASSIFIER_SUMMARY}."
+            info "  The BirdNET V2.4 model is already in ${MODEL_DIR} and there is no ${CONFIG_FILE}, so this keeps it:"
+            info "  a station restored from a backup must not change networks under its history."
+            info "  Pass --classifier ${CLASSIFIER_V3} to use BirdNET+ V3.0.1 instead."
+            ;;
         default)
             CLASSIFIER_SUMMARY="$(classifier_summary "${chosen}")"
             info "Classifier: ${CLASSIFIER_SUMMARY}."
-            info "  (the default; pass --classifier ${CLASSIFIER_V3} on a new install for the BirdNET+ V3.0 preview.)"
+            info "  (the default; pass --classifier ${CLASSIFIER_V24} on a new install for BirdNET-Pi V2.4 parity.)"
             ;;
     esac
 }
@@ -1346,7 +1353,7 @@ resolve_classifier() {
 classifier_summary() {
     case "$1" in
         birdnet-v24) printf '%s' "BirdNET V2.4 + range filter v2 — the network BirdNET-Pi and birdnet-go run" ;;
-        *)           printf '%s' "BirdNET+ V3.0 preview — a different network from BirdNET-Pi's; its detections differ by design" ;;
+        *)           printf '%s' "BirdNET+ V3.0.1 + Geomodel V4.0 (Apache-2.0, 12K species)" ;;
     esac
 }
 
@@ -1446,8 +1453,8 @@ download_classifier() {
     info "  The binary checks each file's sha256 and size before it keeps it, resumes a"
     info "  download that drops, and tries its origins $(model_attempts) time(s) before giving up."
     case "${CLASSIFIER}" in
-        "${CLASSIFIER_V24}") info "  BirdNET is licensed CC BY-NC-SA 4.0: free to use, but not for commercial purposes." ;;
-        *)                   info "  BirdNET+ V3.0 is licensed CC BY-SA 4.0." ;;
+        "${CLASSIFIER_V24}") info "  BirdNET V2.4 is licensed CC BY-NC-SA 4.0: free to use, but not for commercial purposes." ;;
+        *)                   info "  BirdNET+ V3.0.1 is licensed Apache-2.0." ;;
     esac
 
     install -d -m 0750 -o "${SERVICE_USER}" -g "${SERVICE_USER}" "${MODEL_DIR}"
@@ -1497,7 +1504,7 @@ download_occurrence_filter() {
         return 0
     fi
     local what="the BirdNET V2.4 range filter v2 (~30 MB)"
-    [ "${FILTER_ID}" = "${V3_GEOMODEL_ID}" ] && what="the BirdNET geomodel (~14 MB) + labels"
+    [ "${FILTER_ID}" = "${V3_GEOMODEL_ID}" ] && what="the BirdNET+ Geomodel V4.0 (~19 MB) + labels"
 
     info "Installing ${what} with ${BINARY_NAME} --install-model ${FILTER_ID}…"
     info "  This is the species occurrence filter: it drops birds that do not"
@@ -2126,7 +2133,7 @@ OOMPolicy=stop
 # (see ExecStartPre= above); listing it here would break namespace setup.
 ProtectSystem=strict
 ProtectHome=read-only
-ReadWritePaths=${DATA_DIR} ${CONFIG_DIR} /run /var/log
+ReadWritePaths=${DATA_DIR} ${CONFIG_DIR}
 PrivateTmp=yes
 ProtectKernelLogs=yes
 ProtectKernelModules=yes
@@ -3711,7 +3718,7 @@ PLIST
     echo "     System Settings → Privacy & Security → Microphone."
     echo "  4. Open http://localhost:8502"
     echo "     The classifier's files are in ${MAC_DATA_DIR}/models; MODEL_PATH in the config names them."
-    echo "     New installs take --classifier birdnet-v24 (default) or birdnet-v3; an existing config is kept."
+    echo "     New installs take --classifier birdnet-v3 (default) or birdnet-v24; an existing config is kept."
     echo "  Uninstall any time with:  ./uninstall.sh   (or --purge to remove data too)"
 }
 
@@ -3815,12 +3822,11 @@ Options:
   -v, --version X.Y.Z   Install a specific release (default: latest stable).
                         The VERSION environment variable is still honoured too.
       --classifier ID   Which classifier a NEW install runs (also: BIRDNET_CLASSIFIER):
-                          birdnet-v24  BirdNET V2.4 + its range filter v2 (default).
+                          birdnet-v3   BirdNET+ V3.0.1 Global 12K + Geomodel V4.0 (default).
+                                       Apache-2.0, 12K species, 3.0 s @ 32 kHz. ~193 MB.
+                          birdnet-v24  BirdNET V2.4 + its range filter v2.
                                        The network BirdNET-Pi and birdnet-go run,
-                                       so detections agree with theirs. ~85 MB.
-                          birdnet-v3   BirdNET+ V3.0 preview + the BirdNET geomodel.
-                                       A different network; detections differ from
-                                       BirdNET-Pi's by design. ~555 MB.
+                                       for BirdNET-Pi parity and migrations. ~85 MB.
                         An existing station keeps the classifier its config names:
                         install, update, repair and reinstall never change it.
       --local-model PATH

@@ -633,7 +633,7 @@ impl DaemonLoop {
         // backpressure instead of dead-locking an undrained queue.
         if process_existing {
             self.apply_threshold_floor();
-            self.process_existing_files(watch_dir);
+            self.process_existing_files(watch_dir, stop_rx);
         }
         loop {
             self.heartbeat.fetch_add(1, Ordering::Relaxed);
@@ -903,7 +903,7 @@ impl DaemonLoop {
     /// decoded part-written and then again by the watcher when the recorder
     /// finished it. Each file read here is claimed in `in_flight` like the
     /// loop's, and its events carry the claim.
-    fn process_existing_files(&mut self, dir: &Path) {
+    fn process_existing_files(&mut self, dir: &Path, stop_rx: &mpsc::Receiver<()>) {
         let entries = match std::fs::read_dir(dir) {
             Ok(entries) => entries,
             Err(e) => {
@@ -916,22 +916,42 @@ impl DaemonLoop {
             }
         };
 
+        // Sort chronologically by filename so corroboration, duplicate and
+        // noise memory see backlog files in the order they were recorded, and
+        // check `stop_rx` + bump `heartbeat` on each file so a large backlog
+        // neither ignores shutdown nor trips the systemd watchdog.
+        let mut paths: Vec<(PathBuf, bool)> = entries
+            .flatten()
+            .filter_map(|entry| {
+                let path = entry.path();
+                if !path.is_file() || !is_audio_file(&path) {
+                    return None;
+                }
+                let recently_written = entry
+                    .metadata()
+                    .and_then(|m| m.modified())
+                    .ok()
+                    .and_then(|t| t.elapsed().ok())
+                    .is_none_or(|age| age < FILE_SETTLE);
+                Some((path, recently_written))
+            })
+            .collect();
+        paths.sort_by(|a, b| a.0.cmp(&b.0));
+
         let mut count = 0_u32;
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if !path.is_file() || !is_audio_file(&path) {
-                continue;
+        for (path, recently_written) in paths {
+            if stop_rx.try_recv().is_ok() {
+                tracing::info!(
+                    count,
+                    "stopping existing-file backlog early on shutdown signal"
+                );
+                return;
             }
-            let recently_written = entry
-                .metadata()
-                .and_then(|m| m.modified())
-                .ok()
-                .and_then(|t| t.elapsed().ok())
-                .is_none_or(|age| age < FILE_SETTLE);
             if recently_written {
                 self.pending.note(path, Instant::now());
                 continue;
             }
+            self.heartbeat.fetch_add(1, Ordering::Relaxed);
             let correlation_id = new_event_correlation_id();
             // As in the live loop: a backlog the station restarts into is read
             // by the same classifiers, and one failing them is no less broken.
@@ -1076,15 +1096,20 @@ pub fn fit_pipeline_to_classifiers(
     if longest != shortest {
         #[allow(clippy::cast_precision_loss)]
         let ratio = longest as f32 / shortest as f32;
+        // Preserve the operator's configured overlap relative to the shortest
+        // classifier window instead of silently discarding `chunk_overlap_secs`.
+        let step_secs = (shortest_secs - pipeline_config.chunk_overlap_secs).max(0.1);
         tracing::info!(
             longest_window_secs = longest_secs,
             shortest_window_secs = shortest_secs,
+            step_secs,
+            overlap_secs = pipeline_config.chunk_overlap_secs,
             extra_inference_ratio = ratio,
             "classifiers want different windows: chunking to the longest and stepping by the \
-             shortest, so no classifier sees less than it would alone. Classifiers with the \
-             longer window run proportionally more inferences"
+             shortest (minus configured overlap), so no classifier sees less than it would alone. \
+             Classifiers with the longer window run proportionally more inferences"
         );
-        pipeline_config.chunk_step_secs = Some(shortest_secs);
+        pipeline_config.chunk_step_secs = Some(step_secs);
     }
 
     // The longest window across the loaded classifiers. For the one classifier

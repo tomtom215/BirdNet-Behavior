@@ -257,6 +257,20 @@ fn infer_chunk(
             windows.push((idx, false));
             continue;
         };
+        // Check silence on the exact prefix this classifier will read when its
+        // window is strictly shorter than the chunk's primary window and the
+        // full window itself has variation (`!is_constant(input)`): in
+        // multi-window setups a shorter classifier window can be all-zeros
+        // while the longer window has sound near its tail, which would trigger
+        // V3.0-preview3 NaNs and false privacy masking.
+        let win_len = registered.spec.window_samples.min(input.len());
+        if win_len > 0
+            && win_len < input.len()
+            && crate::detection::pipeline::is_constant(&input[..win_len])
+            && !crate::detection::pipeline::is_constant(input)
+        {
+            continue;
+        }
         let inference_started = Instant::now();
         let prediction = match registered.model.predict_chunk(
             input,
@@ -1417,6 +1431,13 @@ mod tests {
         }
         w.finalize().unwrap();
 
+        if noise.is_enabled() {
+            for idx in 0..registry.len() {
+                if let Some(m) = registry.model_mut(idx) {
+                    m.model.watch_noise_classes(noise.classes());
+                }
+            }
+        }
         let filters = ChunkFilters {
             privacy: PrivacyFilter::new(0.0),
             noise,

@@ -367,21 +367,67 @@ pub fn apply_update(
     }
 
     let declared_len = resp.content_length();
-    let bytes =
-        read_body_capped(resp, declared_len, MAX_ASSET_BYTES).map_err(UpdateError::Network)?;
-
-    // 2. Verify integrity *before* writing anything to disk, so a corrupt or
-    //    tampered download never lands next to the running binary. There is no
-    //    "no checksum" branch here any more: `require_checksum` above made that
-    //    state unreachable.
-    verify_integrity(&bytes, expected_sha256)?;
-    tracing::info!("update asset sha256 verified");
-
+    if let Some(len) = declared_len
+        && len > MAX_ASSET_BYTES
     {
-        let mut f = fs::File::create(&download_path)?;
-        f.write_all(&bytes)?;
-        f.sync_all()?;
+        return Err(UpdateError::Network(format!(
+            "update asset exceeds {MAX_ASSET_BYTES} bytes ({len} bytes)"
+        )));
     }
+
+    // 2. Stream directly to a hidden staging file while hashing SHA-256
+    //    incrementally so a 100+ MB release tarball never spikes heap RAM on
+    //    a 1 GiB Raspberry Pi (`R-1`). On size overrun or digest mismatch,
+    //    remove the staging file before returning.
+    let actual_sha256 = {
+        use sha2::{Digest as _, Sha256};
+        use std::io::Read as _;
+
+        let mut resp = resp;
+        let mut f = fs::File::create(&download_path)?;
+        let mut hasher = Sha256::new();
+        let mut buf = vec![0u8; 64 * 1024].into_boxed_slice();
+        let mut total: u64 = 0;
+        loop {
+            let n = resp.read(&mut buf).map_err(|e| {
+                let _ = fs::remove_file(&download_path);
+                UpdateError::Network(format!("download read failed: {e}"))
+            })?;
+            if n == 0 {
+                break;
+            }
+            total = total.saturating_add(n as u64);
+            if total > MAX_ASSET_BYTES {
+                drop(f);
+                let _ = fs::remove_file(&download_path);
+                return Err(UpdateError::Network(format!(
+                    "update asset exceeded {MAX_ASSET_BYTES} bytes during download"
+                )));
+            }
+            hasher.update(&buf[..n]);
+            if let Err(e) = f.write_all(&buf[..n]) {
+                drop(f);
+                let _ = fs::remove_file(&download_path);
+                return Err(e.into());
+            }
+        }
+        f.sync_all()?;
+        let digest = hasher.finalize();
+        let mut hex = String::with_capacity(64);
+        for b in digest {
+            use std::fmt::Write as _;
+            let _ = write!(hex, "{b:02x}");
+        }
+        hex
+    };
+
+    if !actual_sha256.eq_ignore_ascii_case(expected_sha256) {
+        let _ = fs::remove_file(&download_path);
+        return Err(UpdateError::Integrity(format!(
+            "sha256 mismatch: expected {expected_sha256}, got {actual_sha256}"
+        )));
+    }
+    tracing::info!("update asset sha256 verified");
 
     // 2. If the asset is a tar.gz, extract it and pull the binary out.
     if is_tarball_url(asset_url) {
@@ -667,6 +713,7 @@ fn parse_sha256sums(contents: &str, filename: &str) -> Option<String> {
 }
 
 /// Compute the lowercase hex SHA-256 of `bytes`.
+#[cfg(test)]
 fn sha256_hex(bytes: &[u8]) -> String {
     use sha2::{Digest, Sha256};
     use std::fmt::Write as _;
@@ -728,6 +775,7 @@ fn require_checksum(supplied: Option<&str>) -> Result<&str, UpdateError> {
 /// # Errors
 ///
 /// Returns `UpdateError::Integrity` when the computed digest differs.
+#[cfg(test)]
 fn verify_integrity(bytes: &[u8], expected_hex: &str) -> Result<(), UpdateError> {
     let actual = sha256_hex(bytes);
     if actual.eq_ignore_ascii_case(expected_hex.trim()) {

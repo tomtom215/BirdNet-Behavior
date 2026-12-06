@@ -488,7 +488,8 @@ pub fn client() -> Result<reqwest::Client, S3Error> {
 ///
 /// [`S3Error::Transport`] if the TLS stack will not initialise.
 pub fn client_with_timeouts(connect: Duration, read: Duration) -> Result<reqwest::Client, S3Error> {
-    reqwest::Client::builder()
+    crate::egress_guard::guarded_client_builder()
+        .redirect(crate::egress_guard::same_origin_redirects())
         .connect_timeout(connect)
         .read_timeout(read)
         .user_agent(concat!("BirdNet-Behavior/", env!("CARGO_PKG_VERSION")))

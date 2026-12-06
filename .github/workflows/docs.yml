@@ -40,10 +40,10 @@ name: Docs
 # against synthetic tags before the real build does.
 
 on:
+  release:
+    types: [published]
   push:
     branches: [main]
-    # A release tag moves the site root to that release.
-    tags: ["v[0-9]+.[0-9]+.[0-9]+"]
     paths:
       - "docs/book/**"
       - "docs/book-theme/**"

@@ -179,6 +179,9 @@ pub struct BirdNetModel {
     /// give it, so [`Self::score_of_last_window`] can tell "scored zero" from
     /// "gave no number". Overwritten by every window; empty before the first.
     last_scores: Vec<f32>,
+    /// Cached index of the session output carrying class scores, resolved once
+    /// at load time via [`class_output_index`].
+    class_output_idx: usize,
     /// Output indices by scientific name, found once at load, so "what did you
     /// score this species" is a lookup rather than a scan of every label. A
     /// name a label file repeats maps to every index that carries it.
@@ -304,6 +307,8 @@ impl BirdNetModel {
 
         let human_indices = human_indices(&labels);
         let class_index = class_index(&labels);
+        let class_output_idx =
+            class_output_index(&session_output_descriptors(&session), labels.len());
         let model = Self {
             session,
             labels,
@@ -314,6 +319,7 @@ impl BirdNetModel {
             warned_non_finite: false,
             last_non_finite: 0,
             last_scores: Vec::new(),
+            class_output_idx,
             class_index,
             human_indices,
             noise_indices: Vec::new(),
@@ -343,6 +349,8 @@ impl BirdNetModel {
 
         let human_indices = human_indices(&labels);
         let class_index = class_index(&labels);
+        let class_output_idx =
+            class_output_index(&session_output_descriptors(&session), labels.len());
         let model = Self {
             session,
             labels,
@@ -353,6 +361,7 @@ impl BirdNetModel {
             warned_non_finite: false,
             last_non_finite: 0,
             last_scores: Vec::new(),
+            class_output_idx,
             class_index,
             human_indices,
             noise_indices: Vec::new(),
@@ -564,9 +573,13 @@ impl BirdNetModel {
 
             // Held to its species' storable bar as well as the floor, before
             // the top-N cut below (ACC-04): a class the station would drop
-            // must not take a slot from one it would store.
+            // must not take a slot from one it would store. Non-animal sound
+            // classes (Engine, Wind, Vehicle, Speech, ...) are likewise
+            // excluded before top-N — privacy and noise rules read them
+            // directly from `flat_logits` via `human_indices`/`noise_indices`.
             if confidence >= self.config.confidence_threshold
                 && let Some(label) = self.labels.get(i)
+                && !crate::detection::sound_class::is_sound_label(label)
                 && self
                     .storable
                     .as_ref()
@@ -870,21 +883,7 @@ impl BirdNetModel {
     /// Each output's name and trailing dimension, for
     /// [`class_output_index`].
     fn output_descriptors(&self) -> Vec<(String, Option<usize>)> {
-        self.session
-            .outputs()
-            .iter()
-            .map(|o| {
-                let width = match o.dtype() {
-                    ValueType::Tensor { shape, .. } => shape
-                        .last()
-                        .copied()
-                        .and_then(|d| usize::try_from(d).ok())
-                        .filter(|d| *d >= 1),
-                    _ => None,
-                };
-                (o.name().to_owned(), width)
-            })
-            .collect()
+        session_output_descriptors(&self.session)
     }
 
     /// Refuse a model whose class scores are not `f32` (MMP-18): they are
@@ -905,9 +904,9 @@ impl BirdNetModel {
         }
     }
 
-    /// Which output carries the class scores. See [`class_output_index`].
-    fn class_output(&self) -> usize {
-        class_output_index(&self.output_descriptors(), self.labels.len())
+    /// Which output carries the class scores, resolved once at load time.
+    const fn class_output(&self) -> usize {
+        self.class_output_idx
     }
 
     /// The width of the model's class output — how many classes it scores —
@@ -1415,36 +1414,35 @@ pub const fn infer_sample_rate_from_shape(input_shape: &[usize]) -> u32 {
 
 /// Window length assumed for a model whose tensor shape does not state one.
 ///
-/// 144 000 samples: 4.5 s at 32 kHz, the empirical optimum from the
-/// chunk-length sweep in `docs/architecture/15-model-chunking.md`, and the
-/// same number V2.4 used at 48 kHz.
-pub const DYNAMIC_WINDOW_SAMPLES: usize = 144_000;
+/// 96 000 samples: 3.0 s at 32 kHz, matching BirdNET+ V3.0.1 /
+/// BirdNET-Analyzer v3.0.0's default segment size (`segment_size_s = 3.0`) and
+/// aligning with BirdNET V2.4's 3.0 s window without trailing silence padding.
+pub const DYNAMIC_WINDOW_SAMPLES: usize = 96_000;
 
 /// Pure helper: derive the recommended chunk length in samples from any ONNX input shape.
 ///
 /// Fixed-shape models report their own training length directly. Dynamic shapes
-/// (V3.0 preview) default to 144 000 samples (= 4.5 s × 32 kHz), the empirical
-/// optimum from the chunk-length sweep documented in
-/// `docs/architecture/15-model-chunking.md`.
+/// (BirdNET+ V3.0.1) default to [`DYNAMIC_WINDOW_SAMPLES`] (96 000 = 3.0 s × 32 kHz).
 #[must_use]
 pub const fn recommended_chunk_samples_from_shape(input_shape: &[usize]) -> usize {
     match input_shape {
         [_, n] | [_, _, n] if *n > 1 => *n,
-        _ => 144_000,
+        _ => DYNAMIC_WINDOW_SAMPLES,
     }
 }
 
 /// Resolve the expected input length the tensor builder pads/truncates to.
 ///
-/// Returns the trained length for fixed-shape models and 144 000 for dynamic
-/// V3.0-style shapes. Returns `None` for shapes the pipeline cannot handle
+/// Returns the trained length for fixed-shape models and
+/// [`DYNAMIC_WINDOW_SAMPLES`] (96 000 = 3.0 s @ 32 kHz) for dynamic V3.0-style
+/// shapes. Returns `None` for shapes the pipeline cannot handle
 /// (e.g. rank > 3, or rank-2 with leading dim > 1). Kept separate from
 /// `recommended_chunk_samples_from_shape` because the latter is part of the
 /// public per-model recommendation API and tolerates a wider input domain.
 const fn expected_input_length(input_shape: &[usize]) -> Option<usize> {
     match input_shape {
         [_, n] | [_, _, n] if *n > 1 => Some(*n),
-        [1] | [1, 1] | [1, 1, 1] => Some(144_000),
+        [1] | [1, 1] | [1, 1, 1] => Some(DYNAMIC_WINDOW_SAMPLES),
         _ => None,
     }
 }
@@ -1518,17 +1516,18 @@ pub const fn logit_slope(sensitivity: f32) -> f32 {
 /// for the reason `Scoring::human_confidence` reads it as speech: a damaged output
 /// must not be able to switch the privacy filter off.
 fn human_rank(raw_scores: &[f32], human_indices: &[usize]) -> Option<usize> {
-    human_indices
-        .iter()
-        .filter_map(|&i| raw_scores.get(i))
-        .map(|&raw| {
-            if raw.is_finite() {
-                raw_scores.iter().filter(|&&other| other > raw).count()
-            } else {
-                0
-            }
-        })
-        .min()
+    let mut best_human: Option<f32> = None;
+    for &i in human_indices {
+        let Some(&raw) = raw_scores.get(i) else {
+            continue;
+        };
+        if !raw.is_finite() {
+            return Some(0);
+        }
+        best_human = Some(best_human.map_or(raw, |cur| cur.max(raw)));
+    }
+    let best = best_human?;
+    Some(raw_scores.iter().filter(|&&other| other > best).count())
 }
 
 /// The ONNX Runtime environment every session in this process is created
@@ -1598,36 +1597,29 @@ fn class_index(labels: &LabelSet) -> HashMap<String, Vec<usize>> {
     by_name
 }
 
+/// Name and static last dimension of every output on a session, for
+/// [`class_output_index`] and [`embedding_output_index`].
+fn session_output_descriptors(session: &Session) -> Vec<(String, Option<usize>)> {
+    session
+        .outputs()
+        .iter()
+        .map(|o| {
+            let width = match o.dtype() {
+                ValueType::Tensor { shape, .. } => shape
+                    .last()
+                    .copied()
+                    .and_then(|d| usize::try_from(d).ok())
+                    .filter(|d| *d >= 1),
+                _ => None,
+            };
+            (o.name().to_owned(), width)
+        })
+        .collect()
+}
+
 /// Apply sigmoid function: `1 / (1 + exp(-x))`.
 fn sigmoid(x: f32) -> f32 {
     1.0 / (1.0 + (-x).exp())
-}
-
-impl crate::inference::classifier::Classifier for BirdNetModel {
-    fn labels(&self) -> &LabelSet {
-        &self.labels
-    }
-
-    fn input_spec(&self) -> InputSpec {
-        input_spec_from_shape(&self.input_shape)
-    }
-
-    fn infer(&mut self, window: &[f32]) -> Result<Vec<f32>, InferenceError> {
-        let input_tensor = self.build_input_tensor(window)?;
-        let output_idx = self.class_output();
-        let outputs = self
-            .session
-            .run(ort::inputs![input_tensor])
-            .map_err(|e| InferenceError::Runtime(e.to_string()))?;
-        // V3.0 exposes `embeddings` then `predictions`; V2.4 has one output.
-        // The same selection `predict_chunk` makes, and for the same reason:
-        // scoring the embeddings would silently return 1 280 meaningless
-        // numbers that still look like a prediction vector.
-        let (_shape, flat) = outputs[output_idx]
-            .try_extract_tensor::<f32>()
-            .map_err(|e| InferenceError::Runtime(format!("cannot extract logits: {e}")))?;
-        Ok(flat.to_vec())
-    }
 }
 
 #[cfg(test)]
@@ -2044,37 +2036,6 @@ mod tests {
             m.expects_raw_audio(),
             "a model whose declared input is a sample count takes the waveform"
         );
-    }
-
-    /// **The `Classifier` trait's `infer` had no test at all.** Every
-    /// inference assertion in this file goes through `predict`/`predict_chunk`
-    /// — the concrete path — so the trait method Stage 1 extracted could have
-    /// returned any constant vector and nothing would have said otherwise.
-    /// `cargo-mutants` reported exactly that: four surviving mutants replacing
-    /// its body with `Ok(vec![])`, `Ok(vec![0.0])`, `Ok(vec![1.0])` and
-    /// `Ok(vec![-1.0])`.
-    ///
-    /// `tiny_v30_test.onnx` returns `audio[i]` at output `i`, so the scores
-    /// are checkable rather than merely countable — the assertion names the
-    /// values, not just the length, and each of the four constants fails it.
-    #[test]
-    fn the_classifier_trait_returns_this_model_s_own_scores() {
-        use crate::inference::classifier::Classifier;
-        let mut m = load_tiny_v30();
-        let window: Vec<f32> = (0..96_000).map(|i| (i % 13) as f32 * 0.25).collect();
-        let scores = Classifier::infer(&mut m, &window).expect("the tiny V3.0 model infers");
-        assert_eq!(
-            scores.len(),
-            11,
-            "one score per label, not a constant vector"
-        );
-        for (i, score) in scores.iter().enumerate() {
-            assert!(
-                (score - window[i]).abs() < 1e-6,
-                "score {i} is {score}, expected the fixture's own {}",
-                window[i]
-            );
-        }
     }
 
     /// A 96 000-sample window whose first eleven values are `head` (the tiny V3.0
@@ -2808,13 +2769,11 @@ mod tests {
 
     #[test]
     fn recommended_chunk_samples_dynamic_picks_optimal() {
-        // The empirical optimum from the bundled-WAV sweep: 144 000 samples
-        // = 4.5 s × 32 kHz, where Pica pica confidence climbs from 0.52
-        // (at 3.0 s × 32 kHz = 96 000) to 0.72.
-        // See docs/architecture/15-model-chunking.md.
-        assert_eq!(recommended_chunk_samples_from_shape(&[1]), 144_000);
-        assert_eq!(recommended_chunk_samples_from_shape(&[1, 1]), 144_000);
-        assert_eq!(recommended_chunk_samples_from_shape(&[1, 1, 1]), 144_000);
+        // BirdNET+ V3.0.1 / BirdNET-Analyzer v3.0.0 default: 96 000 samples
+        // = 3.0 s × 32 kHz.
+        assert_eq!(recommended_chunk_samples_from_shape(&[1]), 96_000);
+        assert_eq!(recommended_chunk_samples_from_shape(&[1, 1]), 96_000);
+        assert_eq!(recommended_chunk_samples_from_shape(&[1, 1, 1]), 96_000);
     }
 
     #[test]
@@ -2827,12 +2786,12 @@ mod tests {
     }
 
     #[test]
-    fn recommended_chunk_secs_matches_45s_for_v30_dynamic() {
-        // V3.0 dynamic: 144 000 / 32 000 = 4.5 s exactly.
+    fn recommended_chunk_secs_matches_3s_for_v30_dynamic() {
+        // V3.0.1 dynamic: 96 000 / 32 000 = 3.0 s exactly.
         let samples = recommended_chunk_samples_from_shape(&[1, 1]);
         let rate = infer_sample_rate_from_shape(&[1, 1]);
         let secs = samples as f32 / rate as f32;
-        assert!((secs - 4.5).abs() < 1e-6, "got {secs}, expected 4.5");
+        assert!((secs - 3.0).abs() < 1e-6, "got {secs}, expected 3.0");
     }
 
     #[test]
@@ -2849,9 +2808,9 @@ mod tests {
         assert_eq!(expected_input_length(&[1, 144_000]), Some(144_000));
         assert_eq!(expected_input_length(&[1, 1, 144_000]), Some(144_000));
         assert_eq!(expected_input_length(&[1, 96_000]), Some(96_000));
-        assert_eq!(expected_input_length(&[1]), Some(144_000));
-        assert_eq!(expected_input_length(&[1, 1]), Some(144_000));
-        assert_eq!(expected_input_length(&[1, 1, 1]), Some(144_000));
+        assert_eq!(expected_input_length(&[1]), Some(96_000));
+        assert_eq!(expected_input_length(&[1, 1]), Some(96_000));
+        assert_eq!(expected_input_length(&[1, 1, 1]), Some(96_000));
     }
 
     #[test]
@@ -3297,20 +3256,24 @@ mod tests {
         )
         .expect("tiny V2.4 model loads");
         let mut audio = vec![0.5_f32; 144_000];
+        audio[0] = 0.9;
         audio[3] = 0.9;
         let chunk = m
             .predict_chunk(&audio, "2026-05-19", "09:00:00", 0.0, 3.0, 20)
             .expect("predict");
-        let human = chunk
-            .detections
-            .iter()
-            .find(|d| d.common_name == "Human")
-            .expect("at threshold 0.0 the human class is a detection");
         assert!(
-            (chunk.human_score - human.confidence).abs() < 1e-6,
-            "score {} vs detection confidence {}",
+            !chunk.detections.iter().any(|d| d.common_name == "Human"),
+            "human/sound classes are filtered out of wildlife detections before top-N"
+        );
+        let bird = chunk
+            .detections
+            .first()
+            .expect("at threshold 0.0 the bird class at index 0 is a detection");
+        assert!(
+            (chunk.human_score - bird.confidence).abs() < 1e-6,
+            "score {} vs bird detection confidence {}",
             chunk.human_score,
-            human.confidence
+            bird.confidence
         );
         assert!(
             (chunk.human_score - compute_confidence(0.9, 1.25, false)).abs() < 1e-6,
@@ -3628,9 +3591,9 @@ mod input_spec_tests {
         assert!((spec.window_secs() - 3.0).abs() < 1e-6);
     }
 
-    /// The real V3.0 model reports a fully-dynamic shape. Verified against the
-    /// genuine 541 MB artifact (sha256 2a0f9efb…b7d743): `[1, 1]` → 32 kHz,
-    /// 144 000 samples, waveform, 4.5 s.
+    /// The real V3.0.1 model reports a fully-dynamic shape. Verified against the
+    /// genuine 174 MB FP16 artifact (sha256 ae9c42ae…61f8928): `[1, 1]` → 32 kHz,
+    /// 96 000 samples, waveform, 3.0 s.
     #[test]
     fn the_dynamic_shape_the_real_v30_model_reports_is_a_waveform_window() {
         for shape in [vec![1usize], vec![1, 1], vec![1, 1, 1]] {
@@ -3638,7 +3601,7 @@ mod input_spec_tests {
             assert_eq!(spec.sample_rate, 32_000, "{shape:?}");
             assert_eq!(spec.window_samples, DYNAMIC_WINDOW_SAMPLES, "{shape:?}");
             assert_eq!(spec.format, InputFormat::Waveform, "{shape:?}");
-            assert!((spec.window_secs() - 4.5).abs() < 1e-6, "{shape:?}");
+            assert!((spec.window_secs() - 3.0).abs() < 1e-6, "{shape:?}");
         }
     }
 

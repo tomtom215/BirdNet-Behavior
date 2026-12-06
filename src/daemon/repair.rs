@@ -52,8 +52,8 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use birdnet_core::config::Config;
 use birdnet_core::inference::model_state::{
-    ClassifierFault, ClassifierStatus, FilterOff, FilterState, ModelFile, ModelsState,
-    RepairRestart, RepairState,
+    ClassifierFault, ClassifierStatus, DetectorState, FilterOff, FilterState, ModelFile,
+    ModelsState, RepairRestart, RepairState,
 };
 use birdnet_integrations::model_catalog::{
     self as catalog, CatalogEntry, FetchPolicy, FileState, Part, Progress, Rehash,
@@ -451,7 +451,21 @@ impl<S: Station> Repair<S> {
         let w = &t.watched;
         let state = catalog::part_state(w.entry, &w.dir, w.part, rehash);
         if first.is_some() {
-            t.loaded_damaged = state == Some(FileState::Damaged);
+            // Only mark `loaded_damaged` when the running station actually
+            // loaded this file (not when the file was deliberately skipped for
+            // `DoesNotFit`, `MemoryUnknown`, `NoCoordinates`, or `NotConfigured`).
+            let models = self.station.models();
+            let active_reader = match w.file.reader {
+                Reader::Primary => models.detector == DetectorState::Running,
+                Reader::Extra => models.classifiers.iter().any(|c| {
+                    !c.primary
+                        && (c.model_path == w.file.path
+                            || c.labels_path.as_deref() == Some(w.file.path.as_path()))
+                        && matches!(c.status, ClassifierStatus::Judging { .. })
+                }),
+                Reader::Filter => matches!(models.occurrence_filter, FilterState::Active { .. }),
+            };
+            t.loaded_damaged = state == Some(FileState::Damaged) && active_reader;
         }
         if state == Some(FileState::Verified) {
             return self.verified(i);

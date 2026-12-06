@@ -39,14 +39,10 @@ jobs:
     name: cargo-llvm-cov
     runs-on: ubuntu-24.04
     timeout-minutes: 30  # observed 9m43s
-    env:
-      # At job level, not on the upload step: a step's `if` is evaluated before
-      # that step's own `env` exists, so `if: env.CODECOV_TOKEN != ''` beside a
-      # step-level `env:` was always false and the upload never ran. Without the
-      # secret (a fork's pull request) this is empty and the step is skipped.
-      CODECOV_TOKEN: ${{ secrets.CODECOV_TOKEN }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master, 2026-10-15
@@ -161,8 +157,14 @@ jobs:
 
             Full HTML report: see the `coverage-html` artifact on this run.
 
+      - name: Check whether Codecov upload is configured
+        id: codecov_check
+        env:
+          HAS_TOKEN: ${{ secrets.CODECOV_TOKEN != '' }}
+        run: echo "enabled=${HAS_TOKEN}" >> "$GITHUB_OUTPUT"
+
       - name: Upload to Codecov (opt-in)
-        if: env.CODECOV_TOKEN != ''
+        if: steps.codecov_check.outputs.enabled == 'true'
         uses: codecov/codecov-action@303a32d7a59b442fa8d48b6a1cc6825c09c847a5 # v7.1.1
         with:
           files: lcov.info

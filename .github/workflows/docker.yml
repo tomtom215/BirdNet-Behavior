@@ -36,9 +36,9 @@ name: Docker
 # the native binary from the GitHub Releases page instead.
 
 on:
+  release:
+    types: [published]
   push:
-    tags:
-      - "v[0-9]+.[0-9]+.[0-9]*"
     branches:
       - main
       - master
@@ -95,7 +95,7 @@ jobs:
     # Only push on "real" events; PRs and dry-run dispatches build without
     # pushing.  This gate is referenced by multiple steps below.
     env:
-      PUSH: ${{ (github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.push)) && 'true' || 'false' }}
+      PUSH: ${{ (github.event_name == 'push' || github.event_name == 'release' || (github.event_name == 'workflow_dispatch' && inputs.push)) && 'true' || 'false' }}
 
     strategy:
       fail-fast: false
@@ -335,7 +335,7 @@ jobs:
     name: Merge multi-arch manifest
     runs-on: ubuntu-24.04
     needs: build
-    if: github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.push)
+    if: github.event_name == 'push' || github.event_name == 'release' || (github.event_name == 'workflow_dispatch' && inputs.push)
     timeout-minutes: 15  # observed 21s
     permissions:
       contents: read

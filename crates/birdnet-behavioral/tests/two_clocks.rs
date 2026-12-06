@@ -1,3 +1,5 @@
+#![cfg(feature = "analytics")]
+
 //! `detections_ts` carries two clocks, and they must not be interchangeable.
 //!
 //! # What this is defending
@@ -15,8 +17,6 @@
 //!
 //! These gates run against a real `DuckDB` with the real view, because the
 //! failure they describe is a *value* being wrong, not a string being absent.
-
-#![cfg(feature = "analytics")]
 
 use birdnet_behavioral::connection::AnalyticsDb;
 

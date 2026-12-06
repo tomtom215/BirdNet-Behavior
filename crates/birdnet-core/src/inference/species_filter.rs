@@ -206,23 +206,96 @@ fn occurrence_probabilities(
     expected_width: Option<usize>,
     aligned: bool,
 ) -> Result<Vec<f32>, InferenceError> {
-    // Run metadata model: input shape [1, 3] -> output [1, N]
-    let input_data = vec![lat as f32, lon as f32, week as f32];
-    let input_tensor = Tensor::<f32>::from_array(([1usize, 3], input_data))
-        .map_err(|e| InferenceError::Shape(e.to_string()))?;
+    // Year-round mode (`week == 0`): BirdNET+ Geomodel V4.0 wraps week 0
+    // circularly to week 48 rather than computing a year-round prior, so we
+    // evaluate all 48 weeks (`1..=48`) and take the elementwise maximum.
+    // Models with a dynamic batch axis (Geomodel V4.0: `['batch', 3]`) run all
+    // 48 weeks in a single batched call; fixed-batch `[1, 3]` models run 48
+    // single-row calls.
+    let probabilities: Vec<f32> = if week == 0 {
+        let dynamic_batch = session
+            .inputs()
+            .first()
+            .is_some_and(|input| match input.dtype() {
+                ValueType::Tensor { shape, .. } => shape.first().is_some_and(|&d| d < 0),
+                _ => false,
+            });
+        if dynamic_batch {
+            let mut input_data = Vec::with_capacity(48 * 3);
+            for w in 1..=48_u32 {
+                input_data.push(lat as f32);
+                input_data.push(lon as f32);
+                input_data.push(w as f32);
+            }
+            let input_tensor = Tensor::<f32>::from_array(([48usize, 3], input_data))
+                .map_err(|e| InferenceError::Shape(e.to_string()))?;
+            let outputs = session
+                .run(ort::inputs![input_tensor])
+                .map_err(|e| InferenceError::Runtime(e.to_string()))?;
+            let (shape, flat) = outputs[0].try_extract_tensor::<f32>().map_err(|e| {
+                InferenceError::Runtime(format!("cannot extract probabilities: {e}"))
+            })?;
+            let width = shape
+                .last()
+                .copied()
+                .and_then(|d| usize::try_from(d).ok())
+                .filter(|&w| w > 0)
+                .unwrap_or(flat.len() / 48);
+            let mut max_probs = vec![f32::NEG_INFINITY; width];
+            for row in flat.chunks_exact(width) {
+                for (dst, &p) in max_probs.iter_mut().zip(row) {
+                    if p > *dst {
+                        *dst = p;
+                    }
+                }
+            }
+            drop(outputs);
+            max_probs
+        } else {
+            let mut max_probs: Vec<f32> = Vec::new();
+            for w in 1..=48_u32 {
+                let input_data = vec![lat as f32, lon as f32, w as f32];
+                let input_tensor = Tensor::<f32>::from_array(([1usize, 3], input_data))
+                    .map_err(|e| InferenceError::Shape(e.to_string()))?;
+                let outputs = session
+                    .run(ort::inputs![input_tensor])
+                    .map_err(|e| InferenceError::Runtime(e.to_string()))?;
+                let (_, flat) = outputs[0].try_extract_tensor::<f32>().map_err(|e| {
+                    InferenceError::Runtime(format!("cannot extract probabilities: {e}"))
+                })?;
+                if max_probs.is_empty() {
+                    max_probs = flat.to_vec();
+                } else {
+                    for (dst, &p) in max_probs.iter_mut().zip(flat) {
+                        if p > *dst {
+                            *dst = p;
+                        }
+                    }
+                }
+                drop(outputs);
+            }
+            max_probs
+        }
+    } else {
+        // Run metadata model: input shape [1, 3] -> output [1, N]
+        let input_data = vec![lat as f32, lon as f32, week as f32];
+        let input_tensor = Tensor::<f32>::from_array(([1usize, 3], input_data))
+            .map_err(|e| InferenceError::Shape(e.to_string()))?;
 
-    let outputs = session
-        .run(ort::inputs![input_tensor])
-        .map_err(|e| InferenceError::Runtime(e.to_string()))?;
+        let outputs = session
+            .run(ort::inputs![input_tensor])
+            .map_err(|e| InferenceError::Runtime(e.to_string()))?;
 
-    // Collect probabilities into a Vec to release the borrow on session/outputs.
-    let probabilities: Vec<f32> = {
-        let (_, flat) = outputs[0]
-            .try_extract_tensor::<f32>()
-            .map_err(|e| InferenceError::Runtime(format!("cannot extract probabilities: {e}")))?;
-        flat.to_vec()
+        // Collect probabilities into a Vec to release the borrow on session/outputs.
+        let probs = {
+            let (_, flat) = outputs[0].try_extract_tensor::<f32>().map_err(|e| {
+                InferenceError::Runtime(format!("cannot extract probabilities: {e}"))
+            })?;
+            flat.to_vec()
+        };
+        drop(outputs);
+        probs
     };
-    drop(outputs);
 
     // The model's output width is the last chance to catch a vocabulary it
     // was never meant to score. `load_with_vocabulary` checks the declared
@@ -338,6 +411,11 @@ pub struct SpeciesFilter {
     config: SpeciesFilterConfig,
     cache_key: Option<CacheKey>,
     cache_result: Option<HashSet<String>>,
+    /// Cached raw probability output from the metadata ONNX model for a single
+    /// `(lat, lon, week)` key, shared across all classifiers so multi-model
+    /// inference and `/species/occurrence` run the geomodel once per week
+    /// instead of once per classifier.
+    raw_probs_cache: Option<(CacheKey, Vec<f32>)>,
     /// The occurrence model's last scores, by the classifiers' own scientific
     /// names, for the place and week they were made for: what
     /// [`Self::rejection`] reports a rejected species' score from (ACC-01).
@@ -397,6 +475,7 @@ impl SpeciesFilter {
             config,
             cache_key: None,
             cache_result: None,
+            raw_probs_cache: None,
             scores: None,
             meta_vocabulary: None,
             aliases: HashMap::new(),
@@ -534,6 +613,7 @@ impl SpeciesFilter {
             config,
             cache_key: None,
             cache_result: None,
+            raw_probs_cache: None,
             scores: None,
             meta_vocabulary: Some(meta_vocabulary),
             aliases: aliases.clone(),
@@ -580,7 +660,7 @@ impl SpeciesFilter {
         week: u32,
         labels: &LabelSet,
     ) -> Result<HashSet<String>, InferenceError> {
-        let (Some((lat, lon)), Some(session)) = (location, self.session.as_mut()) else {
+        let (Some((lat, lon)), Some(_)) = (location, self.session.as_ref()) else {
             return Ok(self.apply_lists(all_scientific_names(labels), labels));
         };
 
@@ -593,14 +673,9 @@ impl SpeciesFilter {
             return Ok(cached.clone());
         }
 
-        let probabilities = occurrence_probabilities(
-            session,
-            lat,
-            lon,
-            week,
-            self.expected_width,
-            self.alignment.is_some(),
-        )?;
+        let Some(probabilities) = self.raw_probabilities(key.clone(), lat, lon, week)? else {
+            return Ok(self.apply_lists(all_scientific_names(labels), labels));
+        };
 
         let result = self.passing_species(&probabilities, labels, self.alignment.as_ref());
         self.remember_scores(
@@ -624,6 +699,35 @@ impl SpeciesFilter {
         Ok(result)
     }
 
+    /// Run the metadata ONNX model at most once per `(lat, lon, week)` key and
+    /// cache the raw probability vector across all classifiers on the station.
+    fn raw_probabilities(
+        &mut self,
+        key: CacheKey,
+        lat: f64,
+        lon: f64,
+        week: u32,
+    ) -> Result<Option<Vec<f32>>, InferenceError> {
+        if let Some((ref cached_key, ref probs)) = self.raw_probs_cache
+            && *cached_key == key
+        {
+            return Ok(Some(probs.clone()));
+        }
+        let Some(session) = self.session.as_mut() else {
+            return Ok(None);
+        };
+        let probs = occurrence_probabilities(
+            session,
+            lat,
+            lon,
+            week,
+            self.expected_width,
+            self.alignment.is_some(),
+        )?;
+        self.raw_probs_cache = Some((key, probs.clone()));
+        Ok(Some(probs))
+    }
+
     /// Every species the occurrence model scores for a place and week, highest
     /// probability first, each with whether the station would admit it.
     ///
@@ -633,9 +737,6 @@ impl SpeciesFilter {
     /// filtered, so there is nothing to explain). Whitelisted species the model
     /// does not score are admitted by [`Self::filter_species`] and absent here,
     /// because they have no score to show.
-    ///
-    /// Uncached: it is for a person looking at a page, not for the detection
-    /// loop.
     ///
     /// # Errors
     ///
@@ -647,19 +748,17 @@ impl SpeciesFilter {
         week: u32,
         labels: &LabelSet,
     ) -> Result<Option<Vec<OccurrenceScore>>, InferenceError> {
-        let Some(session) = self.session.as_mut() else {
+        let (lat, lon) = location;
+        let key = CacheKey::new(lat, lon, week);
+        let probabilities = self.raw_probabilities(key, lat, lon, week)?;
+        let Some(probabilities) = probabilities else {
             return Ok(None);
         };
-        let (lat, lon) = location;
-        let probabilities = occurrence_probabilities(
-            session,
-            lat,
-            lon,
-            week,
-            self.expected_width,
-            self.alignment.is_some(),
-        )?;
         let admitted = self.passing_species(&probabilities, labels, self.alignment.as_ref());
+        let common_by_sci: HashMap<&str, &str> = labels
+            .iter()
+            .map(|l| (l.scientific_name.as_str(), l.common_name.as_str()))
+            .collect();
 
         let mut scores = Vec::with_capacity(probabilities.len());
         for (index, &probability) in probabilities.iter().enumerate() {
@@ -672,12 +771,9 @@ impl SpeciesFilter {
             let Some(scientific_name) = scientific_name else {
                 continue;
             };
-            let common_name = labels
-                .find_by_scientific_name(&scientific_name)
-                .map_or_else(
-                    || scientific_name.clone(),
-                    |label| label.common_name.clone(),
-                );
+            let common_name = common_by_sci
+                .get(scientific_name.as_str())
+                .map_or_else(|| scientific_name.clone(), |&c| c.to_owned());
             scores.push(OccurrenceScore {
                 admitted: admitted.contains(&scientific_name),
                 scientific_name,
@@ -716,8 +812,7 @@ impl SpeciesFilter {
                 "the occurrence filter was not told about classifier `{id}`"
             )));
         };
-        let (Some(session), Some(meta)) = (self.session.as_mut(), self.meta_vocabulary.as_ref())
-        else {
+        let (Some(_), Some(meta)) = (self.session.as_ref(), self.meta_vocabulary.as_ref()) else {
             return Ok(None);
         };
         let vocabulary = &mut self.vocabularies[at];
@@ -725,20 +820,21 @@ impl SpeciesFilter {
             vocabulary.alignment = Some(Alignment::build(meta, &vocabulary.labels, &self.aliases));
         }
         let (lat, lon) = location;
-        let probabilities = occurrence_probabilities(
-            session,
-            lat,
-            lon,
-            week,
-            self.expected_width,
-            self.alignment.is_some(),
-        )?;
+        let key = CacheKey::new(lat, lon, week);
+        let Some(probabilities) = self.raw_probabilities(key, lat, lon, week)? else {
+            return Ok(None);
+        };
         let vocabulary = &self.vocabularies[at];
         let admitted = self.passing_species(
             &probabilities,
             &vocabulary.labels,
             vocabulary.alignment.as_ref(),
         );
+        let common_by_sci: HashMap<&str, &str> = vocabulary
+            .labels
+            .iter()
+            .map(|l| (l.scientific_name.as_str(), l.common_name.as_str()))
+            .collect();
         let mut scores: Vec<OccurrenceScore> = named_scores(
             &probabilities,
             &vocabulary.labels,
@@ -747,10 +843,9 @@ impl SpeciesFilter {
         .into_iter()
         .map(|(scientific_name, probability)| OccurrenceScore {
             admitted: admitted.contains(&scientific_name),
-            common_name: vocabulary
-                .labels
-                .find_by_scientific_name(&scientific_name)
-                .map_or_else(|| scientific_name.clone(), |l| l.common_name.clone()),
+            common_name: common_by_sci
+                .get(scientific_name.as_str())
+                .map_or_else(|| scientific_name.clone(), |&c| c.to_owned()),
             scientific_name,
             probability,
         })
@@ -972,9 +1067,9 @@ impl SpeciesFilter {
                 "the occurrence filter was not told about classifier `{id}`"
             )));
         };
-        let (Some((lat, lon)), Some(session), Some(meta)) = (
+        let (Some((lat, lon)), Some(_), Some(meta)) = (
             location,
-            self.session.as_mut(),
+            self.session.as_ref(),
             self.meta_vocabulary.as_ref(),
         ) else {
             let labels = &self.vocabularies[at].labels;
@@ -1003,14 +1098,10 @@ impl SpeciesFilter {
             vocabulary.alignment = Some(alignment);
         }
 
-        let probabilities = occurrence_probabilities(
-            session,
-            lat,
-            lon,
-            week,
-            self.expected_width,
-            self.alignment.is_some(),
-        )?;
+        let Some(probabilities) = self.raw_probabilities(key.clone(), lat, lon, week)? else {
+            let labels = &self.vocabularies[at].labels;
+            return Ok(self.apply_lists(all_scientific_names(labels), labels));
+        };
         let vocabulary = &self.vocabularies[at];
         let result = self.passing_species(
             &probabilities,
@@ -1320,6 +1411,7 @@ mod tests {
             index: 0,
             scientific_name: "Turdus merula".into(),
             common_name: "Eurasian Blackbird".into(),
+            birdnet_id: None,
             class: None,
             species_code: None,
             order: None,

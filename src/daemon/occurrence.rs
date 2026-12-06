@@ -184,11 +184,21 @@ impl DaemonOccurrence {
                 birdnet_core::inference::vocabulary::parse_alias_file(&text).0
             });
         // Every other classifier's labels, read as the registry reads them.
+        // An optional extra classifier with missing/unreadable labels is
+        // left out by the daemon rather than stopping detection, so skip it
+        // here with a warning instead of breaking the whole occurrence page.
         let mut others = Vec::with_capacity(self.other_classifiers.len());
         for (id, path) in &self.other_classifiers {
             match LabelSet::load(path) {
                 Ok(labels) => others.push((id.clone(), labels)),
-                Err(e) => return Load::Failed(format!("labels of classifier `{id}`: {e}")),
+                Err(e) => {
+                    tracing::warn!(
+                        classifier = %id,
+                        path = %path.display(),
+                        error = %e,
+                        "skipping extra classifier labels on occurrence page"
+                    );
+                }
             }
         }
         match SpeciesFilter::load_with_vocabulary(
@@ -260,16 +270,15 @@ impl OccurrenceSource for DaemonOccurrence {
         // Each other classifier's species the primary does not know, with the
         // verdict the daemon gives them (MMP-25). A species two classifiers
         // share is listed once, under the primary's names.
+        let mut seen: std::collections::HashSet<String> =
+            scores.iter().map(|s| s.scientific_name.clone()).collect();
         for id in &others {
             let theirs = filter
                 .occurrence_scores_of(id, location, week)
                 .map_err(|e| Unavailable::Failed(e.to_string()))?
                 .unwrap_or_default();
             for score in theirs {
-                if !scores
-                    .iter()
-                    .any(|s| s.scientific_name == score.scientific_name)
-                {
+                if seen.insert(score.scientific_name.clone()) {
                     scores.push(score);
                 }
             }

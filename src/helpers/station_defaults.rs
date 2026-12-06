@@ -255,15 +255,19 @@ mod tests {
         assert!(applied.classifier && applied.range_filter, "{applied:?}");
         assert_eq!(
             cli.model.as_deref(),
-            Some(dir.path().join("birdnet-v24.onnx").as_path())
+            Some(dir.path().join("birdnet-v3.onnx").as_path())
         );
         assert_eq!(
             cli.labels.as_deref(),
-            Some(dir.path().join("birdnet-v24_labels.txt").as_path())
+            Some(dir.path().join("birdnet-v3_labels.csv").as_path())
         );
         assert_eq!(
             cli.metadata_model.as_deref(),
-            Some(dir.path().join("birdnet-v24-range-v2.onnx").as_path())
+            Some(dir.path().join("birdnet-v3-geomodel.onnx").as_path())
+        );
+        assert_eq!(
+            cli.metadata_labels.as_deref(),
+            Some(dir.path().join("birdnet-v3-geomodel_labels.txt").as_path())
         );
         assert_eq!(cli.watch_dir.as_deref(), Some(Path::new("/tmp/s")));
     }
@@ -367,14 +371,14 @@ mod tests {
     /// for V3.0, and never one for the other.
     #[test]
     fn the_filter_installed_beside_a_named_classifier_is_used() {
-        use birdnet_integrations::model_catalog::{
-            DEFAULT_RANGE_FILTER_ID, V3_CLASSIFIER_ID, V3_GEOMODEL_ID,
-        };
+        use birdnet_integrations::model_catalog::{V3_CLASSIFIER_ID, V3_GEOMODEL_ID};
+        const V24_CLASSIFIER_ID: &str = "birdnet-v24";
+        const V24_RANGE_FILTER_ID: &str = "birdnet-v24-range-v2";
         let dir = tempfile::tempdir().unwrap();
         let path = |id: &str| installed_paths(find(id).unwrap(), dir.path());
         let touch = |p: &Path| std::fs::write(p, b"x").unwrap();
         touch(&path(V3_CLASSIFIER_ID).0);
-        touch(&path(DEFAULT_RANGE_FILTER_ID).0);
+        touch(&path(V24_RANGE_FILTER_ID).0);
 
         // V3.0 named, only V2.4's filter there: nothing adopted.
         let v3 = path(V3_CLASSIFIER_ID).0;
@@ -400,15 +404,15 @@ mod tests {
         assert!(apply_here(&mut cli, None, dir.path()).range_filter);
         assert_eq!(cli.metadata_model.as_deref(), Some(geo.as_path()));
 
-        // V2.4 named: its own filter.
-        install_default(dir.path(), true);
-        let v24 = path(DEFAULT_CLASSIFIER_ID).0;
+        // V2.4 named: its own filter (and never V3's geomodel).
+        touch(&path(V24_CLASSIFIER_ID).0);
+        let v24 = path(V24_CLASSIFIER_ID).0;
         let cfg = config_with(&[("MODEL_PATH", v24.to_str().unwrap())]);
         let mut cli = bare();
         assert!(apply_here(&mut cli, Some(&cfg), dir.path()).range_filter);
         assert_eq!(
             cli.metadata_model.as_deref(),
-            Some(path(DEFAULT_RANGE_FILTER_ID).0.as_path())
+            Some(path(V24_RANGE_FILTER_ID).0.as_path())
         );
         assert!(cli.metadata_labels.is_none(), "the range filter has none");
 

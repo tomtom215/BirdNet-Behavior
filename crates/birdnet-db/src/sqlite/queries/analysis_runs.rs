@@ -223,6 +223,105 @@ pub fn run_models(conn: &Connection) -> Result<HashMap<i64, RunModel>, DbError> 
     Ok(rows.collect::<Result<HashMap<_, _>, _>>()?)
 }
 
+/// One classifier loaded for an analysis run (`analysis_run_models`,
+/// migration 67, MMP-08).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NewAnalysisRunModel<'a> {
+    /// Classifier id (`birdnet`, `perch`, ...), matching `detections.model_id`.
+    pub model_id: &'a str,
+    /// Operator-facing name of the model, the file's stem.
+    pub model_name: &'a str,
+    /// Where the model was read from.
+    pub model_path: &'a str,
+    /// Lowercase hex SHA-256 of the model file.
+    pub model_sha256: &'a str,
+    /// The model file's length in bytes.
+    pub model_bytes: i64,
+    /// Where the labels were read from.
+    pub labels_path: &'a str,
+    /// Lowercase hex SHA-256 of the labels file.
+    pub labels_sha256: &'a str,
+    /// How many labels the file parsed to.
+    pub label_count: i64,
+}
+
+/// Record one classifier participating in `run_id` (`analysis_run_models`).
+///
+/// # Errors
+///
+/// Returns `DbError` on query failure.
+pub fn insert_analysis_run_model(
+    conn: &Connection,
+    run_id: i64,
+    model: &NewAnalysisRunModel<'_>,
+) -> Result<(), DbError> {
+    conn.execute(
+        "INSERT OR REPLACE INTO analysis_run_models \
+         (run_id, model_id, model_name, model_path, model_sha256, model_bytes, \
+          labels_path, labels_sha256, label_count) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+        params![
+            run_id,
+            model.model_id,
+            model.model_name,
+            model.model_path,
+            model.model_sha256,
+            model.model_bytes,
+            model.labels_path,
+            model.labels_sha256,
+            model.label_count,
+        ],
+    )?;
+    Ok(())
+}
+
+/// Every run's per-classifier model identity, keyed by `(run_id, model_id)`.
+///
+/// Used by exports so detections won by an extra classifier resolve to that
+/// classifier's own `model_name` and `model_sha256` rather than the primary's
+/// (MMP-08).
+///
+/// # Errors
+///
+/// Returns `DbError` on query failure.
+pub fn run_classifier_models(
+    conn: &Connection,
+) -> Result<HashMap<(i64, String), RunModel>, DbError> {
+    let mut stmt =
+        conn.prepare("SELECT run_id, model_id, model_name, model_sha256 FROM analysis_run_models")?;
+    let rows = stmt.query_map([], |row| {
+        Ok((
+            (row.get::<_, i64>(0)?, row.get::<_, String>(1)?),
+            RunModel {
+                model_name: row.get(2)?,
+                model_sha256: row.get(3)?,
+            },
+        ))
+    })?;
+    Ok(rows.collect::<Result<HashMap<_, _>, _>>()?)
+}
+
+/// Resolve the [`RunModel`] that produced a detection row.
+///
+/// Checks exact `(run_id, model_id)` in `analysis_run_models` first, falling
+/// back to the run's primary `analysis_runs` row for pre-migration-67 or
+/// single-model rows.
+#[must_use]
+pub fn resolve_run_model<'a, S1: std::hash::BuildHasher, S2: std::hash::BuildHasher>(
+    runs: &'a HashMap<i64, RunModel, S1>,
+    by_classifier: &'a HashMap<(i64, String), RunModel, S2>,
+    run_id: Option<i64>,
+    model_id: Option<&str>,
+) -> Option<&'a RunModel> {
+    let id = run_id?;
+    if let Some(mid) = model_id
+        && let Some(model) = by_classifier.get(&(id, mid.to_owned()))
+    {
+        return Some(model);
+    }
+    runs.get(&id)
+}
+
 /// How many detection rows carry each run, for the runs that have any.
 ///
 /// # Errors

@@ -315,8 +315,7 @@ ARG BUILD_FEATURES="analytics"
 # the image doesn't carry, so /help/* would 404.
 ENV BIRDNET_LISTEN=0.0.0.0:8502 \
     BIRDNET_MODEL_DIR=/data/model \
-    BNB_HELP_DIR=/usr/local/share/birdnet-behavior/help \
-    RUST_BACKTRACE=1
+    BNB_HELP_DIR=/usr/local/share/birdnet-behavior/help
 
 # Install runtime packages and create a non-root user in a single layer so
 # the image stays small and layer metadata is tidy.
@@ -430,8 +429,12 @@ EXPOSE 8502/tcp
 # models already on the volume (seconds for V2.4, longer for V3.0's 541 MB) and
 # download nothing, so this window has no steady-state cost.
 HEALTHCHECK --interval=30s --timeout=5s --start-period=15m --retries=3 \
-    CMD curl --fail --silent --show-error --max-time 4 \
-             "http://127.0.0.1:${BIRDNET_LISTEN##*:}/api/v2/health?strict=1" \
+    CMD sh -c 'scheme=http; extra=""; \
+        if [ -n "${BIRDNET_TLS_MODE:-}" ] && [ "${BIRDNET_TLS_MODE}" != "off" ]; then \
+            scheme=https; extra="-k"; \
+        fi; \
+        curl --fail --silent --show-error --max-time 4 $extra \
+             "${scheme}://127.0.0.1:${BIRDNET_LISTEN##*:}/api/v2/health?strict=1"' \
         || exit 1
 
 USER birdnet:birdnet

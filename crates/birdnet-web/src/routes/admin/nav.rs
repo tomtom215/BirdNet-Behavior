@@ -129,7 +129,7 @@ pub const GROUPS: &[&str] = &["Health", "Capture", "Alerts", "Data", "Settings",
 
 /// Nav keys a viewer is refused the page of (`auth_middleware::viewer_may_read`
 /// answers `403`), so a viewer's copy of the nav leaves them out.
-pub const VIEWER_HIDDEN: &[&str] = &["doctor"];
+pub const VIEWER_HIDDEN: &[&str] = &["doctor", "accounts"];
 
 /// Refused pages that other pages link to in their body, not in the nav row.
 ///
@@ -290,12 +290,13 @@ mod tests {
             assert!(!seen.contains(active_link), "{active}: {seen}");
             let row_end = seen.find("</nav>").expect("nav");
             assert!(!seen[..row_end].contains("/admin/doctor"), "{active}");
+            assert!(!seen[..row_end].contains("/admin/accounts"), "{active}");
             assert!(
                 seen[row_end..].contains(link),
                 "{active}: the sentence's own link is not the nav's to remove"
             );
             // Every other entry is still there.
-            for n in ADMIN_NAV.iter().filter(|n| n.key != "doctor") {
+            for n in ADMIN_NAV.iter().filter(|n| !VIEWER_HIDDEN.contains(&n.key)) {
                 assert!(
                     seen.contains(&format!(r#"href="{}""#, n.path)),
                     "{active}: lost {}",

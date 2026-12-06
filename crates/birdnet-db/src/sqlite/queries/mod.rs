@@ -19,8 +19,9 @@ pub mod quarantine;
 pub mod species;
 
 pub use analysis_runs::{
-    AnalysisRun, NewAnalysisRun, RunModel, analysis_run, detection_counts_by_run,
-    insert_analysis_run, latest_analysis_run, list_analysis_runs, run_models,
+    AnalysisRun, NewAnalysisRun, NewAnalysisRunModel, RunModel, analysis_run,
+    detection_counts_by_run, insert_analysis_run, insert_analysis_run_model, latest_analysis_run,
+    list_analysis_runs, resolve_run_model, run_classifier_models, run_models,
 };
 pub use analytics::{
     QualitySummary, ReviewVerdictDay, SpeciesReviewShare, confidence_distribution,

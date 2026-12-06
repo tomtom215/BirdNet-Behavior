@@ -58,6 +58,9 @@ use crate::inference::labels::LabelSet;
 /// Which rule matched a metadata species to a classifier species.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MatchKind {
+    /// Both files carry the same stable `birdnet_id` (e.g. `BN00001`), as in
+    /// BirdNET+ V3.0.1 paired with Geomodel V4.0.
+    BirdNetId,
     /// The two files spell the scientific name the same way (ignoring case).
     Scientific,
     /// The two files disagree on the genus but agree on the common name and
@@ -73,6 +76,7 @@ impl MatchKind {
     #[must_use]
     pub const fn label(self) -> &'static str {
         match self {
+            Self::BirdNetId => "BirdNET ID",
             Self::Scientific => "scientific name",
             Self::CommonName => "common name + epithet",
             Self::Alias => "operator alias",
@@ -90,6 +94,8 @@ pub struct AlignmentStats {
     pub metadata_species: usize,
     /// Rows in the classifier's label file.
     pub classifier_species: usize,
+    /// Matched deterministically by stable `birdnet_id` (`BN...`).
+    pub by_birdnet_id: usize,
     /// Matched because both files spell the scientific name the same way.
     pub by_scientific_name: usize,
     /// Matched on the common name and specific epithet after the scientific
@@ -117,7 +123,7 @@ impl AlignmentStats {
     /// Metadata rows that resolved to a classifier species, by any rule.
     #[must_use]
     pub const fn matched(&self) -> usize {
-        self.by_scientific_name + self.by_common_name + self.by_alias
+        self.by_birdnet_id + self.by_scientific_name + self.by_common_name + self.by_alias
     }
 }
 
@@ -149,6 +155,11 @@ impl Alignment {
         classifier: &LabelSet,
         aliases: &HashMap<String, String>,
     ) -> Self {
+        let by_birdnet_id: HashMap<&str, usize> = classifier
+            .iter()
+            .filter_map(|l| l.birdnet_id.as_deref().map(|id| (id.trim(), l.index)))
+            .collect();
+
         let by_scientific: HashMap<String, usize> = classifier
             .iter()
             .map(|l| (l.scientific_name.trim().to_lowercase(), l.index))
@@ -176,11 +187,37 @@ impl Alignment {
         // on the same species can be refused.
         let mut claimed_by: HashMap<usize, usize> = HashMap::new();
 
+        // Pass 0: stable `birdnet_id` (`BN...`), when both label sets carry it
+        // (BirdNET+ V3.0.1 + Geomodel V4.0). Deterministic and immune to
+        // taxonomic reclassifications.
+        if !by_birdnet_id.is_empty() {
+            for label in metadata.iter() {
+                if let Some(id) = label.birdnet_id.as_deref().map(str::trim)
+                    && let Some(&index) = by_birdnet_id.get(id)
+                {
+                    claim(
+                        &mut to_classifier,
+                        &mut kinds,
+                        &mut claimed_by,
+                        classifier,
+                        label.index,
+                        index,
+                        MatchKind::BirdNetId,
+                    );
+                }
+            }
+        }
+
         // Pass 1: the scientific name, and the operator's aliases, which are
         // an explicit instruction and so rank with it.
         for label in metadata.iter() {
+            if to_classifier[label.index].is_some() {
+                continue;
+            }
             let name = label.scientific_name.trim().to_lowercase();
-            if let Some(&index) = by_scientific.get(&name) {
+            if let Some(&index) = by_scientific.get(&name)
+                && !claimed_by.contains_key(&index)
+            {
                 claim(
                     &mut to_classifier,
                     &mut kinds,
@@ -190,7 +227,9 @@ impl Alignment {
                     index,
                     MatchKind::Scientific,
                 );
-            } else if let Some(&index) = aliases.get(&name).and_then(|a| by_scientific.get(a)) {
+            } else if let Some(&index) = aliases.get(&name).and_then(|a| by_scientific.get(a))
+                && !claimed_by.contains_key(&index)
+            {
                 claim(
                     &mut to_classifier,
                     &mut kinds,
@@ -248,6 +287,7 @@ impl Alignment {
         };
         for (i, kind) in kinds.iter().enumerate() {
             match kind {
+                Some(MatchKind::BirdNetId) => stats.by_birdnet_id += 1,
                 Some(MatchKind::Scientific) => stats.by_scientific_name += 1,
                 Some(MatchKind::Alias) => stats.by_alias += 1,
                 Some(MatchKind::CommonName) => {
@@ -710,5 +750,28 @@ mod tests {
         // match the common name already proposed.
         assert!(!epithets_agree("Genus", "Genus"));
         assert!(!epithets_agree("Genus species", "Genus"));
+    }
+
+    #[test]
+    fn pass_zero_joins_v301_and_geomodel_v4_deterministically_by_birdnet_id() {
+        let classifier = LabelSet::load_from_str(
+            "ix,birdnet_id,scientific_name,common_name,taxon_group,ebird_code\n\
+             0,BN00001,Dryobates villosus,Hairy Woodpecker,Aves,haiwoo\n\
+             1,BN22686,Homo sapiens,Human,Mammalia,\n",
+        )
+        .unwrap();
+        let metadata = LabelSet::load_from_str(
+            "BN00001\tLeuconotopicus villosus\tCompletely Different Common Name\n\
+             BN99999\tNot In Classifier\tMissing Bird\n",
+        )
+        .unwrap();
+        let aligned = Alignment::build(&metadata, &classifier, &HashMap::new());
+        assert_eq!(aligned.classifier_name(0), Some("Dryobates villosus"));
+        assert_eq!(aligned.classifier_name(1), None);
+        assert_eq!(aligned.stats().by_birdnet_id, 1);
+        assert_eq!(aligned.stats().by_scientific_name, 0);
+        assert_eq!(aligned.stats().by_common_name, 0);
+        assert_eq!(aligned.stats().matched(), 1);
+        assert_eq!(aligned.stats().unmatched, 1);
     }
 }
