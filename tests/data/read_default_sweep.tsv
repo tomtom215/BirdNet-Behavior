@@ -176,11 +176,11 @@ task-panic	src/app.rs	build_integrations	match-err	match tokio::task::spawn_bloc
 handled	src/capture/sources.rs	resolve_sources_from_db	ok	AudioSourceStore::list(conn).ok()
 handled	src/capture/sources.rs	seed_sources_from_config	match-err	match state.with_db(|conn| conn.insert(&new)) { Err .. }
 handled	src/daemon/duplicate.rs	reread	match-err	match state.with_db(birdnet_db::sqlite::get_species_interval_map) { Err .. }
-fail-closed	src/daemon/processor.rs	before_this_one	map_or	self.state .with_db(|conn| { birdnet_db::sqlite::species_detection_count_between(conn, sci_name, from, self.da
-fail-closed	src/daemon/processor.rs	current	match-err	match state.with_db(birdnet_db::sqlite::get_scoped_species_threshold_map) { Err .. }
-fail-closed	src/daemon/processor.rs	event_processor	is_ok_and	birdnet_db::sqlite::detection_count_for_species_date( conn, &detection.date, &detection.scientific_name, )
-fail-closed	src/daemon/processor.rs	new	match-err	match state.with_db(birdnet_db::dynamic_thresholds::load_all) { Err .. }
-fail-closed	src/daemon/processor.rs	post_soundscape_for_row	match-err	match tokio::task::spawn_blocking(move || std::fs::read(&path)).await { Err .. }
+fail-closed	src/daemon/processor/deliver.rs	before_this_one	map_or	self.state .with_db(|conn| { birdnet_db::sqlite::species_detection_count_between(conn, sci_name, from, self.da
+fail-closed	src/daemon/processor/thresholds.rs	current	match-err	match state.with_db(birdnet_db::sqlite::get_scoped_species_threshold_map) { Err .. }
+fail-closed	src/daemon/processor/mod.rs	event_processor	is_ok_and	birdnet_db::sqlite::detection_count_for_species_date( conn, &detection.date, &detection.scientific_name, )
+fail-closed	src/daemon/processor/thresholds.rs	new	match-err	match state.with_db(birdnet_db::dynamic_thresholds::load_all) { Err .. }
+fail-closed	src/daemon/processor/deliver.rs	post_soundscape_for_row	match-err	match tokio::task::spawn_blocking(move || std::fs::read(&path)).await { Err .. }
 fail-closed	src/helpers/auth.rs	admin_is_open	is_ok_and	state .with_db(|conn| conn.find_user_by_name("admin")) .is_ok_and(|admin| accounts::is_legacy_password_hash(&a
 handled	src/helpers/auth.rs	purge_legacy_credential_settings	is_err	ensure_settings_table(conn).is_err()
 handled	src/helpers/auth.rs	purge_legacy_credential_settings	unwrap_or	delete(conn, key).unwrap_or(false)
@@ -258,8 +258,8 @@ decoration	crates/birdnet-web/src/routes/pages/timeseries_dash.rs	compute_ts_div
 handled	crates/birdnet-web/src/routes/weather.rs	for_detection	match-err	match state.with_read_db(|c| { c.query_row( "SELECT detected_at_utc FROM detections_analytic \ WHERE Date = ?1
 handled	crates/birdnet-web/src/routes/weather.rs	latest	match-err	match state.with_read_db(birdnet_db::weather::WeatherStore::latest) { Err .. }
 omitted	crates/birdnet-web/src/routes/pages/terrain.rs	sun_by_day	let-ok	let Ok(..) = conn.prepare( "SELECT CAST(ROUND((julianday(?1 || ' 12:00:00', 'localtime') \ - julianday(?1 || '
-decoration	src/daemon/processor.rs	event_processor	map_or_else	state .with_read_db(|conn| { use birdnet_db::audio_sources::AudioSourceStore as _; conn.get(&source_label) }) 
-decoration	src/daemon/processor.rs	event_processor	ok	state .with_read_db(|conn| { use birdnet_db::audio_sources::AudioSourceStore as _; conn.get(&source_label) }) 
+decoration	src/daemon/processor/mod.rs	event_processor	map_or_else	state .with_read_db(|conn| { use birdnet_db::audio_sources::AudioSourceStore as _; conn.get(&source_label) }) 
+decoration	src/daemon/processor/mod.rs	event_processor	ok	state .with_read_db(|conn| { use birdnet_db::audio_sources::AudioSourceStore as _; conn.get(&source_label) }) 
 handled	crates/birdnet-web/src/routes/admin/audio.rs	create	match-err	match state.with_read_db(AudioSourceStore::list_including_removed) { Err .. }
 handled	crates/birdnet-web/src/routes/admin/audio.rs	update	match-err	match state.with_read_db(AudioSourceStore::list) { Err .. }
 handled	crates/birdnet-web/src/routes/pages/detection_comments.rs	render_thread	match-err	match state .with_read_db(|conn| detection_comments::list(conn, date, time, sci_name, file_name)) { Err .. }

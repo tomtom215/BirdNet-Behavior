@@ -43,7 +43,6 @@ crates/birdnet-core/src/detection/dynamic_threshold/mod.rs	1
 crates/birdnet-core/src/detection/pipeline.rs	8
 crates/birdnet-core/src/detection/privacy.rs	1
 crates/birdnet-core/src/detection/types.rs	1
-crates/birdnet-core/src/inference/model.rs	5
 crates/birdnet-core/src/inference/species_filter.rs	1
 crates/birdnet-core/tests/clips_span_segment_boundaries.rs	4
 crates/birdnet-core/tests/soundlevel_accuracy.rs	1

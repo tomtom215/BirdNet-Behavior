@@ -31,7 +31,7 @@ use std::path::{Path, PathBuf};
 /// `migration.rs` carries the statement inside test fixtures that deliberately
 /// reproduce the old behaviour — including the counterpart proving the CHECK
 /// still rejects an unknown reason.
-const EXCLUDE: &[&str] = &["crates/birdnet-db/src/migration.rs"];
+const EXCLUDE: &[&str] = &["crates/birdnet-db/src/migration/tests.rs"];
 
 /// Whether a path is a test or an example rather than a production write path.
 ///
@@ -158,8 +158,8 @@ fn the_guard_can_see_the_idiom_it_is_looking_for() {
     // protects nothing. `migration.rs` is excluded from the scan precisely
     // because it still contains the string — in the comments describing this
     // bug — which makes it the fixture that proves the needle works.
-    let excluded = workspace_root().join("crates/birdnet-db/src/migration.rs");
-    let src = std::fs::read_to_string(&excluded).expect("migration.rs is readable");
+    let excluded = workspace_root().join("crates/birdnet-db/src/migration/tests.rs");
+    let src = std::fs::read_to_string(&excluded).expect("migration/tests.rs is readable");
     assert!(
         src.contains(&forbidden()),
         "the guard's needle no longer appears in the one file known to contain it; \

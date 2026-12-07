@@ -144,7 +144,7 @@ fn the_surfaces_this_defends_still_read_the_notification_log() {
 #[test]
 fn every_dispatched_channel_records_an_outcome() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
-    let src = non_test_source(&root.join("src/daemon/processor.rs"));
+    let src = non_test_source(&root.join("src/daemon/processor/mod.rs"));
     for channel in ["apprise", "birdweather", "email", "mqtt"] {
         assert!(
             src.contains(&format!("\"{channel}\",")),
