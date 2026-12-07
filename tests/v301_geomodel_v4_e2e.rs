@@ -757,3 +757,146 @@ fn v301_batched_inference_and_single_pass_embedding_gate() {
     assert!(ref_diff < 1e-5, "ref_diff={ref_diff}");
     assert!(captured >= 3);
 }
+
+#[test]
+fn v301_multilingual_zero_download_labels_and_db_continuity() {
+    use birdnet_core::i18n::{LanguagePack, NameLocalizer};
+    use birdnet_db::sqlite::{DetectionRecord, insert_detection, top_species};
+
+    let Some((_model_path, labels_path)) = common::model_paths() else {
+        return;
+    };
+
+    let csv_content = std::fs::read_to_string(&labels_path).expect("read V3.0.1 CSV");
+    let english = LabelSet::load(&labels_path).expect("load English V3.0.1 CSV");
+    assert!(english.len() > 11_000, "expected full V3.0.1 label set");
+
+    // 1. Direct localized label loading across diverse scripts & regional fallbacks.
+    for (lang, expected_blackbird, expected_human) in [
+        ("de", "Amsel", "Mensch"),
+        ("fr", "Merle noir", "Humain"),
+        ("es", "Mirlo común", "Humano"),
+        ("es_MX", "Mirlo común", "Humano"),
+        ("ja", "ニシクロウタドリ", "ヒト"),
+        ("zh_CN", "欧乌鸫", "智人"),
+        ("pt", "melro", "Ser Humano"),
+        ("pt_PT", "Melro", "Ser Humano"),
+    ] {
+        let localized = LabelSet::load_with_language(&labels_path, lang)
+            .unwrap_or_else(|e| panic!("load_with_language({lang}): {e}"));
+        assert_eq!(localized.len(), english.len());
+        let turdus = localized
+            .find_by_scientific_name("Turdus merula")
+            .expect("Turdus merula present");
+        assert_eq!(turdus.common_name, expected_blackbird, "lang={lang}");
+        assert!(turdus.birdnet_id.is_some());
+
+        let human = localized
+            .find_by_scientific_name("Homo sapiens")
+            .expect("Homo sapiens present");
+        assert_eq!(human.common_name, expected_human, "lang={lang}");
+    }
+
+    // 2. Zero-download LanguagePack + NameLocalizer coverage jump on real V3.0.1 CSV.
+    let de_pack = LanguagePack::bundled_with_csv_and_overrides(
+        "de",
+        Some("de"),
+        Some(&csv_content),
+        None,
+        |e| panic!("unexpected override error: {e}"),
+    )
+    .expect("German pack");
+    let de_loc = NameLocalizer::new(de_pack, Some(&english))
+        .with_csv_coverage(Some(&csv_content), Some(&english));
+    let de_cov = de_loc.coverage().expect("German coverage");
+    assert!(
+        de_cov.named > 10_600,
+        "German V3.0.1 CSV coverage should exceed 10,600 / {}, got {}",
+        de_cov.of,
+        de_cov.named
+    );
+    assert!(
+        de_loc.coverage_of("fr").expect("French coverage").named > 10_500,
+        "French V3.0.1 CSV coverage should exceed 10,500"
+    );
+    assert!(
+        de_loc.coverage_of("ja").expect("Japanese coverage").named > 10_200,
+        "Japanese V3.0.1 CSV coverage should exceed 10,200"
+    );
+
+    // 3. DB continuity: switching display language never splits species history in SQLite.
+    let conn = rusqlite::Connection::open_in_memory().expect("in-memory sqlite");
+    birdnet_db::migration::migrate(&conn).expect("migrate");
+    let pica = english
+        .find_by_scientific_name("Pica pica")
+        .expect("Pica pica");
+    let turdus = english
+        .find_by_scientific_name("Turdus merula")
+        .expect("Turdus merula");
+    for (idx, sp) in [(0, pica), (1, pica), (2, turdus)] {
+        let fname = format!("clip_{idx}.wav");
+        let rec = DetectionRecord {
+            model_id: Some("birdnet-v3"),
+            model_agreement: None,
+            date: "2026-05-15",
+            time: "06:30:00",
+            sci_name: &sp.scientific_name,
+            com_name: &sp.common_name,
+            confidence: 0.91,
+            lat: None,
+            lon: None,
+            cutoff: Some(0.50),
+            week: Some(19),
+            sensitivity: Some(1.0),
+            overlap: Some(0.0),
+            file_name: &fname,
+            chunk_offset_secs: Some(0.0),
+            correlation_id: None,
+            source: None,
+            duration_secs: Some(3.0),
+            detected_at_utc: None,
+            run_id: None,
+            clip_offset_secs: None,
+            detection_secs: None,
+        };
+        insert_detection(&conn, &rec).expect("insert detection");
+    }
+
+    let species = top_species(&conn, 10).expect("top species");
+    assert_eq!(
+        species.len(),
+        2,
+        "canonical Sci_Name keeps 2 distinct species"
+    );
+    assert_eq!(species[0].sci_name, "Pica pica");
+    assert_eq!(species[0].count, 2);
+    assert_eq!(species[1].sci_name, "Turdus merula");
+    assert_eq!(species[1].count, 1);
+
+    for (code, expected_pica, expected_turdus) in [
+        ("en", "Eurasian Magpie", "Common Blackbird"),
+        ("de", "Elster", "Amsel"),
+        ("fr", "Pie bavarde", "Merle noir"),
+        ("ja", "ユーラシアカササギ", "ニシクロウタドリ"),
+    ] {
+        let pack = LanguagePack::bundled_with_csv_and_overrides(
+            code,
+            Some(code),
+            Some(&csv_content),
+            None,
+            |e| panic!("{e}"),
+        )
+        .expect("pack");
+        let loc = NameLocalizer::new(pack, Some(&english));
+        assert_eq!(
+            loc.name(&species[0].sci_name, &species[0].com_name),
+            expected_pica,
+            "code={code}"
+        );
+        assert_eq!(
+            loc.name(&species[1].sci_name, &species[1].com_name),
+            expected_turdus,
+            "code={code}"
+        );
+    }
+}

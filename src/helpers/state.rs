@@ -203,11 +203,29 @@ fn default_image_cache_dir(db_path: &std::path::Path) -> PathBuf {
 /// read here because this runs from `serve`, an async function, and a database
 /// read on a runtime worker is what `database_work_stays_off_the_async_runtime`
 /// exists to refuse.
+#[cfg(test)]
 pub fn init_i18n(
     state: birdnet_web::state::AppState,
     cli: &Cli,
     config: Option<&birdnet_core::config::Config>,
     observed: &[(String, String)],
+) -> birdnet_web::state::AppState {
+    let label_file_text =
+        classifier_label_path(cli, config).and_then(|path| std::fs::read_to_string(&path).ok());
+    init_i18n_with_label_text(state, cli, config, observed, label_file_text.as_deref())
+}
+
+/// Choose the language species common names are shown in.
+///
+/// Async-safe companion accepting already-read classifier label file text so
+/// async callers can load the file via `tokio::fs::read_to_string` without
+/// blocking a runtime worker.
+pub fn init_i18n_with_label_text(
+    state: birdnet_web::state::AppState,
+    cli: &Cli,
+    config: Option<&birdnet_core::config::Config>,
+    observed: &[(String, String)],
+    label_file_text: Option<&str>,
 ) -> birdnet_web::state::AppState {
     use birdnet_core::i18n::{ENGLISH, LanguagePack, NameLocalizer, find_language};
 
@@ -226,31 +244,40 @@ pub fn init_i18n(
         ENGLISH
     };
 
+    let labels = label_file_text
+        .and_then(|content| birdnet_core::inference::labels::LabelSet::load_from_str(content).ok());
+
     let labels_dir = cli
         .labels_dir
         .clone()
         .or_else(|| config?.get("LABELS_DIR").map(PathBuf::from));
-    let pack = LanguagePack::bundled_with_overrides(code, labels_dir.as_deref(), |e| {
-        tracing::warn!(
-            lang = code,
-            error = %e,
-            "the labels file in LABELS_DIR could not be used; the bundled names are shown"
-        );
-    })
+    let pack = LanguagePack::bundled_with_csv_and_overrides(
+        code,
+        Some(configured),
+        label_file_text,
+        labels_dir.as_deref(),
+        |e| {
+            tracing::warn!(
+                lang = code,
+                error = %e,
+                "the labels file in LABELS_DIR could not be used; the bundled names are shown"
+            );
+        },
+    )
     .unwrap_or_else(|e| {
         tracing::warn!(lang = code, error = %e, "species names are unavailable; showing them as stored");
         LanguagePack::bundled(ENGLISH).expect("English is always bundled")
     });
 
-    let labels = classifier_label_path(cli, config)
-        .and_then(|path| birdnet_core::inference::labels::LabelSet::load(&path).ok());
     // The names actually stored — an import's, an earlier model's — as well as the
     // label file's, so a page that has only the stored name can still translate it.
-    let names = NameLocalizer::new(pack, labels.as_ref()).with_observed_names(
-        observed
-            .iter()
-            .map(|(sci, com)| (sci.as_str(), com.as_str())),
-    );
+    let names = NameLocalizer::new(pack, labels.as_ref())
+        .with_csv_coverage(label_file_text, labels.as_ref())
+        .with_observed_names(
+            observed
+                .iter()
+                .map(|(sci, com)| (sci.as_str(), com.as_str())),
+        );
     match names.coverage() {
         Some(c) => tracing::info!(
             lang = names.language().code,
@@ -272,7 +299,7 @@ pub fn init_i18n(
 }
 
 /// `(scientific name, common name)` for every species the database holds, for
-/// [`init_i18n`]. Blocks on the database: call it through
+/// [`init_i18n_with_label_text`]. Blocks on the database: call it through
 /// `AppState::run_blocking` from async code.
 ///
 /// A database that cannot be read gives an empty list and a warning: the names
@@ -308,7 +335,7 @@ pub fn language_setting(cli: &Cli, config: Option<&birdnet_core::config::Config>
 
 /// Where the classifier's label file is, resolved as the daemon resolves it
 /// (`--labels`, else `LABELS_PATH`).
-fn classifier_label_path(
+pub fn classifier_label_path(
     cli: &Cli,
     config: Option<&birdnet_core::config::Config>,
 ) -> Option<PathBuf> {

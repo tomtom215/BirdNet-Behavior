@@ -629,7 +629,17 @@ async fn derive_from_settings(
     let state = helpers::init_species_codes(state, cli, config);
     let state = helpers::init_taxonomy(state, cli, config);
     let observed = state.run_blocking(helpers::observed_names).await;
-    let state = helpers::init_i18n(state, cli, config, &observed);
+    let label_file_text = match helpers::classifier_label_path(cli, config) {
+        Some(path) => tokio::fs::read_to_string(&path).await.ok(),
+        None => None,
+    };
+    let state = helpers::init_i18n_with_label_text(
+        state,
+        cli,
+        config,
+        &observed,
+        label_file_text.as_deref(),
+    );
     helpers::init_private_mode(state, cli, config)
 }
 

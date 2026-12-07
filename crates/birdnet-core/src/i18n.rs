@@ -34,7 +34,7 @@ use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::path::Path;
 
-use crate::inference::labels::LabelSet;
+use crate::inference::labels::{LabelSet, visit_csv_language_hits};
 
 /// The bundled table: a header row (`sci_name`, then one column per language
 /// except English), then one row per species with at least one translation.
@@ -383,7 +383,68 @@ impl LanguagePack {
         labels_dir: Option<&Path>,
         on_override_error: impl FnOnce(&I18nError),
     ) -> Result<Self, I18nError> {
+        Self::bundled_with_csv_and_overrides(code, None, None, labels_dir, on_override_error)
+    }
+
+    /// Overlay localized names carried in a multilingual V3.0.1 CSV's
+    /// `common_name_<lang>` columns onto this pack without any extra download.
+    ///
+    /// Precedence: existing bundled entries are preserved for species whose
+    /// CSV cell is blank (or absent from the CSV), while non-empty CSV entries
+    /// override and extend the pack for all species in the classifier's label
+    /// set. Calling this on an English pack or a non-multilingual label file is
+    /// a no-op.
+    ///
+    /// `requested_lang` preserves regional tags (such as `es_MX` or `pt_PT`)
+    /// so the CSV's regional column is tried before falling back to the base
+    /// language column (`es`, `pt`).
+    #[must_use]
+    pub fn with_csv_translations(
+        mut self,
+        csv_content: &str,
+        requested_lang: Option<&str>,
+    ) -> Self {
+        if self.language.code == ENGLISH {
+            return self;
+        }
+        let primary = requested_lang
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(self.language.code);
+        let mut from_csv = LabelSet::extract_csv_translations(csv_content, primary);
+        if from_csv.is_empty() && !primary.eq_ignore_ascii_case(self.language.code) {
+            from_csv = LabelSet::extract_csv_translations(csv_content, self.language.code);
+        }
+        if !from_csv.is_empty() {
+            tracing::debug!(
+                lang = self.language.code,
+                requested = primary,
+                csv_species_count = from_csv.len(),
+                "merged multilingual V3.0.1 CSV species names"
+            );
+            self.translations.extend(from_csv);
+        }
+        self
+    }
+
+    /// Bundled species names, overlaid with any `common_name_<lang>` columns in
+    /// the active classifier's V3.0.1 CSV, and finally with an operator's
+    /// explicit override file in `labels_dir` (highest precedence).
+    ///
+    /// # Errors
+    ///
+    /// As [`LanguagePack::bundled`].
+    pub fn bundled_with_csv_and_overrides(
+        code: &str,
+        requested_lang: Option<&str>,
+        csv_content: Option<&str>,
+        labels_dir: Option<&Path>,
+        on_override_error: impl FnOnce(&I18nError),
+    ) -> Result<Self, I18nError> {
         let mut pack = Self::bundled(code)?;
+        if let Some(csv) = csv_content {
+            pack = pack.with_csv_translations(csv, requested_lang);
+        }
         if let Some(dir) = labels_dir {
             match Self::load(code, dir) {
                 Ok(over) => pack.translations.extend(over.translations),
@@ -511,6 +572,22 @@ impl NameLocalizer {
                 .map(|l| (l.scientific_name.as_str(), l.common_name.as_str())),
         );
         localizer
+    }
+
+    /// Also count translations carried in a multilingual V3.0.1 CSV so
+    /// [`Self::coverage_of`] reports the exact union of the bundled table and
+    /// the classifier's built-in `common_name_<lang>` columns (never
+    /// double-counting species present in both).
+    #[must_use]
+    pub fn with_csv_coverage(
+        mut self,
+        csv_content: Option<&str>,
+        labels: Option<&LabelSet>,
+    ) -> Self {
+        if let (Some(csv), Some(set)) = (csv_content, labels) {
+            self.named_by_language = names_per_language_with_csv(set, csv);
+        }
+        self
     }
 
     /// Also resolve the names that are actually stored in the station's
@@ -660,6 +737,66 @@ impl NameLocalizer {
         found.sort_unstable();
         found
     }
+}
+
+/// For each language in the bundled table, how many of `labels`' species have
+/// a name in *either* the bundled table or `csv_content`'s `common_name_<lang>`
+/// columns (exact union, never double-counted).
+fn names_per_language_with_csv(
+    labels: &LabelSet,
+    csv_content: &str,
+) -> HashMap<&'static str, usize> {
+    let mut sci_to_idx: HashMap<&str, usize> = HashMap::with_capacity(labels.len());
+    for label in labels.iter() {
+        let next = sci_to_idx.len();
+        sci_to_idx
+            .entry(label.scientific_name.as_str())
+            .or_insert(next);
+    }
+    let n = sci_to_idx.len();
+    if n == 0 {
+        return HashMap::new();
+    }
+    let words = n.div_ceil(64);
+    let mut lines = TABLE.lines();
+    let codes: Vec<&'static str> = lines
+        .next()
+        .map_or_default(|h| h.split('\t').skip(1).collect());
+    let mut bits: HashMap<&'static str, Vec<u64>> = codes
+        .iter()
+        .map(|&code| (code, vec![0_u64; words]))
+        .collect();
+
+    for line in lines {
+        let mut cells = line.split('\t');
+        let Some(&idx) = cells.next().and_then(|sci| sci_to_idx.get(sci)) else {
+            continue;
+        };
+        let word = idx / 64;
+        let mask = 1_u64 << (idx % 64);
+        for (code, cell) in codes.iter().zip(cells) {
+            if !cell.is_empty()
+                && let Some(slot) = bits.get_mut(code)
+            {
+                slot[word] |= mask;
+            }
+        }
+    }
+
+    visit_csv_language_hits(csv_content, &codes, |code, sci| {
+        if let Some(&idx) = sci_to_idx.get(sci)
+            && let Some(slot) = bits.get_mut(code)
+        {
+            slot[idx / 64] |= 1_u64 << (idx % 64);
+        }
+    });
+
+    bits.into_iter()
+        .map(|(code, vec)| {
+            let count: usize = vec.iter().map(|w| w.count_ones() as usize).sum();
+            (code, count)
+        })
+        .collect()
 }
 
 /// For each language in the bundled table, how many of `labels`' species it has
@@ -1305,5 +1442,73 @@ mod tests {
 
         let err = I18nError::UnsupportedLanguage("xx".to_owned());
         assert!(err.to_string().contains("xx"));
+    }
+
+    #[test]
+    fn csv_translations_overlay_bundled_and_operator_overrides_win() {
+        let csv = concat!(
+            "birdnet_id,scientific_name,common_name,common_name_de,common_name_fr,common_name_pt,common_name_pt_PT\n",
+            // In both bundled table and CSV: CSV provides V3.0.1 name
+            "BN00001,Turdus merula,Common Blackbird,Amsel,Merle noir,melro,Melro\n",
+            // V3.0.1-only species absent from V2.4 bundled table
+            "BN88888,Tettigonia viridissima,Great Green Bush-Cricket,Grünes Heupferd,Grande sauterelle verte,gafanhoto,\n",
+            // Blank German cell in CSV should fall back to English
+            "BN99999,Rareus unlocalized,Rare Bird,,,,\n",
+        );
+        let labels = LabelSet::load_from_str(csv).unwrap();
+
+        // 1. CSV adds V3.0.1-only species without any download or LABELS_DIR.
+        let de_pack =
+            LanguagePack::bundled_with_csv_and_overrides("de", Some("de"), Some(csv), None, |e| {
+                panic!("{e}")
+            })
+            .unwrap();
+        let loc =
+            NameLocalizer::new(de_pack, Some(&labels)).with_csv_coverage(Some(csv), Some(&labels));
+        assert_eq!(loc.name("Turdus merula", "Common Blackbird"), "Amsel");
+        assert_eq!(
+            loc.name("Tettigonia viridissima", "Great Green Bush-Cricket"),
+            "Grünes Heupferd"
+        );
+        assert_eq!(loc.name("Rareus unlocalized", "Rare Bird"), "Rare Bird");
+
+        // Exact union coverage: 2 of 3 for de and fr (not double-counted for Turdus merula).
+        assert_eq!(loc.coverage(), Some(Coverage { named: 2, of: 3 }));
+        assert_eq!(loc.coverage_of("de"), Some(Coverage { named: 2, of: 3 }));
+        assert_eq!(loc.coverage_of("fr"), Some(Coverage { named: 2, of: 3 }));
+        assert_eq!(loc.coverage_of("pt"), Some(Coverage { named: 2, of: 3 }));
+
+        // 2. Regional tag `pt_PT` picks regional column first, falls back to base `pt`.
+        let pt_pt = LanguagePack::bundled_with_csv_and_overrides(
+            "pt",
+            Some("pt_PT"),
+            Some(csv),
+            None,
+            |e| panic!("{e}"),
+        )
+        .unwrap();
+        assert_eq!(pt_pt.translate("Turdus merula"), "Melro");
+        assert_eq!(pt_pt.translate("Tettigonia viridissima"), "gafanhoto");
+
+        // 3. Operator override file in LABELS_DIR beats CSV.
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::write(
+            tmp.path().join("de_labels.txt"),
+            "Turdus merula_Gartenamsel\n",
+        )
+        .unwrap();
+        let overridden = LanguagePack::bundled_with_csv_and_overrides(
+            "de",
+            Some("de"),
+            Some(csv),
+            Some(tmp.path()),
+            |e| panic!("{e}"),
+        )
+        .unwrap();
+        assert_eq!(overridden.translate("Turdus merula"), "Gartenamsel");
+        assert_eq!(
+            overridden.translate("Tettigonia viridissima"),
+            "Grünes Heupferd"
+        );
     }
 }

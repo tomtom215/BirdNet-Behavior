@@ -320,18 +320,32 @@ pub(super) fn check_species_names(cli: &Cli, config: Option<&Config>) -> Check {
         language_from_settings(config)
             .unwrap_or_else(|| crate::helpers::language_setting(cli, config))
     };
-    let labels = cli
+    let label_text = cli
         .labels
         .clone()
         .or_else(|| config.and_then(|c| c.get("LABELS_PATH")).map(PathBuf::from))
-        .and_then(|path| birdnet_core::inference::labels::LabelSet::load(&path).ok());
-    species_names(&configured, labels.as_ref())
+        .and_then(|path| std::fs::read_to_string(&path).ok());
+    let labels = label_text
+        .as_deref()
+        .and_then(|content| birdnet_core::inference::labels::LabelSet::load_from_str(content).ok());
+    species_names_with_csv(&configured, labels.as_ref(), label_text.as_deref())
 }
 
 /// The verdict for a configured language and the classifier's label set.
+#[cfg(test)]
 fn species_names(
     configured: &str,
     labels: Option<&birdnet_core::inference::labels::LabelSet>,
+) -> Check {
+    species_names_with_csv(configured, labels, None)
+}
+
+/// The verdict for a configured language, the classifier's label set, and any
+/// multilingual V3.0.1 CSV text carried by that label file.
+fn species_names_with_csv(
+    configured: &str,
+    labels: Option<&birdnet_core::inference::labels::LabelSet>,
+    label_csv: Option<&str>,
 ) -> Check {
     use birdnet_core::i18n::{ENGLISH, LANGUAGES, LanguagePack, NameLocalizer, find_language};
 
@@ -357,7 +371,7 @@ fn species_names(
     if language.code == ENGLISH {
         return Check::pass(NAME, "shown as the classifier gives them (English)");
     }
-    let Ok(pack) = LanguagePack::bundled(language.code) else {
+    let Ok(mut pack) = LanguagePack::bundled(language.code) else {
         return Check::fail(
             NAME,
             format!(
@@ -367,7 +381,10 @@ fn species_names(
             "this is a defect in the build; please report it",
         );
     };
-    let names = NameLocalizer::new(pack, labels);
+    if let Some(csv) = label_csv {
+        pack = pack.with_csv_translations(csv, Some(configured));
+    }
+    let names = NameLocalizer::new(pack, labels).with_csv_coverage(label_csv, labels);
     names.coverage().map_or_else(
         || {
             Check::pass(
