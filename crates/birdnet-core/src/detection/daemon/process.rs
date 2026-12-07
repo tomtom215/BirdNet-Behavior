@@ -219,6 +219,7 @@ fn infer_chunk(
     let mut human_score = 0.0_f32;
     let mut human_rank: Option<usize> = None;
     let mut loudest_noise = None;
+    let mut embedding = None;
     // The first classifier error, returned only if no routed classifier
     // answered: one model failing must not silence the others (`e853776`).
     let mut first_error = None;
@@ -308,6 +309,9 @@ fn infer_chunk(
         {
             loudest_noise = Some(noise);
         }
+        if embedding.is_none() && prediction.embedding.is_some() {
+            embedding = prediction.embedding;
+        }
         verdicts.push(crate::detection::merge::ModelVerdict {
             model_id,
             detections: prediction.detections,
@@ -339,7 +343,84 @@ fn infer_chunk(
         human_score,
         human_rank,
         loudest_noise,
+        embedding,
     })
+}
+
+/// Batched single-classifier path for dynamic-batch models that opted into
+/// `max_batch_size > 1`. Preserves exact chunk order, silence skipping,
+/// model-id stamping, and per-window health accounting.
+fn infer_chunks_batched_single(
+    registry: &mut ClassifierRegistry,
+    idx: usize,
+    chunks: &[PreparedChunk],
+    week: u32,
+) -> Result<Vec<ChunkPrediction>, DaemonError> {
+    use crate::inference::model::BatchWindow;
+
+    let Some(registered) = registry.model_mut(idx) else {
+        return Ok(vec![ChunkPrediction::default(); chunks.len()]);
+    };
+    let rate = registered.spec.sample_rate;
+    let model_id = registered.id.clone();
+    let own_threshold = registered.own_threshold;
+    let now = crate::inference::health::unix_now();
+
+    let mut out = vec![ChunkPrediction::default(); chunks.len()];
+    let mut active_indices: Vec<usize> = Vec::with_capacity(chunks.len());
+    let mut windows: Vec<BatchWindow<'_>> = Vec::with_capacity(chunks.len());
+    for (i, chunk) in chunks.iter().enumerate() {
+        if chunk.silent {
+            report_silent_audio(&chunk.recording);
+            continue;
+        }
+        let Some(input) = chunk.samples_at(rate) else {
+            let e = crate::inference::model::InferenceError::Shape(format!(
+                "no audio was prepared at {rate} Hz for classifier `{model_id}`"
+            ));
+            record_window(registered, Err((ErrorClass::Inference, Some(&e))), now);
+            return Err(e.into());
+        };
+        active_indices.push(i);
+        windows.push(BatchWindow {
+            audio: input,
+            date: &chunk.recording.date,
+            time: &chunk.recording.time,
+            start_secs: chunk.start_secs,
+            end_secs: chunk.end_secs,
+            week,
+        });
+    }
+    if windows.is_empty() {
+        return Ok(out);
+    }
+
+    let started = Instant::now();
+    let batch_preds = match registered.model.predict_chunks_batch(&windows) {
+        Ok(preds) => {
+            let per_window = started.elapsed() / u32::try_from(windows.len()).unwrap_or(1);
+            for _ in &preds {
+                registered.health.record_inference_time(per_window);
+                record_window(registered, Ok(()), now);
+            }
+            preds
+        }
+        Err(e) => {
+            record_window(registered, Err((ErrorClass::Inference, Some(&e))), now);
+            return Err(e.into());
+        }
+    };
+
+    for (chunk_idx, mut pred) in active_indices.into_iter().zip(batch_preds) {
+        let verdicts = [crate::detection::merge::ModelVerdict {
+            model_id: model_id.clone(),
+            detections: pred.detections,
+            threshold: own_threshold,
+        }];
+        pred.detections = crate::detection::merge::merge_verdicts(&verdicts);
+        out[chunk_idx] = pred;
+    }
+    Ok(out)
 }
 
 /// A classifier's most recent window, as something a species can be looked up in.
@@ -453,12 +534,24 @@ pub fn process_and_infer_filtered(
         .first()
         .map_or(1, |c| geomodel_week(&c.recording.date, path));
 
-    // Run inference on all chunks first to collect raw predictions
-    let mut all_predictions: Vec<ChunkPrediction> = Vec::with_capacity(chunks.len());
-
-    for chunk in &chunks {
-        all_predictions.push(infer_chunk(registry, route, chunk, week)?);
-    }
+    // Run inference on all chunks to collect raw predictions. When a single
+    // dynamic-batch classifier opted into batching (`max_batch_size > 1`),
+    // run non-silent chunks in one batched ONNX call per sub-batch; otherwise
+    // run the per-chunk path.
+    let can_batch = route.len() == 1
+        && chunks.len() > 1
+        && registry
+            .model(route[0])
+            .is_some_and(|m| m.model.has_dynamic_batch() && m.model.config().max_batch_size > 1);
+    let all_predictions: Vec<ChunkPrediction> = if can_batch {
+        infer_chunks_batched_single(registry, route[0], &chunks, week)?
+    } else {
+        let mut preds = Vec::with_capacity(chunks.len());
+        for chunk in &chunks {
+            preds.push(infer_chunk(registry, route, chunk, week)?);
+        }
+        preds
+    };
 
     // Apply the whole-chunk filters: human speech, then non-bird noise, then
     // corroboration — which needs to know where each chunk sits in the

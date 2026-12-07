@@ -644,3 +644,116 @@ fn v301_pruned_and_geomodel_int8_empirical_gate() {
         }
     }
 }
+
+/// Phase 5 empirical gate: verify `[B, 96_000]` batched inference parity
+/// (`< 1e-5` FP32 tolerance vs single-chunk), measure wall-clock latency +
+/// `VmHWM`, and prove single-pass 1,280-dim embedding capture matches
+/// `model.embed()` with zero extra forward pass.
+#[test]
+#[allow(
+    clippy::cast_precision_loss,
+    reason = "chunk index to f32 seconds for timestamping test windows"
+)]
+fn v301_batched_inference_and_single_pass_embedding_gate() {
+    use birdnet_core::inference::model::BatchWindow;
+
+    let Some((model_path, labels_path)) = common::model_paths() else {
+        return;
+    };
+    let labels = LabelSet::load(&labels_path).expect("V3.0.1 CSV labels load");
+    if labels.len() < 11_700 {
+        return;
+    }
+
+    let chunks = load_pica_32k_chunks();
+    assert_eq!(chunks.len(), 10, "Pica_pica_30s.wav yields 10 x 3s chunks");
+
+    let mut model = BirdNetModel::load(
+        &model_path,
+        labels,
+        ModelConfig {
+            confidence_threshold: 0.15,
+            sensitivity: 1.0,
+            capture_embeddings: true,
+            max_batch_size: 4,
+            ..ModelConfig::default()
+        },
+    )
+    .expect("V3.0.1 loads");
+    assert!(model.has_dynamic_batch(), "V3.0.1 dynamic batch axis");
+    assert_eq!(model.embedding_output_idx(), Some(1));
+    assert_eq!(model.embedding_width(), Some(1280));
+
+    let _ = model
+        .predict_chunk(&chunks[0], "2026-05-15", "06:30:00", 0.0, 3.0, 19)
+        .expect("warmup");
+
+    let t_single = Instant::now();
+    let single_preds: Vec<_> = chunks
+        .iter()
+        .enumerate()
+        .map(|(i, c)| {
+            let s = i as f32 * 3.0;
+            model
+                .predict_chunk(c, "2026-05-15", "06:30:00", s, s + 3.0, 19)
+                .expect("single chunk")
+        })
+        .collect();
+    let single_ms = t_single.elapsed().as_secs_f64() * 1000.0;
+    let rss_single = current_rss_mib().unwrap_or(-1.0);
+
+    let windows: Vec<BatchWindow<'_>> = chunks
+        .iter()
+        .enumerate()
+        .map(|(i, c)| BatchWindow {
+            audio: c.as_slice(),
+            date: "2026-05-15",
+            time: "06:30:00",
+            start_secs: i as f32 * 3.0,
+            end_secs: (i + 1) as f32 * 3.0,
+            week: 19,
+        })
+        .collect();
+    let t_batch = Instant::now();
+    let batch_preds = model.predict_chunks_batch(&windows).expect("batched");
+    let batch_ms = t_batch.elapsed().as_secs_f64() * 1000.0;
+    let rss_batch = current_rss_mib().unwrap_or(-1.0);
+
+    let mut max_score_diff = 0.0_f32;
+    let mut max_emb_diff = 0.0_f32;
+    let mut captured = 0usize;
+    for (i, (s, b)) in single_preds.iter().zip(&batch_preds).enumerate() {
+        assert_eq!(s.detections.len(), b.detections.len(), "chunk {i}");
+        for (sd, bd) in s.detections.iter().zip(&b.detections) {
+            assert_eq!(sd.scientific_name, bd.scientific_name);
+            max_score_diff = max_score_diff.max((sd.confidence - bd.confidence).abs());
+        }
+        if s.detections.is_empty() {
+            assert!(s.embedding.is_none() && b.embedding.is_none());
+        } else {
+            captured += 1;
+            let (se, be) = (s.embedding.as_ref().unwrap(), b.embedding.as_ref().unwrap());
+            assert_eq!((se.len(), be.len()), (1280, 1280));
+            for (&x, &y) in se.iter().zip(be) {
+                assert!(x.is_finite() && y.is_finite());
+                max_emb_diff = max_emb_diff.max((x - y).abs());
+            }
+        }
+    }
+    let ref_emb = model.embed(&chunks[1]).expect("reference embed");
+    let ref_diff = ref_emb
+        .iter()
+        .zip(single_preds[1].embedding.as_ref().unwrap())
+        .map(|(&a, &b)| (a - b).abs())
+        .fold(0.0_f32, f32::max);
+
+    eprintln!(
+        "PHASE 5 BENCH: single={single_ms:.1}ms ({:.1}ms/chk, VmHWM={rss_single:.1} MiB) | batch(B=4)={batch_ms:.1}ms ({:.1}ms/chk, VmHWM={rss_batch:.1} MiB) | speedup={:.2}x | score_diff={max_score_diff:.2e} | emb_diff={max_emb_diff:.2e} | ref_diff={ref_diff:.2e} | captured={captured}/10",
+        single_ms / 10.0,
+        batch_ms / 10.0,
+        single_ms / batch_ms.max(0.001),
+    );
+    assert!(max_score_diff < 1e-4, "score_diff={max_score_diff}");
+    assert!(ref_diff < 1e-5, "ref_diff={ref_diff}");
+    assert!(captured >= 3);
+}

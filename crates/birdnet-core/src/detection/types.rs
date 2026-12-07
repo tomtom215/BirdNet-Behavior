@@ -135,6 +135,13 @@ pub struct ChunkPrediction {
     /// `NOISE_THRESHOLD` below the detection threshold could never fire: the
     /// bark it was set to catch had already been cut from the list.
     pub loudest_noise: Option<Detection>,
+    /// Optional L2-raw feature embedding emitted by the classifier in the same
+    /// forward pass (e.g. BirdNET+ V3.0.1's 1,280-dim `embeddings` output).
+    ///
+    /// Populated only when `ModelConfig::capture_embeddings` is `true` AND the
+    /// chunk produced at least one kept detection; `None` otherwise so there is
+    /// zero allocation overhead on discarded chunks or when unused.
+    pub embedding: Option<Vec<f32>>,
 }
 
 impl Detection {

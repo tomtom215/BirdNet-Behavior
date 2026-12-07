@@ -197,6 +197,7 @@ mod chunk_filter_tests {
             human_score: 0.0,
             human_rank: None,
             loudest_noise: None,
+            embedding: None,
         }
     }
 
@@ -207,6 +208,7 @@ mod chunk_filter_tests {
             human_score: 0.8,
             human_rank: None,
             loudest_noise: None,
+            embedding: None,
         }
     }
 

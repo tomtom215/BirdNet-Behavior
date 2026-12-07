@@ -61,6 +61,12 @@ impl fmt::Display for InferenceError {
 
 impl std::error::Error for InferenceError {}
 
+/// Upper cap on chunks combined into a single batched ONNX inference call.
+///
+/// Bounding the batch keeps peak ONNX activation memory within Raspberry Pi
+/// RAM budgets while still amortising session overhead across a recording.
+pub const MAX_INFERENCE_BATCH_SIZE: usize = 4;
+
 /// Configuration for the `BirdNET` model.
 #[derive(Debug, Clone)]
 pub struct ModelConfig {
@@ -91,6 +97,15 @@ pub struct ModelConfig {
     /// derives it from the input shape, which knows the three shapes this
     /// project ships and refuses any other (see [`resolve_output_scale`]).
     pub output_scale: Option<OutputScale>,
+    /// Capture the classifier's feature embedding (e.g. V3.0.1's 1,280-dim
+    /// `embeddings` output) in the exact same forward pass whenever a chunk
+    /// produces at least one kept detection. Default `false` (zero memory
+    /// overhead when unused).
+    pub capture_embeddings: bool,
+    /// Maximum chunks combined into one batched forward pass on dynamic-batch
+    /// models (`1` = conservative single-chunk default; up to
+    /// [`MAX_INFERENCE_BATCH_SIZE`]).
+    pub max_batch_size: usize,
 }
 
 impl Default for ModelConfig {
@@ -110,8 +125,28 @@ impl Default for ModelConfig {
             top_n: 10,
             num_threads: 2,
             output_scale: None,
+            capture_embeddings: false,
+            max_batch_size: 1,
         }
     }
+}
+
+/// One audio window queued for batched inference via
+/// [`BirdNetModel::predict_chunks_batch`].
+#[derive(Debug, Clone, Copy)]
+pub struct BatchWindow<'a> {
+    /// Raw mono audio samples for this window.
+    pub audio: &'a [f32],
+    /// Recording date (`YYYY-MM-DD`).
+    pub date: &'a str,
+    /// Recording start time (`HH:MM:SS`).
+    pub time: &'a str,
+    /// Window start offset inside the recording (seconds).
+    pub start_secs: f32,
+    /// Window end offset inside the recording (seconds).
+    pub end_secs: f32,
+    /// BirdNET 48-week calendar week number.
+    pub week: u32,
 }
 
 /// The confidence each species must reach for the station to store it, as
@@ -194,6 +229,16 @@ pub struct BirdNetModel {
     /// Cached index of the session output carrying class scores, resolved once
     /// at load time via [`class_output_index`].
     class_output_idx: usize,
+    /// Cached index of the session output carrying pooled embeddings (e.g.
+    /// `embeddings` on V3.0.1, `embedding` on Perch v2), resolved once at load
+    /// time via [`embedding_output_index`].
+    embedding_output_idx: Option<usize>,
+    /// Cached trailing dimension of [`Self::embedding_output_idx`] (e.g. `1280`
+    /// on V3.0.1, `1536` on Perch v2).
+    embedding_dim: Option<usize>,
+    /// Whether the ONNX model's input declares a dynamic batch axis (`dim[0] < 0`),
+    /// enabling multi-chunk `[B, N]` inference via [`Self::predict_chunks_batch`].
+    has_dynamic_batch: bool,
     /// Output indices by scientific name, found once at load, so "what did you
     /// score this species" is a lookup rather than a scan of every label. A
     /// name a label file repeats maps to every index that carries it.
@@ -235,6 +280,18 @@ fn refuse_mel_spectrogram_input(input_shape: &[usize]) -> Result<(), InferenceEr
         )));
     }
     Ok(())
+}
+
+/// Whether the session's primary input tensor declares a dynamic batch axis
+/// (`shape[0] < 0`).
+fn session_has_dynamic_batch(session: &Session) -> bool {
+    session
+        .inputs()
+        .first()
+        .is_some_and(|input| match input.dtype() {
+            ValueType::Tensor { shape, .. } => shape.first().is_some_and(|&d| d < 0),
+            _ => false,
+        })
 }
 
 /// Extract the input shape from a loaded session.
@@ -341,8 +398,12 @@ impl BirdNetModel {
 
         let human_indices = human_indices(&labels);
         let class_index = class_index(&labels);
-        let class_output_idx =
-            class_output_index(&session_output_descriptors(&session), labels.len());
+        let descriptors = session_output_descriptors(&session);
+        let class_output_idx = class_output_index(&descriptors, labels.len());
+        let embedding_output_idx = embedding_output_index(&descriptors);
+        let embedding_dim =
+            embedding_output_idx.and_then(|idx| descriptors.get(idx).and_then(|(_, w)| *w));
+        let has_dynamic_batch = session_has_dynamic_batch(&session);
         let model = Self {
             session,
             labels,
@@ -354,6 +415,9 @@ impl BirdNetModel {
             last_non_finite: 0,
             last_scores: Vec::new(),
             class_output_idx,
+            embedding_output_idx,
+            embedding_dim,
+            has_dynamic_batch,
             class_index,
             human_indices,
             noise_indices: Vec::new(),
@@ -388,8 +452,12 @@ impl BirdNetModel {
 
         let human_indices = human_indices(&labels);
         let class_index = class_index(&labels);
-        let class_output_idx =
-            class_output_index(&session_output_descriptors(&session), labels.len());
+        let descriptors = session_output_descriptors(&session);
+        let class_output_idx = class_output_index(&descriptors, labels.len());
+        let embedding_output_idx = embedding_output_index(&descriptors);
+        let embedding_dim =
+            embedding_output_idx.and_then(|idx| descriptors.get(idx).and_then(|(_, w)| *w));
+        let has_dynamic_batch = session_has_dynamic_batch(&session);
         let model = Self {
             session,
             labels,
@@ -401,6 +469,9 @@ impl BirdNetModel {
             last_non_finite: 0,
             last_scores: Vec::new(),
             class_output_idx,
+            embedding_output_idx,
+            embedding_dim,
+            has_dynamic_batch,
             class_index,
             human_indices,
             noise_indices: Vec::new(),
@@ -532,6 +603,11 @@ impl BirdNetModel {
         let input_tensor = self.build_input_tensor(audio)?;
         // Resolved before the session is borrowed mutably to run.
         let output_idx = self.class_output();
+        let emb_idx = if self.config.capture_embeddings {
+            self.embedding_output_idx
+        } else {
+            None
+        };
 
         let outputs = self
             .session
@@ -541,6 +617,152 @@ impl BirdNetModel {
         let (_shape, flat_logits) = outputs[output_idx]
             .try_extract_tensor::<f32>()
             .map_err(|e| InferenceError::Runtime(format!("cannot extract logits: {e}")))?;
+        let raw_scores = flat_logits.to_vec();
+        let raw_embedding = if let Some(idx) = emb_idx {
+            let (_eshape, flat_emb) = outputs[idx]
+                .try_extract_tensor::<f32>()
+                .map_err(|e| InferenceError::Runtime(format!("cannot extract embedding: {e}")))?;
+            Some(flat_emb.to_vec())
+        } else {
+            None
+        };
+        drop(outputs);
+
+        Ok(self.score_row(
+            &raw_scores,
+            date,
+            time,
+            start_secs,
+            end_secs,
+            week,
+            raw_embedding.as_deref(),
+        ))
+    }
+
+    /// Run inference over multiple audio windows, combining up to
+    /// [`MAX_INFERENCE_BATCH_SIZE`] windows into one `[B, N]` ONNX call when
+    /// the model declares a dynamic batch axis ([`Self::has_dynamic_batch`]).
+    ///
+    /// Falls back transparently to [`Self::predict_chunk`] for fixed-batch
+    /// models or single-window inputs, and shares the internal row scorer so
+    /// batched and single-chunk scoring stay identical.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`InferenceError`] if any window has an invalid length or the
+    /// ONNX session fails.
+    pub fn predict_chunks_batch(
+        &mut self,
+        windows: &[BatchWindow<'_>],
+    ) -> Result<Vec<ChunkPrediction>, InferenceError> {
+        if windows.is_empty() {
+            return Ok(Vec::new());
+        }
+        if !self.has_dynamic_batch || windows.len() == 1 {
+            return windows
+                .iter()
+                .map(|w| {
+                    self.predict_chunk(w.audio, w.date, w.time, w.start_secs, w.end_secs, w.week)
+                })
+                .collect();
+        }
+
+        let batch_cap = self
+            .config
+            .max_batch_size
+            .clamp(2, MAX_INFERENCE_BATCH_SIZE);
+        let output_idx = self.class_output();
+        let emb_idx = if self.config.capture_embeddings {
+            self.embedding_output_idx
+        } else {
+            None
+        };
+
+        let mut results = Vec::with_capacity(windows.len());
+        for group in windows.chunks(batch_cap) {
+            if group.len() == 1 {
+                let w = group[0];
+                results.push(self.predict_chunk(
+                    w.audio,
+                    w.date,
+                    w.time,
+                    w.start_secs,
+                    w.end_secs,
+                    w.week,
+                )?);
+                continue;
+            }
+            let batch_size = group.len();
+            let input_tensor = self.build_batch_input_tensor(group)?;
+            let outputs = self
+                .session
+                .run(ort::inputs![input_tensor])
+                .map_err(|e| InferenceError::Runtime(e.to_string()))?;
+
+            let (_shape, flat_logits) = outputs[output_idx]
+                .try_extract_tensor::<f32>()
+                .map_err(|e| InferenceError::Runtime(format!("cannot extract logits: {e}")))?;
+            if flat_logits.len() % batch_size != 0 {
+                return Err(InferenceError::Shape(format!(
+                    "batched class output length {} is not divisible by batch size {batch_size}",
+                    flat_logits.len()
+                )));
+            }
+            let class_stride = flat_logits.len() / batch_size;
+            let scores_buf = flat_logits.to_vec();
+
+            let emb_buf = if let Some(idx) = emb_idx {
+                let (_eshape, flat_emb) =
+                    outputs[idx].try_extract_tensor::<f32>().map_err(|e| {
+                        InferenceError::Runtime(format!("cannot extract embedding: {e}"))
+                    })?;
+                if flat_emb.len() % batch_size != 0 {
+                    return Err(InferenceError::Shape(format!(
+                        "batched embedding output length {} is not divisible by batch size {batch_size}",
+                        flat_emb.len()
+                    )));
+                }
+                Some((flat_emb.len() / batch_size, flat_emb.to_vec()))
+            } else {
+                None
+            };
+            drop(outputs);
+
+            for (b, w) in group.iter().enumerate() {
+                let row = &scores_buf[b * class_stride..(b + 1) * class_stride];
+                let emb_slice = emb_buf
+                    .as_ref()
+                    .map(|(stride, buf)| &buf[b * *stride..(b + 1) * *stride]);
+                results.push(self.score_row(
+                    row,
+                    w.date,
+                    w.time,
+                    w.start_secs,
+                    w.end_secs,
+                    w.week,
+                    emb_slice,
+                ));
+            }
+        }
+        Ok(results)
+    }
+
+    /// Score one row of raw class outputs into a [`ChunkPrediction`],
+    /// optionally attaching its single-pass embedding when detections survive.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "internal row scorer shared by single-chunk and batched inference"
+    )]
+    fn score_row(
+        &mut self,
+        flat_logits: &[f32],
+        date: &str,
+        time: &str,
+        start_secs: f32,
+        end_secs: f32,
+        week: u32,
+        embedding: Option<&[f32]>,
+    ) -> ChunkPrediction {
         let model_output_count = flat_logits.len();
 
         // Output-to-confidence mapping depends on the model family:
@@ -727,12 +949,54 @@ impl BirdNetModel {
 
         let human_rank = human_rank(flat_logits, &self.human_indices);
 
-        Ok(ChunkPrediction {
+        let embedding = if detections.is_empty() {
+            None
+        } else {
+            embedding.map(<[f32]>::to_vec)
+        };
+
+        ChunkPrediction {
             detections,
             human_score,
             human_rank,
             loudest_noise,
-        })
+            embedding,
+        }
+    }
+
+    /// Build a `[B, expected_len]` (or `[B, 1, expected_len]`) input tensor
+    /// for batched inference over `windows`.
+    fn build_batch_input_tensor(
+        &self,
+        windows: &[BatchWindow<'_>],
+    ) -> Result<Tensor<f32>, InferenceError> {
+        let expected_len = expected_input_length(&self.input_shape).ok_or_else(|| {
+            InferenceError::Shape(format!(
+                "unsupported input shape: {:?}, expected [B, N] or [B, 1, N]",
+                self.input_shape
+            ))
+        })?;
+        let batch_size = windows.len();
+        let mut buf = vec![0.0_f32; batch_size * expected_len];
+        for (b, w) in windows.iter().enumerate() {
+            if w.audio.len() * 2 < expected_len {
+                return Err(InferenceError::Shape(format!(
+                    "input is {} values but this model takes {expected_len} ({:?}); \
+                     that is too far short to be a partial window",
+                    w.audio.len(),
+                    self.input_shape
+                )));
+            }
+            let copy_len = w.audio.len().min(expected_len);
+            let dst = &mut buf[b * expected_len..b * expected_len + copy_len];
+            dst.copy_from_slice(&w.audio[..copy_len]);
+        }
+        let shape = if matches!(self.input_shape.as_slice(), [_, 1, _]) {
+            vec![batch_size, 1, expected_len]
+        } else {
+            vec![batch_size, expected_len]
+        };
+        Tensor::<f32>::from_array((shape, buf)).map_err(|e| InferenceError::Shape(e.to_string()))
     }
 
     /// Build the input tensor from audio samples.
@@ -875,12 +1139,23 @@ impl BirdNetModel {
     /// A chained head declares the width it consumes — `BattyBirdNET` wants
     /// 1024, which is BirdNET **v2.4**'s. BirdNET+ V3.0 emits 1280 and Perch
     /// v2 emits 1536, so the widths are how a mispaired chain is caught before
-    /// it produces confident nonsense from a tensor of the wrong shape.
+    /// Whether this ONNX model accepts a dynamic batch axis (`dim[0] < 0`).
     #[must_use]
-    pub fn embedding_width(&self) -> Option<usize> {
-        let descriptors = self.output_descriptors();
-        let idx = embedding_output_index(&descriptors)?;
-        descriptors.get(idx).and_then(|(_, width)| *width)
+    pub const fn has_dynamic_batch(&self) -> bool {
+        self.has_dynamic_batch
+    }
+
+    /// Cached index of the model's pooled embedding output, if any.
+    #[must_use]
+    pub const fn embedding_output_idx(&self) -> Option<usize> {
+        self.embedding_output_idx
+    }
+
+    /// The width of this classifier's embedding vector (e.g. `1280` on
+    /// BirdNET+ V3.0.1, `1536` on Perch v2), cached at load time.
+    #[must_use]
+    pub const fn embedding_width(&self) -> Option<usize> {
+        self.embedding_dim
     }
 
     /// Run inference and return the embedding rather than the class scores.
@@ -896,9 +1171,9 @@ impl BirdNetModel {
     /// output, or when the window cannot be made into its input tensor;
     /// [`InferenceError::Runtime`] if the session fails.
     pub fn embed(&mut self, window: &[f32]) -> Result<Vec<f32>, InferenceError> {
-        let descriptors = self.output_descriptors();
-        let idx = embedding_output_index(&descriptors).ok_or_else(|| {
-            InferenceError::Shape(format!(
+        let Some(idx) = self.embedding_output_idx else {
+            let descriptors = self.output_descriptors();
+            return Err(InferenceError::Shape(format!(
                 "this classifier exposes no embedding output (it has: {}), so it cannot \
                  feed a chained classifier",
                 descriptors
@@ -906,8 +1181,8 @@ impl BirdNetModel {
                     .map(|(n, _)| n.as_str())
                     .collect::<Vec<_>>()
                     .join(", ")
-            ))
-        })?;
+            )));
+        };
         let input_tensor = self.build_input_tensor(window)?;
         let outputs = self
             .session

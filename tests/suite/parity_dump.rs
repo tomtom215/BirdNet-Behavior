@@ -58,6 +58,7 @@ fn parity_dump() {
             top_n: 10,
             num_threads: 2,
             output_scale: None,
+            ..ModelConfig::default()
         },
     )
     .unwrap();

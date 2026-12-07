@@ -72,6 +72,7 @@ fn v24_reproduces_birdnet_pi_on_the_magpie_recording() {
             top_n: 10,
             num_threads: 2,
             output_scale: None,
+            ..ModelConfig::default()
         },
     )
     .expect("model");

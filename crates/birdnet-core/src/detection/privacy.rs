@@ -333,6 +333,7 @@ mod tests {
             human_score,
             human_rank: None,
             loudest_noise: None,
+            embedding: None,
         }
     }
 
@@ -374,6 +375,7 @@ mod tests {
                 human_score: if speech.contains(&i) { 0.8 } else { 0.0 },
                 human_rank: None,
                 loudest_noise: None,
+                embedding: None,
             })
             .collect();
         (starts, chunks)
@@ -463,6 +465,7 @@ mod tests {
             human_score: 0.02,
             human_rank: None,
             loudest_noise: None,
+            embedding: None,
         }];
         assert!(
             !PrivacyFilter::new(0.05).filter_predictions(&human_in_list)[0].is_empty(),
