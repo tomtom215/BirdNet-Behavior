@@ -416,6 +416,7 @@ struct Paths {
 struct Settings {
     sensitivity: f32,
     sensitivity_explicit: bool,
+    capture_embeddings: bool,
     /// The station's confidence threshold.
     confidence: f32,
     dynamic: birdnet_core::detection::dynamic_threshold::DynamicThresholdConfig,
@@ -548,6 +549,20 @@ impl Settings {
             latitude,
             longitude,
             daylight: config::build_daylight_filter(cli, config, latitude, longitude),
+            capture_embeddings: std::env::var("BIRDNET_CAPTURE_EMBEDDINGS")
+                .ok()
+                .or_else(|| {
+                    config
+                        .and_then(|c| c.get("BIRDNET_CAPTURE_EMBEDDINGS"))
+                        .map(str::to_owned)
+                })
+                .as_deref()
+                .is_some_and(|v| {
+                    matches!(
+                        v.trim().to_ascii_lowercase().as_str(),
+                        "1" | "true" | "yes" | "on"
+                    )
+                }),
         }
     }
 }
@@ -698,11 +713,15 @@ fn daemon_config(
         primary_output_scale: primary.output_scale,
         model_routes: routes,
         pipeline: build_pipeline_config(watch_dir, settings.overlap),
-        model: build_model_config_with_explicit(
-            settings.sensitivity,
-            settings.sensitivity_explicit,
-            settings.load_confidence,
-        ),
+        model: {
+            let mut m = build_model_config_with_explicit(
+                settings.sensitivity,
+                settings.sensitivity_explicit,
+                settings.load_confidence,
+            );
+            m.capture_embeddings = settings.capture_embeddings;
+            m
+        },
         process_existing: cli.process_existing,
         metadata_model_path: settings.metadata_model_path.clone(),
         metadata_labels_path: settings.metadata_labels_path.clone(),

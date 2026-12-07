@@ -12,10 +12,12 @@
 //! | `analytics`  | `sessionize`, `retention`, `funnel`, `next_species`         |
 
 mod analytics;
+mod embeddings;
 #[cfg(test)]
 mod live;
 mod sync;
 
+pub use embeddings::{EMBEDDING_ARRAY_DIM, SimilarEmbeddingRow};
 pub use sync::LiveDetection;
 
 use duckdb::{Connection, Error as DuckDbError};

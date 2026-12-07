@@ -900,3 +900,284 @@ fn v301_multilingual_zero_download_labels_and_db_continuity() {
         );
     }
 }
+
+/// Phase 8.2a mandatory empirical benchmark gate: evaluates real BirdNET+ V3.0.1
+/// 1,280-dim embeddings on the Stowell et al. (2019) marked-individual dataset
+/// (`zenodo.org/records/1413495`, CC-BY-4.0) across Little Owl (*Athene noctua*,
+/// across-year) and Tree Pipit (*Anthus trivialis*, within-year & across-year).
+///
+/// Gated on `BIRDNET_TEST_REID_DIR` pointing at the extracted Zenodo archive
+/// directory (`csv/` + `wav/`).
+#[test]
+#[allow(
+    clippy::too_many_lines,
+    clippy::cast_precision_loss,
+    reason = "ground-truth individual-bird benchmark harness reporting AUC, EER, f16 fidelity, and few-shot linear probes"
+)]
+fn v301_individual_reid_ground_truth_benchmark() {
+    use birdnet_core::embeddings::{
+        LinearProbe, ProbeTrainConfig, agglomerative_cluster, decode_f16_le, dot_unit,
+        encode_f16_le, evaluate_verification, l2_normalize,
+    };
+
+    fn index_wavs(dir: &Path, out: &mut HashMap<String, PathBuf>) {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if p.is_dir() {
+                index_wavs(&p, out);
+            } else if p.extension().is_some_and(|e| e == "wav")
+                && let Some(name) = p.file_name().and_then(|s| s.to_str())
+            {
+                out.insert(name.to_owned(), p);
+            }
+        }
+    }
+
+    let Ok(reid_dir_str) = std::env::var("BIRDNET_TEST_REID_DIR") else {
+        return;
+    };
+    let reid_dir = PathBuf::from(reid_dir_str);
+    assert!(
+        reid_dir.join("csv").is_dir(),
+        "BIRDNET_TEST_REID_DIR={} missing csv/ subdir",
+        reid_dir.display()
+    );
+    let Some((model_path, labels_path)) = common::model_paths() else {
+        return;
+    };
+
+    let mut wav_index = HashMap::new();
+    index_wavs(&reid_dir.join("wav"), &mut wav_index);
+    assert!(!wav_index.is_empty(), "no WAV files found under wav/");
+
+    let labels = LabelSet::load(&labels_path).expect("V3.0.1 labels");
+    let cfg = ModelConfig {
+        num_threads: 4,
+        ..ModelConfig::default()
+    };
+    let mut model = BirdNetModel::load(&model_path, labels, cfg).expect("load V3.0.1");
+
+    // Extract one unit-normalized 1,280-dim embedding per clip (mean over 3.0s
+    // windows for clips > 3s, center-padded 3.0s window for shorter clips).
+    let mut embed_cache: HashMap<String, Vec<f32>> = HashMap::new();
+    let mut embed_clip = |fname: &str| -> Vec<f32> {
+        if let Some(cached) = embed_cache.get(fname) {
+            return cached.clone();
+        }
+        let path = wav_index
+            .get(fname)
+            .unwrap_or_else(|| panic!("missing WAV {fname}"));
+        let decoded = decode::decode_file(path).expect("decode wav");
+        let audio32 =
+            resample::resample(&decoded.samples, decoded.sample_rate, 32_000).expect("resample");
+        let win = 96_000usize;
+        let mut acc = vec![0.0_f64; 1280];
+        let n_win = if audio32.len() <= win {
+            let mut padded = vec![0.0_f32; win];
+            let offset = (win - audio32.len()) / 2;
+            padded[offset..offset + audio32.len()].copy_from_slice(&audio32);
+            let emb = model.embed(&padded).expect("embed");
+            for (a, &e) in acc.iter_mut().zip(&emb) {
+                *a += f64::from(e);
+            }
+            1usize
+        } else {
+            // Up to 3 evenly spaced 3-second windows so long Tree Pipit songs stay fast & representative.
+            let max_windows = 3usize;
+            let n_chunks = (audio32.len() / win).min(max_windows);
+            for w in 0..n_chunks {
+                let start = if n_chunks == 1 {
+                    (audio32.len() - win) / 2
+                } else {
+                    w * (audio32.len() - win) / (n_chunks - 1)
+                };
+                let emb = model.embed(&audio32[start..start + win]).expect("embed");
+                for (a, &e) in acc.iter_mut().zip(&emb) {
+                    *a += f64::from(e);
+                }
+            }
+            n_chunks
+        };
+        #[allow(clippy::cast_possible_truncation)]
+        let mean: Vec<f32> = acc.into_iter().map(|v| (v / n_win as f64) as f32).collect();
+        let (unit, _) = l2_normalize(&mean).expect("unit norm");
+        embed_cache.insert(fname.to_owned(), unit.clone());
+        unit
+    };
+
+    // Parse Stowell et al. one-hot CSV -> Vec<(filename, individual_id)>
+    let load_split = |csv_name: &str| -> Vec<(String, String)> {
+        let text = std::fs::read_to_string(reid_dir.join("csv").join(csv_name)).expect("read csv");
+        let mut lines = text.lines();
+        let header: Vec<&str> = lines.next().expect("header").split(',').collect();
+        let mut out = Vec::new();
+        for line in lines {
+            if line.trim().is_empty() {
+                continue;
+            }
+            let cols: Vec<&str> = line.split(',').collect();
+            let fname = cols[0].trim().to_owned();
+            if let Some(ind_idx) = cols[1..].iter().position(|&c| c.trim() == "1") {
+                out.push((fname, header[ind_idx + 1].trim().to_owned()));
+            }
+        }
+        out
+    };
+
+    let splits = [
+        (
+            "Little Owl (Athene noctua) ACROSS-YEAR",
+            "littleowl-acrossyear-fg-trn.csv",
+            "littleowl-acrossyear-fg-tst.csv",
+        ),
+        (
+            "Tree Pipit (Anthus trivialis) WITHIN-YEAR",
+            "pipit-withinyear-fg-trn.csv",
+            "pipit-withinyear-fg-tst.csv",
+        ),
+        (
+            "Tree Pipit (Anthus trivialis) ACROSS-YEAR",
+            "pipit-acrossyear-fg-trn.csv",
+            "pipit-acrossyear-fg-tst.csv",
+        ),
+    ];
+
+    let t_total = Instant::now();
+    for (title, trn_csv, tst_csv) in splits {
+        let trn_rows = load_split(trn_csv);
+        let tst_rows = load_split(tst_csv);
+        let trn_embs: Vec<(String, Vec<f32>)> = trn_rows
+            .iter()
+            .map(|(f, ind)| (ind.clone(), embed_clip(f)))
+            .collect();
+        let tst_embs: Vec<(String, Vec<f32>)> = tst_rows
+            .iter()
+            .map(|(f, ind)| (ind.clone(), embed_clip(f)))
+            .collect();
+
+        // 1. Cross-split pairwise cosine verification (train x test) in f32 and f16.
+        let mut pairs_f32 = Vec::with_capacity(trn_embs.len() * tst_embs.len());
+        let mut pairs_f16 = Vec::with_capacity(trn_embs.len() * tst_embs.len());
+        let trn_f16: Vec<Vec<f32>> = trn_embs
+            .iter()
+            .map(|(_, e)| decode_f16_le(&encode_f16_le(e)).unwrap())
+            .collect();
+        let tst_f16: Vec<Vec<f32>> = tst_embs
+            .iter()
+            .map(|(_, e)| decode_f16_le(&encode_f16_le(e)).unwrap())
+            .collect();
+
+        let mut max_f16_cos_drift = 0.0_f32;
+        for (i, (ind_a, ea)) in trn_embs.iter().enumerate() {
+            for (j, (ind_b, eb)) in tst_embs.iter().enumerate() {
+                let s32 = dot_unit(ea, eb);
+                let s16 = dot_unit(&trn_f16[i], &tst_f16[j]);
+                max_f16_cos_drift = max_f16_cos_drift.max((s32 - s16).abs());
+                let same = ind_a == ind_b;
+                pairs_f32.push((s32, same));
+                pairs_f16.push((s16, same));
+            }
+        }
+        let m32 = evaluate_verification(&pairs_f32).expect("f32 metrics");
+        let m16 = evaluate_verification(&pairs_f16).expect("f16 metrics");
+        assert!(
+            max_f16_cos_drift < 2e-3,
+            "f16 cosine drift too large: {max_f16_cos_drift}"
+        );
+        assert!(
+            (m32.roc_auc - m16.roc_auc).abs() < 1e-3,
+            "f16 AUC drift too large: {} vs {}",
+            m32.roc_auc,
+            m16.roc_auc
+        );
+
+        // 2. Pure-Rust few-shot linear probes: 5-shot, 10-shot, and full train.
+        let mut probe_report = Vec::new();
+        for shot_cap in [Some(5usize), Some(10usize), None] {
+            let mut per_ind: HashMap<&str, usize> = HashMap::new();
+            let mut sub_samples: Vec<(&str, &[f32])> = Vec::new();
+            for (ind, emb) in &trn_embs {
+                let count = per_ind.entry(ind.as_str()).or_default();
+                if shot_cap.is_none_or(|cap| *count < cap) {
+                    *count += 1;
+                    sub_samples.push((ind.as_str(), emb.as_slice()));
+                }
+            }
+            let t0 = Instant::now();
+            let probe = LinearProbe::train(
+                title,
+                "birdnet-v301-fp16",
+                &sub_samples,
+                ProbeTrainConfig::default(),
+            )
+            .expect("train probe");
+            let train_ms = t0.elapsed().as_secs_f64() * 1000.0;
+
+            let mut correct = 0usize;
+            for (true_ind, emb) in &tst_embs {
+                let pred = probe.predict("birdnet-v301-fp16", emb).expect("predict");
+                if pred[0].0 == *true_ind {
+                    correct += 1;
+                }
+            }
+            let acc = correct as f64 / tst_embs.len() as f64;
+            let tag = shot_cap.map_or_else(|| "full".to_owned(), |k| format!("{k}-shot"));
+            probe_report.push(format!(
+                "{tag}: acc={:.1}% ({correct}/{}, n_trn={}, {train_ms:.1}ms)",
+                acc * 100.0,
+                tst_embs.len(),
+                sub_samples.len()
+            ));
+        }
+
+        // 3. Unsupervised UPGMA clustering on test split at EER threshold.
+        let tst_vecs: Vec<Vec<f32>> = tst_embs.iter().map(|(_, e)| e.clone()).collect();
+        let clust = agglomerative_cluster(&tst_vecs, m32.eer_threshold);
+        let mut pure_hits = 0usize;
+        for c in &clust.clusters {
+            let mut counts: HashMap<&str, usize> = HashMap::new();
+            for &idx in &c.member_indices {
+                *counts.entry(tst_embs[idx].0.as_str()).or_default() += 1;
+            }
+            pure_hits += counts.values().copied().max().unwrap_or(0);
+        }
+        let purity = pure_hits as f64 / tst_embs.len() as f64;
+
+        eprintln!(
+            "\n=== PHASE 8.2a BENCHMARK: {title} ===\n\
+             clips: trn={}, tst={} | pairs: pos={}, neg={}\n\
+             zero-shot cosine (f32): ROC-AUC={:.4}, EER={:.2}% (@cos={:.3}), TPR@1%FPR={:.2}%, TPR@5%FPR={:.2}%\n\
+               same={:.3}±{:.3} vs diff={:.3}±{:.3}\n\
+             f16 storage fidelity: ROC-AUC={:.4}, max_cos_drift={:.2e}\n\
+             few-shot LinearProbe: {}\n\
+             UPGMA(@EER): clusters={}, purity={:.1}%, silhouette={:?}",
+            trn_embs.len(),
+            tst_embs.len(),
+            m32.positive_pairs,
+            m32.negative_pairs,
+            m32.roc_auc,
+            m32.eer * 100.0,
+            m32.eer_threshold,
+            m32.tpr_at_fpr_1pct * 100.0,
+            m32.tpr_at_fpr_5pct * 100.0,
+            m32.mean_positive,
+            m32.std_positive,
+            m32.mean_negative,
+            m32.std_negative,
+            m16.roc_auc,
+            max_f16_cos_drift,
+            probe_report.join(" | "),
+            clust.clusters.len(),
+            purity * 100.0,
+            clust.mean_silhouette
+        );
+    }
+    eprintln!(
+        "\nTotal benchmark wall time ({} unique clips embedded): {:.1}s",
+        embed_cache.len(),
+        t_total.elapsed().as_secs_f64()
+    );
+}

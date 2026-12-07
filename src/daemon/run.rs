@@ -69,6 +69,9 @@ pub(super) struct RegisteredRun {
     /// Per-classifier `model_id -> model_name`, including the primary and any
     /// extra classifiers registered into `analysis_run_models`.
     pub model_names: std::collections::HashMap<String, String>,
+    /// Per-classifier `model_id -> model_sha256`, including the primary and any
+    /// extra classifiers registered into `analysis_run_models`.
+    pub model_sha256s: std::collections::HashMap<String, String>,
 }
 
 /// Why a run could not be registered.
@@ -141,7 +144,9 @@ pub(super) fn register_run(
     // so exports and BirdWeather can resolve each detection's true model
     // identity even when an extra classifier wins a chunk (MMP-08).
     let mut model_names = std::collections::HashMap::new();
+    let mut model_sha256s = std::collections::HashMap::new();
     model_names.insert(manifest.primary_id.clone(), identity.model_name.clone());
+    model_sha256s.insert(manifest.primary_id.clone(), identity.model.sha256.clone());
     let primary_row = birdnet_db::sqlite::NewAnalysisRunModel {
         model_id: &manifest.primary_id,
         model_name: &identity.model_name,
@@ -170,6 +175,7 @@ pub(super) fn register_run(
         };
         let extra_labels = LabelSet::load(&extra.labels_path).map_or(0, |l| l.len());
         model_names.insert(extra.id.clone(), extra_id.model_name.clone());
+        model_sha256s.insert(extra.id.clone(), extra_id.model.sha256.clone());
         let row = birdnet_db::sqlite::NewAnalysisRunModel {
             model_id: &extra.id,
             model_name: &extra_id.model_name,
@@ -206,6 +212,7 @@ pub(super) fn register_run(
         identity,
         label_count,
         model_names,
+        model_sha256s,
     })
 }
 
@@ -232,6 +239,8 @@ pub(super) fn provenance_for(
                 .collect();
             Some(super::processor::RunProvenance {
                 run_id: run.id,
+                model_sha256: Some(run.identity.model.sha256),
+                model_sha256s: run.model_sha256s,
                 algorithm: birdnet_integrations::birdweather::algorithm_for_model(
                     &run.identity.model_name,
                 ),

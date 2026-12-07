@@ -642,7 +642,10 @@ pub fn process_and_infer_filtered(
     let mut events = Vec::new();
     let total_ms = start.elapsed().as_millis() as u64;
 
-    for (chunk, detections) in chunks.iter().zip(filtered_predictions.iter()) {
+    for (chunk, (detections, raw_pred)) in chunks
+        .iter()
+        .zip(filtered_predictions.iter().zip(all_predictions.iter()))
+    {
         for detection in detections {
             // A sound or a person, not a species (MMP-04): it has done its work
             // in the chunk filters above and is not recorded.
@@ -696,6 +699,7 @@ pub fn process_and_infer_filtered(
                 correlation_id: correlation_id.to_owned(),
                 lease: None,
                 out_of_range,
+                embedding: raw_pred.embedding.clone(),
             });
         }
     }

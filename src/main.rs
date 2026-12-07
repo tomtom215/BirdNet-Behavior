@@ -68,6 +68,9 @@ enum Action {
     /// `--install-model`: fetch and verify a classifier from the catalogue,
     /// then exit.
     InstallModel,
+    /// `--switch-classifier`: verify an installed catalogue classifier on disk
+    /// and atomically update `birdnet.conf` with a backup, then exit.
+    SwitchClassifier,
     /// `--doctor` / `--doctor-json`: print diagnostics and exit with a
     /// status-derived code. Carries the chosen render format.
     Doctor(doctor::Format),
@@ -117,6 +120,8 @@ const fn dispatch_subcommand(cli: &Cli) -> Action {
         Action::SupportBundle
     } else if cli.install_model.is_some() {
         Action::InstallModel
+    } else if cli.switch_classifier.is_some() {
+        Action::SwitchClassifier
     } else if cli.doctor || cli.doctor_json || cli.fix || cli.doctor_gate {
         // `--doctor-json` wins the format choice when both are passed so a
         // monitoring script that sets both still gets machine-readable output.
@@ -339,6 +344,17 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             let from = cli.from_file.clone();
             let code = tokio::task::spawn_blocking(move || {
                 helpers::models::install_from_catalogue(&id, &dest, from.as_deref())
+            })
+            .await
+            .unwrap_or(1);
+            std::process::exit(code);
+        }
+        Action::SwitchClassifier => {
+            let id = cli.switch_classifier.clone().unwrap_or_default();
+            let dest = helpers::models::model_dir(config.as_ref());
+            let conf_path = cli.config.clone();
+            let code = tokio::task::spawn_blocking(move || {
+                helpers::models::switch_classifier(&id, &conf_path, &dest)
             })
             .await
             .unwrap_or(1);

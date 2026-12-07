@@ -270,3 +270,4 @@ fail-closed	src/capture/sources.rs	table_ever_used	ok	state .with_db(|conn| { co
 handled	src/integrations/effort.rs	flush_analysed	match-err	match state.with_db(|conn| credit_analysed(conn, &credits)) { Err .. }
 handled	src/integrations/effort.rs	sample_once	match-err	match state.with_db(|conn| { use birdnet_db::audio_sources::AudioSourceStore; AudioSourceStore::list(conn) }) 
 task-panic	src/main.rs	main	unwrap_or	tokio::task::spawn_blocking(move || { helpers::models::install_from_catalogue(&id, &dest, from.as_deref()) }) 
+task-panic	src/main.rs	main	unwrap_or	tokio::task::spawn_blocking(move || { helpers::models::switch_classifier(&id, &conf_path, &dest) }) .await .un

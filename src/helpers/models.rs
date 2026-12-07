@@ -551,6 +551,228 @@ pub fn model_dir(config: Option<&Config>) -> PathBuf {
     crate::helpers::station_defaults::model_dir(config)
 }
 
+/// `--switch-classifier <id>`: verify an installed catalogue classifier on disk
+/// and atomically update `birdnet.conf` (with a `.pre-switch-<id>.bak` backup)
+/// without mutating existing threshold settings.
+///
+/// Returns exit code `0` on success, `1` if the model is unknown, missing, or
+/// fails SHA-256 verification, or if `birdnet.conf` cannot be written.
+#[must_use]
+pub fn switch_classifier(
+    id: &str,
+    config_path: &std::path::Path,
+    model_dir: &std::path::Path,
+) -> i32 {
+    use birdnet_integrations::model_catalog::{
+        CATALOG, Rehash, Use, find, installed_paths, installed_state, occurrence_filter_for,
+    };
+
+    let id = id.trim();
+    let Some(entry) = find(id) else {
+        let valid: Vec<&str> = CATALOG
+            .iter()
+            .filter(|e| e.usage != Use::RangeFilter)
+            .map(|e| e.id)
+            .collect();
+        eprintln!(
+            "Unknown classifier `{id}`. Valid classifier ids: {}",
+            valid.join(", ")
+        );
+        return 1;
+    };
+    if entry.usage == Use::RangeFilter {
+        eprintln!(
+            "`{id}` is a species-occurrence filter, not a primary classifier. \
+             Switch to a classifier (e.g. `birdnet-v3` or `birdnet-v24`), which pairs \
+             its verified occurrence filter automatically."
+        );
+        return 1;
+    }
+
+    let state = installed_state(entry, model_dir, Rehash::Always);
+    if !state.is_verified() {
+        eprintln!(
+            "Classifier `{id}` is not installed and verified in {} ({state:?}).\n\
+             Install and verify it first with:\n  birdnet-behavior --install-model {id}",
+            model_dir.display()
+        );
+        return 1;
+    }
+
+    let (model_path, labels_path) = installed_paths(entry, model_dir);
+    let Some(labels_path) = labels_path else {
+        eprintln!(
+            "Classifier `{id}` ships no label file; configure MODEL_PATH and LABELS_PATH manually."
+        );
+        return 1;
+    };
+
+    let paired_filter = occurrence_filter_for(entry.id).and_then(|filter| {
+        let fstate = installed_state(filter, model_dir, Rehash::Always);
+        if fstate.is_verified() {
+            let (fm, fl) = installed_paths(filter, model_dir);
+            Some((filter.id, fm, fl))
+        } else {
+            eprintln!(
+                "Note: paired occurrence filter `{}` is not installed/verified yet; \
+                 install it with `birdnet-behavior --install-model {}` to enable range filtering.",
+                filter.id, filter.id
+            );
+            None
+        }
+    });
+
+    let existing = if config_path.exists() {
+        match std::fs::read_to_string(config_path) {
+            Ok(s) => s,
+            Err(e) => {
+                eprintln!("Could not read {}: {e}", config_path.display());
+                return 1;
+            }
+        }
+    } else {
+        String::new()
+    };
+
+    // Backup existing config before touching anything.
+    if !existing.is_empty() {
+        let backup = config_path.with_file_name(format!(
+            "{}.pre-switch-{id}.bak",
+            config_path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("birdnet.conf")
+        ));
+        if let Err(e) = write_file_atomic(&backup, existing.as_bytes()) {
+            eprintln!("Could not write config backup {}: {e}", backup.display());
+            return 1;
+        }
+        println!("Backed up existing config to {}", backup.display());
+    }
+
+    let updated = rewrite_config_for_classifier(
+        &existing,
+        &model_path,
+        &labels_path,
+        paired_filter
+            .as_ref()
+            .map(|(_, fm, fl)| (fm.as_path(), fl.as_deref())),
+    );
+    if let Err(e) = write_file_atomic(config_path, updated.as_bytes()) {
+        eprintln!("Could not write {}: {e}", config_path.display());
+        return 1;
+    }
+
+    println!(
+        "Switched active classifier in {} to `{id}` ({}):",
+        config_path.display(),
+        entry.name
+    );
+    println!("  MODEL_PATH={}", model_path.display());
+    println!("  LABELS_PATH={}", labels_path.display());
+    if let Some((fid, fm, fl)) = &paired_filter {
+        println!("  METADATA_MODEL_PATH={} ({fid})", fm.display());
+        if let Some(fl) = fl {
+            println!("  METADATA_LABELS_PATH={}", fl.display());
+        }
+    }
+    println!(
+        "\nExisting CONFIDENCE, SENSITIVITY, and SF_THRESH values were left untouched.\n\
+         Restart the station to apply the switch; the daemon will record a new\n\
+         `analysis_runs` provenance boundary automatically."
+    );
+    0
+}
+
+/// Atomically write `bytes` to `path` via sibling `.part`, `fsync`, rename,
+/// and parent-directory `fsync`.
+fn write_file_atomic(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
+    let part = birdnet_core::atomic_file::part_path(path);
+    std::fs::write(&part, bytes)?;
+    birdnet_core::atomic_file::commit(&part, path)
+}
+
+/// Pure config rewriter for [`switch_classifier`]: updates `MODEL_PATH`,
+/// `LABELS_PATH`, and (when paired) `METADATA_MODEL_PATH`/`METADATA_LABELS_PATH`
+/// in place while preserving comments, key order, and all threshold settings
+/// (`CONFIDENCE`, `SENSITIVITY`, `SF_THRESH`).
+///
+/// When `paired_filter` is `None`, any pre-existing `METADATA_MODEL_PATH` /
+/// `METADATA_LABELS_PATH` lines are commented out so an incompatible filter
+/// from the previous classifier family cannot block startup.
+#[must_use]
+pub fn rewrite_config_for_classifier(
+    existing: &str,
+    model_path: &std::path::Path,
+    labels_path: &std::path::Path,
+    paired_filter: Option<(&std::path::Path, Option<&std::path::Path>)>,
+) -> String {
+    use std::fmt::Write as _;
+
+    let mut saw_model = false;
+    let mut saw_labels = false;
+    let mut saw_meta_model = false;
+    let mut saw_meta_labels = false;
+    let mut out = String::with_capacity(existing.len() + 256);
+
+    for line in existing.lines() {
+        let trimmed = line.trim();
+        let key = trimmed
+            .split_once('=')
+            .map(|(k, _)| k.trim())
+            .filter(|_| !trimmed.starts_with('#'));
+
+        match key {
+            Some("MODEL_PATH") => {
+                let _ = writeln!(out, "MODEL_PATH={}", model_path.display());
+                saw_model = true;
+            }
+            Some("LABELS_PATH") => {
+                let _ = writeln!(out, "LABELS_PATH={}", labels_path.display());
+                saw_labels = true;
+            }
+            Some("METADATA_MODEL_PATH") => {
+                if let Some((fm, _)) = paired_filter {
+                    let _ = writeln!(out, "METADATA_MODEL_PATH={}", fm.display());
+                    saw_meta_model = true;
+                } else {
+                    let _ = writeln!(out, "# disabled by --switch-classifier: {line}");
+                }
+            }
+            Some("METADATA_LABELS_PATH") => {
+                if let Some((_, Some(fl))) = paired_filter {
+                    let _ = writeln!(out, "METADATA_LABELS_PATH={}", fl.display());
+                    saw_meta_labels = true;
+                } else {
+                    let _ = writeln!(out, "# disabled by --switch-classifier: {line}");
+                }
+            }
+            _ => {
+                out.push_str(line);
+                out.push('\n');
+            }
+        }
+    }
+
+    if !saw_model {
+        let _ = writeln!(out, "MODEL_PATH={}", model_path.display());
+    }
+    if !saw_labels {
+        let _ = writeln!(out, "LABELS_PATH={}", labels_path.display());
+    }
+    if let Some((fm, fl)) = paired_filter {
+        if !saw_meta_model {
+            let _ = writeln!(out, "METADATA_MODEL_PATH={}", fm.display());
+        }
+        if let Some(fl) = fl
+            && !saw_meta_labels
+        {
+            let _ = writeln!(out, "METADATA_LABELS_PATH={}", fl.display());
+        }
+    }
+    out
+}
+
 /// `--install-model <id>`: fetch and verify a model, or list what is
 /// available. Returns a process exit code: 0 when the files are in place and
 /// verify, 1 when they are not.
@@ -1416,5 +1638,72 @@ mod tests {
             "{geo}"
         );
         assert!(listed("birdnet-v24-range-v2").contains("for birdnet-v24 only"));
+    }
+
+    #[test]
+    fn rewrite_config_for_classifier_updates_paths_and_preserves_thresholds() {
+        let before = "\
+# Station config
+CONFIDENCE=0.72
+SENSITIVITY=1.25
+SF_THRESH=0.03
+MODEL_PATH=/models/birdnet-v24.onnx
+LABELS_PATH=/models/birdnet-v24-labels.txt
+METADATA_MODEL_PATH=/models/birdnet-v24-range-v2.onnx
+";
+        let after = super::rewrite_config_for_classifier(
+            before,
+            std::path::Path::new("/models/birdnet-v3.onnx"),
+            std::path::Path::new("/models/birdnet-v3-labels.csv"),
+            Some((
+                std::path::Path::new("/models/birdnet-v3-geomodel.onnx"),
+                Some(std::path::Path::new(
+                    "/models/birdnet-v3-geomodel-labels.txt",
+                )),
+            )),
+        );
+        assert!(after.contains("CONFIDENCE=0.72\n"), "thresholds preserved");
+        assert!(
+            after.contains("SENSITIVITY=1.25\n"),
+            "sensitivity preserved"
+        );
+        assert!(after.contains("SF_THRESH=0.03\n"), "sf_thresh preserved");
+        assert!(after.contains("MODEL_PATH=/models/birdnet-v3.onnx\n"));
+        assert!(after.contains("LABELS_PATH=/models/birdnet-v3-labels.csv\n"));
+        assert!(after.contains("METADATA_MODEL_PATH=/models/birdnet-v3-geomodel.onnx\n"));
+        assert!(after.contains("METADATA_LABELS_PATH=/models/birdnet-v3-geomodel-labels.txt\n"));
+
+        // Switching to a classifier without a paired filter disables stale METADATA_* safely.
+        let no_filter = super::rewrite_config_for_classifier(
+            &after,
+            std::path::Path::new("/models/perch-v2.onnx"),
+            std::path::Path::new("/models/perch-v2-labels.csv"),
+            None,
+        );
+        assert!(no_filter.contains("MODEL_PATH=/models/perch-v2.onnx\n"));
+        assert!(no_filter.contains("# disabled by --switch-classifier: METADATA_MODEL_PATH="));
+        assert!(no_filter.contains("# disabled by --switch-classifier: METADATA_LABELS_PATH="));
+        assert!(no_filter.contains("CONFIDENCE=0.72\n"));
+    }
+
+    #[test]
+    fn switch_classifier_refuses_unknown_filter_or_missing_model_without_touching_conf() {
+        let tmp = tempfile::tempdir().unwrap();
+        let conf = tmp.path().join("birdnet.conf");
+        std::fs::write(&conf, "CONFIDENCE=0.70\nMODEL_PATH=/old.onnx\n").unwrap();
+        let models = tmp.path().join("models");
+        std::fs::create_dir_all(&models).unwrap();
+
+        assert_eq!(super::switch_classifier("not-a-model", &conf, &models), 1);
+        assert_eq!(
+            super::switch_classifier("birdnet-v3-geomodel", &conf, &models),
+            1
+        );
+        assert_eq!(super::switch_classifier("birdnet-v3", &conf, &models), 1);
+        assert_eq!(
+            std::fs::read_to_string(&conf).unwrap(),
+            "CONFIDENCE=0.70\nMODEL_PATH=/old.onnx\n",
+            "failed switches must leave birdnet.conf untouched"
+        );
     }
 }

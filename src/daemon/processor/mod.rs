@@ -48,6 +48,10 @@ pub(super) struct RunProvenance {
     /// bytes, labels and settings every row of this run was made with. Not
     /// optional — the processor is not started without one.
     pub run_id: i64,
+    /// Primary classifier weight SHA-256 for embedding provenance isolation.
+    pub model_sha256: Option<String>,
+    /// Per-classifier weight SHA-256 keyed by `model_id`.
+    pub model_sha256s: std::collections::HashMap<String, String>,
     /// `BirdWeather`'s name for the run's primary classifier, when it has one
     /// (`birdweather::algorithm_for_model`).
     pub algorithm: Option<&'static str>,
@@ -76,6 +80,16 @@ impl RunProvenance {
             .and_then(|id| self.model_thresholds.get(id))
             .copied()
             .unwrap_or(station)
+    }
+
+    /// Model weight SHA-256 for the classifier that produced a detection.
+    fn sha256_for(&self, model_id: Option<&str>) -> Option<&str> {
+        if let Some(id) = model_id
+            && let Some(sha) = self.model_sha256s.get(id)
+        {
+            return Some(sha.as_str());
+        }
+        self.model_sha256.as_deref()
     }
 
     /// `BirdWeather` algorithm string for the classifier that produced a
@@ -781,6 +795,32 @@ pub(super) fn event_processor(
                     "the classifiers' own scores for this detection could not be stored \
                      (or were already); the detection itself was"
                 );
+            }
+            if inserted.is_ok()
+                && let Some(raw_emb) = event.embedding.as_deref()
+                && let Some(model_sha) = provenance.sha256_for(detection.model_id.as_deref())
+                && let Some((unit, norm)) = birdnet_core::embeddings::l2_normalize(raw_emb)
+            {
+                let vector_f16 = birdnet_core::embeddings::encode_f16_le(&unit);
+                let dim = i64::try_from(unit.len()).unwrap_or(0);
+                let emb_row = birdnet_db::embeddings::NewEmbedding {
+                    file_name: record.file_name,
+                    sci_name: record.sci_name,
+                    run_id: record.run_id,
+                    model_id: record.model_id,
+                    model_sha256: model_sha,
+                    embedding_dim: dim,
+                    vector_f16: &vector_f16,
+                    l2_norm: f64::from(norm),
+                };
+                if let Err(e) = birdnet_db::embeddings::upsert_detection_embedding(conn, &emb_row) {
+                    tracing::warn!(
+                        correlation_id,
+                        error = %e,
+                        species = %detection.scientific_name,
+                        "detection embedding could not be stored; the detection itself was"
+                    );
+                }
             }
             inserted
         }) else {

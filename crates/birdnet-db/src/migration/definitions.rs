@@ -2930,4 +2930,72 @@ pub const MIGRATIONS: &[Migration] = &[
         CREATE INDEX idx_dynamic_thresholds_expiry
             ON dynamic_thresholds(expires_at_ms);",
     },
+    Migration {
+        version: 69,
+        description: "Add opt-in detection_embeddings (f16 BLOB), acoustic_clusters with append-only audit log, and embedding_probes tables",
+        // Opt-in 1,280-dim embedding storage (~2.5 KB per kept detection in
+        // IEEE-754 f16) strictly isolated by (sci_name, model_sha256,
+        // embedding_dim), plus putative vocal-type / acoustic cluster tables
+        // with append-only operator review history and serialized pure-Rust
+        // few-shot linear probes.
+        up_sql: "CREATE TABLE IF NOT EXISTS detection_embeddings (
+            id            INTEGER PRIMARY KEY AUTOINCREMENT,
+            file_name     TEXT    NOT NULL,
+            sci_name      TEXT    NOT NULL,
+            run_id        INTEGER,
+            model_id      TEXT,
+            model_sha256  TEXT    NOT NULL,
+            embedding_dim INTEGER NOT NULL,
+            vector_f16    BLOB    NOT NULL,
+            l2_norm       REAL    NOT NULL,
+            created_at    TEXT    NOT NULL DEFAULT (datetime('now'))
+        );
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_det_emb_unique
+            ON detection_embeddings(file_name, sci_name, model_sha256);
+        CREATE INDEX IF NOT EXISTS idx_det_emb_cohort
+            ON detection_embeddings(sci_name, model_sha256, embedding_dim);
+
+        CREATE TABLE IF NOT EXISTS acoustic_clusters (
+            id           INTEGER PRIMARY KEY AUTOINCREMENT,
+            sci_name     TEXT    NOT NULL,
+            model_sha256 TEXT    NOT NULL,
+            label        TEXT    NOT NULL,
+            notes        TEXT,
+            created_at   TEXT    NOT NULL DEFAULT (datetime('now')),
+            updated_at   TEXT    NOT NULL DEFAULT (datetime('now'))
+        );
+        CREATE INDEX IF NOT EXISTS idx_acoustic_clusters_cohort
+            ON acoustic_clusters(sci_name, model_sha256);
+
+        CREATE TABLE IF NOT EXISTS acoustic_cluster_members (
+            cluster_id INTEGER NOT NULL REFERENCES acoustic_clusters(id) ON DELETE CASCADE,
+            file_name  TEXT    NOT NULL,
+            sci_name   TEXT    NOT NULL,
+            added_at   TEXT    NOT NULL DEFAULT (datetime('now')),
+            PRIMARY KEY (cluster_id, file_name, sci_name)
+        );
+
+        CREATE TABLE IF NOT EXISTS acoustic_cluster_audit (
+            id           INTEGER PRIMARY KEY AUTOINCREMENT,
+            cluster_id   INTEGER,
+            action       TEXT    NOT NULL,
+            actor        TEXT,
+            detail_json  TEXT    NOT NULL,
+            recorded_at  TEXT    NOT NULL DEFAULT (datetime('now'))
+        );
+        CREATE INDEX IF NOT EXISTS idx_acoustic_cluster_audit_time
+            ON acoustic_cluster_audit(recorded_at);
+
+        CREATE TABLE IF NOT EXISTS embedding_probes (
+            name             TEXT    PRIMARY KEY,
+            sci_name         TEXT,
+            model_sha256     TEXT    NOT NULL,
+            embedding_dim    INTEGER NOT NULL,
+            run_id           INTEGER,
+            training_samples INTEGER NOT NULL,
+            probe_json       TEXT    NOT NULL,
+            created_at       TEXT    NOT NULL DEFAULT (datetime('now')),
+            updated_at       TEXT    NOT NULL DEFAULT (datetime('now'))
+        );",
+    },
 ];

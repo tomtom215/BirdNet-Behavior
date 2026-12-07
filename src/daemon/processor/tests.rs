@@ -697,6 +697,7 @@ mod unit_tests {
                 correlation_id: "test-corr-notify".into(),
                 lease: None,
                 out_of_range: None,
+                embedding: None,
             })
             .unwrap();
         drop(event_tx);
@@ -1896,6 +1897,7 @@ mod unit_tests {
                 correlation_id: "test-corr-abc".into(),
                 lease: None,
                 out_of_range: None,
+                embedding: None,
             })
             .unwrap();
         drop(event_tx);
@@ -1998,6 +2000,7 @@ mod unit_tests {
                     correlation_id: "model-scores".into(),
                     lease: None,
                     out_of_range: None,
+                    embedding: None,
                 })
                 .unwrap();
         }
@@ -2342,6 +2345,7 @@ mod unit_tests {
                 correlation_id: "clock-gate".into(),
                 lease: None,
                 out_of_range: None,
+                embedding: None,
             })
             .unwrap();
         drop(event_tx);
@@ -2448,6 +2452,7 @@ mod unit_tests {
                 correlation_id: "ps5-gate".into(),
                 lease: None,
                 out_of_range: None,
+                embedding: None,
             })
             .unwrap();
         drop(event_tx);
@@ -2803,6 +2808,8 @@ mod unit_tests {
     ) -> super::RunProvenance {
         super::RunProvenance {
             run_id: register_test_run(state, model_sha256),
+            model_sha256: Some(model_sha256.to_owned()),
+            model_sha256s: HashMap::new(),
             algorithm: None,
             model_algorithms: HashMap::new(),
             lat: Some(51.48),
@@ -3327,6 +3334,7 @@ mod unit_tests {
             correlation_id: correlation_id.into(),
             lease: None,
             out_of_range: None,
+            embedding: None,
         }
     }
 

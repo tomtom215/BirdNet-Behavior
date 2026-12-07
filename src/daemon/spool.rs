@@ -77,6 +77,7 @@ fn read_kept(line: &str, batch: &Path) -> serde_json::Result<(DetectionEvent, Op
             correlation_id: value["correlation_id"].as_str().unwrap_or("").to_owned(),
             lease: None,
             out_of_range: serde_json::from_value(value["out_of_range"].take())?,
+            embedding: None,
         },
         run_id,
     ))
@@ -534,6 +535,7 @@ mod tests {
             correlation_id: "c".into(),
             lease: None,
             out_of_range: None,
+            embedding: None,
         }
     }
 

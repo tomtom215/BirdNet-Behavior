@@ -1046,6 +1046,9 @@ pub struct DetectionEvent {
     /// (ACC-01): not a detection, but a record for the "Unlikely here"
     /// quarantine. `None` for every detection the filters admitted.
     pub out_of_range: Option<f32>,
+    /// Optional 1,280-dim embedding captured in the same forward pass when
+    /// `ModelConfig::capture_embeddings` is enabled (`None` by default).
+    pub embedding: Option<Vec<f32>>,
 }
 
 /// What the daemon made of one file: the events to process, and what its
@@ -1313,6 +1316,7 @@ mod tests {
             correlation_id: "e-12345-0001".to_owned(),
             lease: None,
             out_of_range: None,
+            embedding: None,
         };
         // Use the clone path even though we drop the original immediately —
         // the clippy::redundant_clone flag will fire, but pinning Clone is

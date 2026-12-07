@@ -8479,6 +8479,393 @@
           }
         }
       }
+    },
+    "/embeddings/similar": {
+      "get": {
+        "tags": [
+          "analytics"
+        ],
+        "summary": "Find acoustically similar detections within the same species and model cohort",
+        "description": "Returns the most acoustically similar clips for a stored detection embedding, strictly isolated by `(sci_name, model_sha256, embedding_dim)` so vectors from different model weights are never compared. Each match carries within-species empirical null calibration (`raw_cosine`, `empirical_percentile`, exact Phipson & Smyth `empirical_p_value`, and `robust_z`) alongside an explicit disclosure citing the Stowell et al. (2019) ground-truth benchmark.",
+        "operationId": "findSimilarEmbeddings",
+        "parameters": [
+          {
+            "name": "file_name",
+            "in": "query",
+            "required": true,
+            "description": "Clip file name (`detections.File_Name`) of the query detection.",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "sci_name",
+            "in": "query",
+            "required": true,
+            "description": "Canonical scientific name (`detections.Sci_Name`) of the query detection.",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "model_sha256",
+            "in": "query",
+            "required": false,
+            "description": "Optional classifier model weight SHA-256 to pin the cohort.",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "description": "Maximum matches to return (1..=100, default 20).",
+            "schema": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 100,
+              "default": 20
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Calibrated acoustic similarity matches within the cohort.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "query",
+                    "cohort_size",
+                    "disclosure",
+                    "matches"
+                  ],
+                  "properties": {
+                    "query": {
+                      "type": "object"
+                    },
+                    "cohort_size": {
+                      "type": "integer"
+                    },
+                    "background_median_cosine": {
+                      "type": [
+                        "number",
+                        "null"
+                      ]
+                    },
+                    "disclosure": {
+                      "type": "string"
+                    },
+                    "matches": {
+                      "type": "array",
+                      "items": {
+                        "type": "object"
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Error response.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "error"
+                  ],
+                  "properties": {
+                    "error": {
+                      "type": "string"
+                    },
+                    "hint": {
+                      "type": "string"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Error response.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "error"
+                  ],
+                  "properties": {
+                    "error": {
+                      "type": "string"
+                    },
+                    "hint": {
+                      "type": "string"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Error response.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "error"
+                  ],
+                  "properties": {
+                    "error": {
+                      "type": "string"
+                    },
+                    "hint": {
+                      "type": "string"
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/embeddings/clusters": {
+      "get": {
+        "tags": [
+          "analytics"
+        ],
+        "summary": "Cluster stored within-species embeddings by acoustic similarity",
+        "description": "Runs pure-Rust UPGMA agglomerative clustering strictly within one `(sci_name, model_sha256, embedding_dim)` cohort to group clips into putative vocal-type or candidate acoustic clusters for human spectrogram review, reporting medoids, mean intra-cluster cosine similarity, silhouette score, and an explicit benchmark disclosure.",
+        "operationId": "clusterSpeciesEmbeddings",
+        "parameters": [
+          {
+            "name": "sci_name",
+            "in": "query",
+            "required": true,
+            "description": "Canonical scientific name to cluster.",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "model_sha256",
+            "in": "query",
+            "required": false,
+            "description": "Optional classifier model weight SHA-256 (defaults to the species' latest cohort).",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "min_cosine",
+            "in": "query",
+            "required": false,
+            "description": "Minimum average-linkage cosine similarity to merge clusters (0.0..=1.0, default 0.75).",
+            "schema": {
+              "type": "number",
+              "minimum": 0.0,
+              "maximum": 1.0,
+              "default": 0.75
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "description": "Maximum recent cohort embeddings to cluster (2..=500, default 200).",
+            "schema": {
+              "type": "integer",
+              "minimum": 2,
+              "maximum": 500,
+              "default": 200
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Putative acoustic / vocal-type clusters for the cohort.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "sci_name",
+                    "model_sha256",
+                    "embedding_dim",
+                    "min_merge_cosine",
+                    "items_clustered",
+                    "cluster_count",
+                    "disclosure",
+                    "clusters"
+                  ],
+                  "properties": {
+                    "sci_name": {
+                      "type": "string"
+                    },
+                    "model_sha256": {
+                      "type": "string"
+                    },
+                    "embedding_dim": {
+                      "type": "integer"
+                    },
+                    "min_merge_cosine": {
+                      "type": "number"
+                    },
+                    "items_clustered": {
+                      "type": "integer"
+                    },
+                    "cluster_count": {
+                      "type": "integer"
+                    },
+                    "mean_silhouette": {
+                      "type": [
+                        "number",
+                        "null"
+                      ]
+                    },
+                    "disclosure": {
+                      "type": "string"
+                    },
+                    "clusters": {
+                      "type": "array",
+                      "items": {
+                        "type": "object"
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Error response.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "error"
+                  ],
+                  "properties": {
+                    "error": {
+                      "type": "string"
+                    },
+                    "hint": {
+                      "type": "string"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Error response.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "error"
+                  ],
+                  "properties": {
+                    "error": {
+                      "type": "string"
+                    },
+                    "hint": {
+                      "type": "string"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Error response.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "error"
+                  ],
+                  "properties": {
+                    "error": {
+                      "type": "string"
+                    },
+                    "hint": {
+                      "type": "string"
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/embeddings/probes": {
+      "get": {
+        "tags": [
+          "analytics"
+        ],
+        "summary": "List saved few-shot linear probes with model provenance",
+        "description": "Returns metadata for all stored pure-Rust few-shot linear probes trained over 1,280-dim embeddings, including each probe's pinned `model_sha256`, `embedding_dim`, `run_id`, and `training_samples`.",
+        "operationId": "listEmbeddingProbes",
+        "responses": {
+          "200": {
+            "description": "List of saved few-shot linear probes.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "count",
+                    "probes"
+                  ],
+                  "properties": {
+                    "count": {
+                      "type": "integer"
+                    },
+                    "probes": {
+                      "type": "array",
+                      "items": {
+                        "type": "object"
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Error response.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "error"
+                  ],
+                  "properties": {
+                    "error": {
+                      "type": "string"
+                    },
+                    "hint": {
+                      "type": "string"
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
     }
   },
   "components": {

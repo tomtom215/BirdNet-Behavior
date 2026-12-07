@@ -246,6 +246,19 @@ pub struct Cli {
     #[arg(long, value_name = "PATH", requires = "install_model")]
     pub from_file: Option<PathBuf>,
 
+    /// Switch the station's active primary classifier in `birdnet.conf` to an
+    /// already-installed, SHA-256-verified catalogue model (`birdnet-v3`,
+    /// `birdnet-v3-pruned`, `birdnet-v24`, `perch-v2`), then exit.
+    ///
+    /// Verifies the target model and labels on disk (plus its paired occurrence
+    /// filter when installed), writes a `.pre-switch-<id>.bak` backup, updates
+    /// `MODEL_PATH`/`LABELS_PATH`/`METADATA_MODEL_PATH`/`METADATA_LABELS_PATH`
+    /// atomically, and leaves existing `CONFIDENCE`/`SENSITIVITY`/`SF_THRESH`
+    /// untouched so nothing is silently mutated mid-season. Restarting the
+    /// service records a clean new `analysis_runs` provenance boundary.
+    #[arg(long, value_name = "ID")]
+    pub switch_classifier: Option<String>,
+
     /// Seconds of audio saved around each detection (default 6).
     ///
     /// BirdNET-Pi's `EXTRACTION_LENGTH`. Longer clips are easier to verify by
