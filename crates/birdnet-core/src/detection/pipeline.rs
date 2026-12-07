@@ -1,11 +1,8 @@
-//! Detection pipeline: watch → decode → spectrogram → infer → report.
+//! Detection pipeline: watch → decode → resample → chunk → infer → report.
 //!
 //! Watches a directory for new audio files via `notify`, then processes each
-//! through the audio pipeline (decode → resample → mel spectrogram) and
-//! prepares it for inference.
-//!
-//! The inference step itself is pluggable -- the pipeline produces mel
-//! spectrograms and accepts results back for reporting.
+//! through the audio pipeline (decode → route-scoped resample → chunking) and
+//! prepares waveform chunks for inference.
 
 use std::fmt;
 use std::path::{Path, PathBuf};
@@ -16,7 +13,7 @@ use notify::{Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 use crate::audio::capture::is_audio_file;
 use crate::audio::decode;
 use crate::audio::resample;
-use crate::audio::spectrogram::{self, MelConfig, MelSpectrogram};
+use crate::audio::spectrogram;
 use crate::detection::types::RecordingFile;
 
 /// Errors from the detection pipeline.
@@ -80,10 +77,8 @@ impl From<spectrogram::SpectrogramError> for PipelineError {
 pub struct PipelineConfig {
     /// Directory to watch for new audio files.
     pub watch_dir: PathBuf,
-    /// Target sample rate for the ML model.
+    /// Target sample rate for the primary ML model.
     pub target_sample_rate: u32,
-    /// Mel spectrogram configuration (only used when `raw_audio_input` is false).
-    pub mel_config: MelConfig,
     /// Duration of each audio chunk in seconds.
     pub chunk_duration_secs: f32,
     /// Overlap between chunks in seconds.
@@ -127,21 +122,13 @@ pub struct PipelineConfig {
     /// The recorded span always *contains* the audio heard, so a clip cut from
     /// it contains the detection. With one classifier the two are identical.
     pub chunk_step_secs: Option<f32>,
-    /// Feed raw audio samples directly to the model instead of a mel spectrogram.
-    ///
-    /// Set by the daemon from the loaded classifier's input spec
-    /// (`InputSpec::is_waveform`). Every bundled classifier is a waveform
-    /// model: BirdNET V2.4 takes `[1, 144_000]` (3 s at 48 kHz) and V3.0 and
-    /// Perch take their own rate's samples, and each computes its features
-    /// inside the network. The mel path is kept for a model whose input is a
-    /// spectrogram.
-    pub raw_audio_input: bool,
-    /// Further sample rates to prepare every chunk at, for classifiers that
-    /// want a rate other than [`Self::target_sample_rate`] (MMP-01).
+    /// Further sample rates to prepare every chunk at when no per-route rate
+    /// list is supplied, for classifiers that want a rate other than
+    /// [`Self::target_sample_rate`] (MMP-01).
     ///
     /// Each rate costs one more resample of the whole recording, from the
     /// decoded audio, and one more copy of every chunk's samples: the copies
-    /// are in [`PreparedChunk::at_rates`]. Empty, the default, is the
+    /// are in [`PreparedChunk::samples_by_rate`]. Empty, the default, is the
     /// single-rate pipeline unchanged.
     pub extra_sample_rates: Vec<u32>,
 }
@@ -151,21 +138,22 @@ impl Default for PipelineConfig {
         Self {
             watch_dir: PathBuf::from("/tmp/StreamData"),
             target_sample_rate: 48000,
-            mel_config: MelConfig::default(),
             chunk_duration_secs: 3.0,
             chunk_overlap_secs: 0.0,
             chunk_step_secs: None,
-            raw_audio_input: false,
             extra_sample_rates: Vec::new(),
         }
     }
 }
 
-/// A prepared audio chunk ready for ML inference.
+/// A prepared waveform audio chunk ready for ML inference.
 #[derive(Debug, Clone)]
 pub struct PreparedChunk {
-    /// Mel spectrogram for this chunk.
-    pub spectrogram: MelSpectrogram,
+    /// Sample rate (Hz) of [`Self::primary_samples`].
+    pub primary_rate: u32,
+    /// Raw mono waveform samples at [`Self::primary_rate`], padded to the
+    /// chunk length with trailing zeros.
+    pub primary_samples: Vec<f32>,
     /// Start time of this chunk within the recording (seconds).
     pub start_secs: f32,
     /// End time of this chunk within the recording (seconds).
@@ -175,29 +163,32 @@ pub struct PreparedChunk {
     /// Every sample of the chunk is the same value: digital silence (what a
     /// muted, unplugged or null source delivers) or a constant offset.
     ///
-    /// There is nothing in such a chunk for a classifier to hear, and the real
-    /// BirdNET+ V3.0 model answers it with NaN in all 11,560 outputs, which
-    /// the station would otherwise count as a damaged classifier and tell its
+    /// There is nothing in such a chunk for a classifier to hear, and legacy
+    /// BirdNET+ V3.0-preview3 answers it with NaN in all outputs, which the
+    /// station would otherwise count as a damaged classifier and tell its
     /// owner to replace the model file. [`is_constant`] says what is meant.
     pub silent: bool,
-    /// The same span of audio as a waveform at each of
-    /// [`PipelineConfig::extra_sample_rates`], as `(rate, samples)` (MMP-01).
+    /// The same span of audio as a waveform at each additional sample rate
+    /// required for this chunk's routed classifiers, as `(rate, samples)`
+    /// (MMP-01).
     ///
     /// Cut from the recording resampled once to that rate, starting at the
     /// sample nearest [`Self::start_secs`] and as long as the chunk, padded
-    /// with zeros as the primary's copy is. Empty when every classifier shares
-    /// the primary's rate.
-    pub at_rates: Vec<(u32, Vec<f32>)>,
+    /// with zeros as [`Self::primary_samples`] is. Empty when every routed
+    /// classifier shares [`Self::primary_rate`].
+    pub samples_by_rate: Vec<(u32, Vec<f32>)>,
 }
 
 impl PreparedChunk {
-    /// This chunk's waveform at `rate`, if the pipeline prepared one: one of
-    /// [`Self::at_rates`]. The primary's own copy is
-    /// [`Self::spectrogram`], which the caller reads when `rate` is the
-    /// primary's.
+    /// This chunk's waveform at `rate`, if the pipeline prepared one.
+    ///
+    /// Checks [`Self::primary_rate`] first, then [`Self::samples_by_rate`].
     #[must_use]
     pub fn samples_at(&self, rate: u32) -> Option<&[f32]> {
-        self.at_rates
+        if rate == self.primary_rate {
+            return Some(self.primary_samples.as_slice());
+        }
+        self.samples_by_rate
             .iter()
             .find(|(r, _)| *r == rate)
             .map(|(_, samples)| samples.as_slice())
@@ -362,6 +353,39 @@ pub fn process_file_with_source_rate(
     path: &Path,
     config: &PipelineConfig,
 ) -> Result<(Vec<PreparedChunk>, u32), PipelineError> {
+    let mut rates = Vec::with_capacity(1 + config.extra_sample_rates.len());
+    rates.push(config.target_sample_rate);
+    for &rate in &config.extra_sample_rates {
+        if !rates.contains(&rate) {
+            rates.push(rate);
+        }
+    }
+    process_file_for_rates(path, config, &rates)
+}
+
+/// [`process_file_with_source_rate`], resampling ONLY to the distinct sample
+/// rates listed in `required_rates` (route-scoped resampling).
+///
+/// When a station loads classifiers at multiple rates (e.g. a 32 kHz primary
+/// and a 48 kHz extra) but a given audio source routes only to the 32 kHz
+/// classifier, passing `required_rates = &[32_000]` performs zero 48 kHz
+/// resamples. If `required_rates` is empty, falls back to
+/// `config.target_sample_rate` plus `config.extra_sample_rates`.
+///
+/// # Errors
+///
+/// As [`process_file`].
+#[allow(
+    clippy::cast_possible_truncation,
+    clippy::cast_precision_loss,
+    clippy::cast_sign_loss,
+    reason = "sample index and timestamp arithmetic bounded by recording length"
+)]
+pub fn process_file_for_rates(
+    path: &Path,
+    config: &PipelineConfig,
+    required_rates: &[u32],
+) -> Result<(Vec<PreparedChunk>, u32), PipelineError> {
     let recording = RecordingFile::parse(&path.to_string_lossy()).ok_or_else(|| {
         PipelineError::Watch(format!(
             "cannot parse recording filename: {}",
@@ -369,18 +393,45 @@ pub fn process_file_with_source_rate(
         ))
     })?;
 
+    // Resolve the distinct rates this file actually needs. Prefer
+    // `config.target_sample_rate` as the primary rate when it is in the route
+    // so chunk timing matches the station's primary grid; otherwise take the
+    // first routed rate so a source routed solely to an extra classifier pays
+    // zero resample cost for the primary's rate.
+    let mut distinct_rates: Vec<u32> = Vec::new();
+    if required_rates.is_empty() {
+        distinct_rates.push(config.target_sample_rate);
+        for &r in &config.extra_sample_rates {
+            if !distinct_rates.contains(&r) {
+                distinct_rates.push(r);
+            }
+        }
+    } else {
+        if required_rates.contains(&config.target_sample_rate) {
+            distinct_rates.push(config.target_sample_rate);
+        }
+        for &r in required_rates {
+            if r > 0 && !distinct_rates.contains(&r) {
+                distinct_rates.push(r);
+            }
+        }
+        if distinct_rates.is_empty() {
+            distinct_rates.push(config.target_sample_rate);
+        }
+    }
+    let primary_rate = distinct_rates[0];
+    let secondary_rates = &distinct_rates[1..];
+
     // Decode audio
     let audio = decode::decode_file(path)?;
 
-    // Resample to target rate
-    let samples = resample::resample(&audio.samples, audio.sample_rate, config.target_sample_rate)?;
-    // And once more per rate another classifier wants, from the decoded audio
-    // rather than from `samples`, so that classifier is fed what it would be
-    // fed as the only one (MMP-01).
-    let extra: Vec<(u32, Vec<f32>)> = config
-        .extra_sample_rates
+    // Resample to the primary routed rate
+    let samples = resample::resample(&audio.samples, audio.sample_rate, primary_rate)?;
+    // And once more per additional routed rate, from the decoded audio rather
+    // than from `samples`, so every classifier is fed what it would be fed as
+    // the only one (MMP-01).
+    let extra: Vec<(u32, Vec<f32>)> = secondary_rates
         .iter()
-        .filter(|&&rate| rate != config.target_sample_rate)
         .map(|&rate| {
             Ok((
                 rate,
@@ -389,8 +440,16 @@ pub fn process_file_with_source_rate(
         })
         .collect::<Result<_, PipelineError>>()?;
 
-    // Split into chunks
-    let layout = chunk_layout(config, samples.len());
+    // Split into chunks on the primary routed rate's grid.
+    let grid_config = if primary_rate == config.target_sample_rate {
+        config.clone()
+    } else {
+        PipelineConfig {
+            target_sample_rate: primary_rate,
+            ..config.clone()
+        }
+    };
+    let layout = chunk_layout(&grid_config, samples.len());
     let chunk_samples = layout.chunk_samples;
     let mut chunks = Vec::new();
 
@@ -403,53 +462,29 @@ pub fn process_file_with_source_rate(
             chunk_data.resize(chunk_samples, 0.0);
         }
 
-        let start_secs = pos as f32 / config.target_sample_rate as f32;
-        let end_secs = end as f32 / config.target_sample_rate as f32;
+        let start_secs = pos as f32 / primary_rate as f32;
+        let end_secs = end as f32 / primary_rate as f32;
         // Judged on the padded chunk, which is what a model would be handed.
         let silent = is_constant(&chunk_data);
 
-        // A waveform model (raw_audio_input=true, every bundled classifier)
-        // takes the samples directly; they are stored as a "1 × N"
-        // MelSpectrogram so the rest of the pipeline is unchanged. A model
-        // whose input is a spectrogram is given one computed here.
-        let spectrogram = if config.raw_audio_input {
-            let n = chunk_data.len();
-            MelSpectrogram {
-                n_mels: 1,
-                n_frames: n,
-                data: chunk_data,
-            }
-        } else {
-            spectrogram::mel_spectrogram(
-                &chunk_data,
-                config.target_sample_rate,
-                &config.mel_config,
-            )?
-        };
-
-        let at_rates = extra
+        let samples_by_rate = extra
             .iter()
             .map(|(rate, samples)| {
                 (
                     *rate,
-                    cut_at_rate(
-                        samples,
-                        pos,
-                        chunk_samples,
-                        config.target_sample_rate,
-                        *rate,
-                    ),
+                    cut_at_rate(samples, pos, chunk_samples, primary_rate, *rate),
                 )
             })
             .collect();
 
         chunks.push(PreparedChunk {
-            spectrogram,
+            primary_rate,
+            primary_samples: chunk_data,
             start_secs,
             end_secs,
             recording: recording.clone(),
             silent,
-            at_rates,
+            samples_by_rate,
         });
     }
 
@@ -759,7 +794,6 @@ mod tests {
         }
         w.finalize().unwrap();
         let config = PipelineConfig {
-            raw_audio_input: true,
             target_sample_rate: 48_000,
             chunk_duration_secs: 3.0,
             ..PipelineConfig::default()
@@ -767,6 +801,58 @@ mod tests {
         let (chunks, rate) = super::process_file_with_source_rate(&wav, &config).unwrap();
         assert_eq!(rate, 16_000);
         assert!(!chunks.is_empty());
+        assert_eq!(chunks[0].primary_rate, 48_000);
+        assert_eq!(chunks[0].primary_samples.len(), 144_000);
+    }
+
+    /// Route-scoped resampling: when a station has both 32 kHz and 48 kHz
+    /// models configured, a recording routed only to a 32 kHz model prepares
+    /// zero 48 kHz buffers (and vice versa).
+    #[test]
+    fn route_scoped_resampling_skips_unrouted_sample_rates() {
+        let dir = tempfile::tempdir().unwrap();
+        let wav = dir.path().join("2026-05-19-birdnet-09:00:00.wav");
+        let spec = hound::WavSpec {
+            channels: 1,
+            sample_rate: 32_000,
+            bits_per_sample: 16,
+            sample_format: hound::SampleFormat::Int,
+        };
+        let mut w = hound::WavWriter::create(&wav, spec).unwrap();
+        for i in 0..32_000 * 3 {
+            w.write_sample(i16::try_from(i % 200).unwrap()).unwrap();
+        }
+        w.finalize().unwrap();
+        let station_cfg = PipelineConfig {
+            target_sample_rate: 32_000,
+            chunk_duration_secs: 3.0,
+            extra_sample_rates: vec![48_000],
+            ..PipelineConfig::default()
+        };
+
+        // Routed only to the 32 kHz model: zero 48 kHz resample produced.
+        let (only_32k, _) = super::process_file_for_rates(&wav, &station_cfg, &[32_000]).unwrap();
+        assert_eq!(only_32k.len(), 1);
+        assert_eq!(only_32k[0].primary_rate, 32_000);
+        assert!(only_32k[0].samples_by_rate.is_empty());
+        assert!(only_32k[0].samples_at(32_000).is_some());
+        assert!(only_32k[0].samples_at(48_000).is_none());
+
+        // Routed only to the 48 kHz model: zero 32 kHz resample produced.
+        let (only_48k, _) = super::process_file_for_rates(&wav, &station_cfg, &[48_000]).unwrap();
+        assert_eq!(only_48k.len(), 1);
+        assert_eq!(only_48k[0].primary_rate, 48_000);
+        assert!(only_48k[0].samples_by_rate.is_empty());
+        assert!(only_48k[0].samples_at(48_000).is_some());
+        assert!(only_48k[0].samples_at(32_000).is_none());
+
+        // Routed to both: both rates are prepared.
+        let (both, _) =
+            super::process_file_for_rates(&wav, &station_cfg, &[32_000, 48_000]).unwrap();
+        assert_eq!(both[0].primary_rate, 32_000);
+        assert_eq!(both[0].samples_by_rate.len(), 1);
+        assert!(both[0].samples_at(32_000).is_some());
+        assert!(both[0].samples_at(48_000).is_some());
     }
 }
 

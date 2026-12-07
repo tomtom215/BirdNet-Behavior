@@ -180,6 +180,88 @@ pub(super) enum DispositionDecision {
 /// Comparisons are done in `f64` because per-species thresholds come from
 /// SQLite REAL columns (f64) and we don't want a single-precision rounding
 /// step to flip a `==`-on-boundary case.
+/// Look up the effective manual per-species threshold for `(sci_name, model_id)`.
+///
+/// Exact `(sci_name, Some(model_id))` wins when present (classifier-scoped
+/// override); otherwise falls back to `(sci_name, None)` (station-wide /
+/// legacy override). Never leaks a threshold scoped to classifier A into
+/// classifier B.
+#[must_use]
+pub(super) fn lookup_scoped_threshold(
+    scoped_thresholds: &HashMap<(String, Option<String>), f64>,
+    sci_name: &str,
+    model_id: Option<&str>,
+) -> Option<f64> {
+    if let Some(id) = model_id
+        && let Some(&threshold) = scoped_thresholds.get(&(sci_name.to_owned(), Some(id.to_owned())))
+    {
+        return Some(threshold);
+    }
+    scoped_thresholds.get(&(sci_name.to_owned(), None)).copied()
+}
+
+/// Decide whether a detection is accepted, quarantined, or dropped with
+/// per-classifier scale isolation: manual thresholds resolve
+/// `(sci_name, model_id)` then `(sci_name, None)`, and dynamic thresholds
+/// resolve strictly by `(sci_name, model_id)` so one classifier's score scale
+/// never lowers another's bar.
+pub(super) fn decide_disposition_for_model(
+    confidence: f32,
+    sci_name: &str,
+    model_id: Option<&str>,
+    scoped_thresholds: &HashMap<(String, Option<String>), f64>,
+    global_confidence: f32,
+    dynamic: Option<&DynamicThresholds>,
+    now_ms: i64,
+) -> DispositionDecision {
+    let adjustment = dynamic.and_then(|d| d.adjustment_for_model(sci_name, model_id, now_ms));
+    let adjust = |base: f64| -> f64 { adjustment.map_or(base, |a| a.apply(base)) };
+
+    if let Some(threshold) = lookup_scoped_threshold(scoped_thresholds, sci_name, model_id) {
+        let effective = adjust(threshold);
+        if f64::from(confidence) < effective {
+            return DispositionDecision::Quarantine {
+                threshold: effective,
+            };
+        }
+        return DispositionDecision::Accept {
+            threshold: effective,
+        };
+    }
+    let floor = adjust(f64::from(global_confidence));
+    if f64::from(confidence) < floor {
+        return DispositionDecision::DropBelowGlobal;
+    }
+    DispositionDecision::Accept { threshold: floor }
+}
+
+/// The confidence bar in force for a detection scoped by classifier
+/// `model_id`, or `None` when dropped below the global floor.
+pub(super) fn applicable_threshold_for_model(
+    confidence: f32,
+    sci_name: &str,
+    model_id: Option<&str>,
+    scoped_thresholds: &HashMap<(String, Option<String>), f64>,
+    global_confidence: f32,
+    dynamic: Option<&DynamicThresholds>,
+    now_ms: i64,
+) -> Option<f64> {
+    match decide_disposition_for_model(
+        confidence,
+        sci_name,
+        model_id,
+        scoped_thresholds,
+        global_confidence,
+        dynamic,
+        now_ms,
+    ) {
+        DispositionDecision::Accept { threshold }
+        | DispositionDecision::Quarantine { threshold } => Some(threshold),
+        DispositionDecision::DropBelowGlobal => None,
+    }
+}
+
+#[cfg(test)]
 pub(super) fn decide_disposition(
     confidence: f32,
     sci_name: &str,
@@ -218,6 +300,7 @@ pub(super) fn decide_disposition(
 /// about it: what [`decide_disposition`] would admit or quarantine it at.
 /// `None` when it is below the global floor with no per-species override,
 /// which is a drop and never a row (DD-9).
+#[cfg(test)]
 pub(super) fn applicable_threshold(
     confidence: f32,
     sci_name: &str,
@@ -744,5 +827,102 @@ mod tests {
         assert!(!should_dispatch_notification(true, false));
         assert!(!should_dispatch_notification(false, true));
         assert!(!should_dispatch_notification(false, false));
+    }
+
+    #[test]
+    fn per_classifier_thresholds_and_dynamic_learning_stay_scale_isolated() {
+        use birdnet_core::detection::dynamic_threshold::{
+            DynamicThresholdConfig, DynamicThresholds,
+        };
+        let mut scoped = HashMap::new();
+        // Perch v2 softmax threshold = 0.25; BirdNET sigmoid threshold = 0.80;
+        // station-wide fallback = 0.70.
+        scoped.insert(
+            ("Turdus merula".to_owned(), Some("perch-v2".to_owned())),
+            0.25,
+        );
+        scoped.insert(
+            ("Turdus merula".to_owned(), Some("birdnet-v3".to_owned())),
+            0.80,
+        );
+        scoped.insert(("Strix aluco".to_owned(), None), 0.65);
+
+        // Perch v2 score 0.30 clears its 0.25 bar; BirdNET score 0.75 is
+        // quarantined against its 0.80 bar (never judged by Perch's 0.25!).
+        assert!(matches!(
+            decide_disposition_for_model(
+                0.30,
+                "Turdus merula",
+                Some("perch-v2"),
+                &scoped,
+                0.50,
+                None,
+                1_000,
+            ),
+            DispositionDecision::Accept { threshold } if (threshold - 0.25).abs() < 1e-9
+        ));
+        assert!(matches!(
+            decide_disposition_for_model(
+                0.75,
+                "Turdus merula",
+                Some("birdnet-v3"),
+                &scoped,
+                0.50,
+                None,
+                1_000,
+            ),
+            DispositionDecision::Quarantine { threshold } if (threshold - 0.80).abs() < 1e-9
+        ));
+
+        // Legacy station-wide row (`None`) still applies when a classifier has
+        // no scoped override of its own.
+        assert!(matches!(
+            decide_disposition_for_model(
+                0.60,
+                "Strix aluco",
+                Some("birdnet-v3"),
+                &scoped,
+                0.50,
+                None,
+                1_000,
+            ),
+            DispositionDecision::Quarantine { threshold } if (threshold - 0.65).abs() < 1e-9
+        ));
+
+        // Dynamic learning under `perch-v2` lowers ONLY `perch-v2`, never
+        // `birdnet-v3`!
+        let mut dyn_t = DynamicThresholds::new(DynamicThresholdConfig {
+            enabled: true,
+            trigger: 0.40,
+            min: 0.15,
+            valid_hours: 24,
+        });
+        assert!(dyn_t.observe_for_model("Turdus merula", Some("perch-v2"), 0.45, 1_000));
+        // Perch bar drops 0.25 * 0.75 = 0.1875 -> 0.20 is accepted.
+        assert!(matches!(
+            decide_disposition_for_model(
+                0.20,
+                "Turdus merula",
+                Some("perch-v2"),
+                &scoped,
+                0.50,
+                Some(&dyn_t),
+                2_000,
+            ),
+            DispositionDecision::Accept { threshold } if (threshold - 0.1875).abs() < 1e-9
+        ));
+        // BirdNET bar stays at 0.80 -> 0.75 is STILL quarantined!
+        assert!(matches!(
+            decide_disposition_for_model(
+                0.75,
+                "Turdus merula",
+                Some("birdnet-v3"),
+                &scoped,
+                0.50,
+                Some(&dyn_t),
+                2_000,
+            ),
+            DispositionDecision::Quarantine { threshold } if (threshold - 0.80).abs() < 1e-9
+        ));
     }
 }

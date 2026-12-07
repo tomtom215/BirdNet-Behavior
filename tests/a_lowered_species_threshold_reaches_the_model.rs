@@ -37,7 +37,6 @@ fn magpies(registry: &mut ClassifierRegistry, dir: &Path) -> usize {
     let mut pipeline = birdnet_core::detection::pipeline::PipelineConfig::default();
     let rate = model.infer_sample_rate();
     pipeline.target_sample_rate = rate;
-    pipeline.raw_audio_input = rate == 32_000;
     pipeline.chunk_duration_secs = model.recommended_chunk_secs();
 
     let path = dir.join("2026-05-19-birdnet-06:30:00.wav");

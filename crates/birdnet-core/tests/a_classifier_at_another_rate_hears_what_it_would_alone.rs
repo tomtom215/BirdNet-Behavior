@@ -37,9 +37,7 @@ fn chunks(path: &Path, rate: u32, extra: Vec<u32>) -> Vec<PreparedChunk> {
         chunk_duration_secs: 5.0,
         chunk_overlap_secs: 0.0,
         chunk_step_secs: Some(3.0),
-        raw_audio_input: true,
         extra_sample_rates: extra,
-        ..PipelineConfig::default()
     };
     pipeline::process_file(path, &cfg).expect("the bundled recording must decode")
 }
@@ -73,13 +71,9 @@ fn the_copy_at_another_rate_is_what_that_rate_alone_would_cut() {
         let copy = ours
             .samples_at(32_000)
             .unwrap_or_else(|| panic!("chunk {i} has no 32 kHz copy"));
-        assert_eq!(
-            copy.len(),
-            theirs.spectrogram.data.len(),
-            "chunk {i} length"
-        );
+        assert_eq!(copy.len(), theirs.primary_samples.len(), "chunk {i} length");
         assert!(
-            copy == theirs.spectrogram.data.as_slice(),
+            copy == theirs.primary_samples.as_slice(),
             "chunk {i}: the 32 kHz copy differs from what a 32 kHz pipeline cuts"
         );
     }
@@ -93,6 +87,6 @@ fn no_extra_rate_prepares_no_copy() {
     let path = staged(dir.path());
     let only = chunks(&path, 48_000, Vec::new());
     assert!(!only.is_empty());
-    assert!(only.iter().all(|c| c.at_rates.is_empty()));
+    assert!(only.iter().all(|c| c.samples_by_rate.is_empty()));
     assert!(only.iter().all(|c| c.samples_at(32_000).is_none()));
 }

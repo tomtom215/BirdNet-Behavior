@@ -40,6 +40,7 @@ fn learned(name: &str) -> LearnedThreshold {
     let now = now_ms();
     LearnedThreshold {
         sci_name: name.to_owned(),
+        model_id: None,
         level: 2,
         confirmations: 3,
         expires_at_ms: now + 10 * HOUR_MS,

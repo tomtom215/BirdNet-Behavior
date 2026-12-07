@@ -45,7 +45,6 @@ fn config(dir: &Path) -> PipelineConfig {
         chunk_duration_secs: 5.0,
         chunk_overlap_secs: 0.0,
         chunk_step_secs: Some(4.5),
-        raw_audio_input: true,
         ..PipelineConfig::default()
     }
 }

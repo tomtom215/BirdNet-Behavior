@@ -2936,6 +2936,50 @@ pub const MIGRATIONS: &[Migration] = &[
             PRIMARY KEY (run_id, model_id)
         );",
     },
+    Migration {
+        version: 68,
+        description: "Scope species_thresholds and dynamic_thresholds by nullable model_id for multi-model scale isolation",
+        // On a multi-model station (e.g. BirdNET V3.0.1 independent sigmoids
+        // alongside Perch v2 14 795-way softmax), one threshold scalar cannot
+        // mean the same thing on both scales. Adding a nullable `model_id`
+        // column lets operator overrides and dynamic-threshold learning stay
+        // strictly isolated per classifier, while preserving every existing
+        // row with `model_id = NULL` (station-wide / legacy).
+        up_sql: "CREATE TABLE species_thresholds_new (
+            id                   INTEGER PRIMARY KEY AUTOINCREMENT,
+            sci_name             TEXT    NOT NULL,
+            model_id             TEXT,
+            confidence_threshold REAL    NOT NULL,
+            created_at           TEXT    NOT NULL DEFAULT (datetime('now'))
+        );
+        INSERT INTO species_thresholds_new (sci_name, model_id, confidence_threshold, created_at)
+            SELECT sci_name, NULL, confidence_threshold, created_at FROM species_thresholds;
+        DROP TABLE species_thresholds;
+        ALTER TABLE species_thresholds_new RENAME TO species_thresholds;
+        CREATE UNIQUE INDEX idx_species_thresholds_scope
+            ON species_thresholds(sci_name, COALESCE(model_id, ''));
+
+        CREATE TABLE dynamic_thresholds_new (
+            id                INTEGER PRIMARY KEY AUTOINCREMENT,
+            sci_name          TEXT    NOT NULL,
+            model_id          TEXT,
+            level             INTEGER NOT NULL,
+            confirmations     INTEGER NOT NULL,
+            expires_at_ms     INTEGER NOT NULL,
+            first_learned_ms  INTEGER NOT NULL,
+            last_confirmed_ms INTEGER NOT NULL
+        );
+        INSERT INTO dynamic_thresholds_new
+            (sci_name, model_id, level, confirmations, expires_at_ms, first_learned_ms, last_confirmed_ms)
+            SELECT sci_name, NULL, level, confirmations, expires_at_ms, first_learned_ms, last_confirmed_ms
+            FROM dynamic_thresholds;
+        DROP TABLE dynamic_thresholds;
+        ALTER TABLE dynamic_thresholds_new RENAME TO dynamic_thresholds;
+        CREATE UNIQUE INDEX idx_dynamic_thresholds_scope
+            ON dynamic_thresholds(sci_name, COALESCE(model_id, ''));
+        CREATE INDEX idx_dynamic_thresholds_expiry
+            ON dynamic_thresholds(expires_at_ms);",
+    },
 ];
 
 /// A migration that rewrites rows that already exist, rather than only changing
@@ -5503,5 +5547,67 @@ mod tests {
             .unwrap();
         assert_eq!(current, None, "migration 59 clears it; the event agrees");
         assert_eq!(before(&conn)[0], kept[0], "the old event is not rewritten");
+    }
+
+    #[test]
+    fn migration_68_preserves_legacy_thresholds_and_allows_per_model_scoping() {
+        let conn = memory_db_at_version(67);
+        conn.execute(
+            "INSERT INTO species_thresholds (sci_name, confidence_threshold) VALUES ('Turdus merula', 0.80)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO dynamic_thresholds
+                (sci_name, level, confirmations, expires_at_ms, first_learned_ms, last_confirmed_ms)
+             VALUES ('Turdus merula', 2, 3, 9999999, 1000, 5000)",
+            [],
+        )
+        .unwrap();
+
+        let m68 = MIGRATIONS.iter().find(|m| m.version == 68).unwrap();
+        conn.execute_batch(m68.up_sql).unwrap();
+
+        // Existing rows survive with model_id = NULL.
+        let legacy: (Option<String>, f64) = conn
+            .query_row(
+                "SELECT model_id, confidence_threshold FROM species_thresholds WHERE sci_name = 'Turdus merula'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(legacy, (None, 0.80));
+
+        // Classifier-scoped rows coexist with legacy NULL rows for the same species.
+        conn.execute(
+            "INSERT INTO species_thresholds (sci_name, model_id, confidence_threshold)
+             VALUES ('Turdus merula', 'perch-v2', 0.25)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO species_thresholds (sci_name, model_id, confidence_threshold)
+             VALUES ('Turdus merula', 'birdnet-v3', 0.60)",
+            [],
+        )
+        .unwrap();
+        let count: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM species_thresholds WHERE sci_name = 'Turdus merula'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(count, 3);
+
+        // Duplicate (sci_name, NULL) is still refused by the COALESCE unique index.
+        assert!(
+            conn.execute(
+                "INSERT INTO species_thresholds (sci_name, model_id, confidence_threshold)
+                 VALUES ('Turdus merula', NULL, 0.90)",
+                [],
+            )
+            .is_err()
+        );
     }
 }

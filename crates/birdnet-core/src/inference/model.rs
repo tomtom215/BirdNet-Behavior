@@ -220,6 +220,23 @@ impl fmt::Debug for BirdNetModel {
     }
 }
 
+/// Refuse an ONNX classifier whose input shape is a 2D mel spectrogram
+/// (`[batch, n_mels, n_frames]` with `n_mels > 1 && n_frames > 1`): every
+/// classifier in `BirdNet-Behavior` consumes raw mono audio waveforms directly
+/// and computes spectral features inside the network.
+fn refuse_mel_spectrogram_input(input_shape: &[usize]) -> Result<(), InferenceError> {
+    if let InputFormat::MelSpectrogram { n_mels, n_frames } =
+        input_spec_from_shape(input_shape).format
+    {
+        return Err(InferenceError::Shape(format!(
+            "the model's input shape {input_shape:?} expects a {n_mels}x{n_frames} mel \
+             spectrogram, but BirdNet-Behavior classifiers consume raw audio waveforms; use \
+             the waveform ONNX build"
+        )));
+    }
+    Ok(())
+}
+
 /// Extract the input shape from a loaded session.
 ///
 /// Dynamic dimensions (-1) are mapped to 1 for batch axes, preserving fixed
@@ -309,8 +326,8 @@ impl BirdNetModel {
             .map_err(|e| InferenceError::Model(e.to_string()))?;
 
         let input_shape = extract_input_shape(&session)?;
-
         let output_scale = resolve_output_scale(&input_shape, config.output_scale)?;
+        refuse_mel_spectrogram_input(&input_shape)?;
         let mut config = config;
         if !config.sensitivity_explicit && output_scale == OutputScale::Probability {
             config.sensitivity = crate::config::DEFAULT_V3_SENSITIVITY;
@@ -363,6 +380,7 @@ impl BirdNetModel {
 
         let input_shape = extract_input_shape(&session)?;
         let output_scale = resolve_output_scale(&input_shape, config.output_scale)?;
+        refuse_mel_spectrogram_input(&input_shape)?;
         let mut config = config;
         if !config.sensitivity_explicit && output_scale == OutputScale::Probability {
             config.sensitivity = crate::config::DEFAULT_V3_SENSITIVITY;
@@ -1906,18 +1924,18 @@ mod tests {
         assert_eq!(OutputScale::parse(""), None);
     }
 
-    /// The MMP-11 acceptance gate at load: `tiny_mel_test.onnx` declares
-    /// `[1, 128, 4]`, a shape none of the three scales is known for. It loaded
-    /// as a logit; it is refused unless a scale is declared, and loads under
+    /// The MMP-11 acceptance gate at load: `tiny_custom_waveform_test.onnx`
+    /// declares `[1, 48_000]`, a waveform shape none of the three scales is
+    /// known for. It is refused unless a scale is declared, and loads under
     /// the declared one when it is.
     #[test]
     fn loading_a_model_of_an_unrecognised_shape_needs_a_declared_scale() {
-        let mel: &[u8] = include_bytes!("../testdata/tiny_mel_test.onnx");
+        let custom: &[u8] = include_bytes!("../testdata/tiny_custom_waveform_test.onnx");
         let labels = || {
-            let names: Vec<String> = (0..4).map(|i| format!("Sp{i}_Bird {i}")).collect();
+            let names: Vec<String> = (0..11).map(|i| format!("Sp{i}_Bird {i}")).collect();
             LabelSet::parse(&names.join("\n")).expect("labels")
         };
-        let refused = BirdNetModel::load_from_bytes(mel, labels(), ModelConfig::default());
+        let refused = BirdNetModel::load_from_bytes(custom, labels(), ModelConfig::default());
         assert!(
             matches!(refused, Err(InferenceError::UndeclaredOutputScale(_))),
             "an unrecognised shape loaded without a declared scale: {:?}",
@@ -1925,7 +1943,7 @@ mod tests {
         );
 
         let declared = BirdNetModel::load_from_bytes(
-            mel,
+            custom,
             labels(),
             ModelConfig {
                 output_scale: Some(OutputScale::Softmax),
@@ -2313,7 +2331,7 @@ mod tests {
         let set = super::LabelSet::parse(&labels.join("\n")).expect("labels");
         // Its shape is none the station knows a scale for (MMP-11), so one is
         // declared; this test is about the input format, not the scale.
-        let m = super::BirdNetModel::load_from_bytes(
+        let err = super::BirdNetModel::load_from_bytes(
             include_bytes!("../testdata/tiny_mel_test.onnx"),
             set,
             super::ModelConfig {
@@ -2321,23 +2339,10 @@ mod tests {
                 ..super::ModelConfig::default()
             },
         )
-        .expect("the mel fixture must load");
-
-        assert_eq!(m.input_shape(), [1, 128, 4], "the declared mel shape");
+        .expect_err("a mel-spectrogram classifier must be explicitly refused at load time");
         assert!(
-            matches!(
-                m.input_spec().format,
-                super::InputFormat::MelSpectrogram {
-                    n_mels: 128,
-                    n_frames: 4
-                }
-            ),
-            "got {:?}",
-            m.input_spec().format
-        );
-        assert!(
-            !m.expects_raw_audio(),
-            "a model declaring a mel input must not be sent the waveform"
+            matches!(err, super::InferenceError::Shape(ref msg) if msg.contains("mel spectrogram")),
+            "expected explicit mel-spectrogram rejection, got: {err}"
         );
     }
 

@@ -227,7 +227,6 @@ fn infer_chunk(
     // order. Their kept scores are those of the *last* window they ran, so a
     // classifier that failed this one must never be asked what it scored.
     let mut windows: Vec<(usize, bool)> = Vec::with_capacity(route.len());
-    let primary_rate = registry.primary().spec.sample_rate;
 
     for &idx in route {
         let Some(registered) = registry.model_mut(idx) else {
@@ -237,17 +236,11 @@ fn infer_chunk(
         };
         let model_id = registered.id.clone();
         let own_threshold = registered.own_threshold;
-        // The primary's copy, or the copy the pipeline prepared at this
-        // classifier's own rate (MMP-01). The pipeline prepares one per rate
-        // the registry reports, so a missing copy means a pipeline built
-        // without them: that is this classifier failing the window, said out
-        // loud, never fed audio at another rate.
+        // The waveform the pipeline prepared at this classifier's own rate
+        // (MMP-01). Missing means the pipeline was built without it: count as
+        // a failed window, never feed audio at the wrong rate.
         let rate = registered.spec.sample_rate;
-        let input = if rate == primary_rate {
-            Some(chunk.spectrogram.data.as_slice())
-        } else {
-            chunk.samples_at(rate)
-        };
+        let input = chunk.samples_at(rate);
         let Some(input) = input else {
             let e = crate::inference::model::InferenceError::Shape(format!(
                 "no audio was prepared at {rate} Hz for classifier `{model_id}`"
@@ -433,7 +426,16 @@ pub fn process_and_infer_filtered(
 ) -> Result<super::FilteredFile, DaemonError> {
     let start = Instant::now();
 
-    let (chunks, source_rate_hz) = pipeline::process_file_with_source_rate(path, pipeline_config)?;
+    let mut routed_rates: Vec<u32> = Vec::with_capacity(route.len());
+    for &idx in route {
+        if let Some(m) = registry.model(idx)
+            && !routed_rates.contains(&m.spec.sample_rate)
+        {
+            routed_rates.push(m.spec.sample_rate);
+        }
+    }
+    let (chunks, source_rate_hz) =
+        pipeline::process_file_for_rates(path, pipeline_config, &routed_rates)?;
     let pipeline_elapsed = start.elapsed();
 
     tracing::debug!(
@@ -719,7 +721,6 @@ mod tests {
             confirmation: ConfirmationLevel::Off,
         };
         let pipeline_config = PipelineConfig {
-            raw_audio_input: true,
             target_sample_rate: 48_000,
             chunk_duration_secs: 3.0,
             ..PipelineConfig::default()
@@ -817,11 +818,8 @@ mod tests {
 
     fn chunk_of(values: usize) -> PreparedChunk {
         PreparedChunk {
-            spectrogram: crate::audio::spectrogram::MelSpectrogram {
-                data: vec![0.01; values],
-                n_mels: 1,
-                n_frames: values,
-            },
+            primary_rate: 48_000,
+            primary_samples: vec![0.01; values],
             start_secs: 0.0,
             end_secs: 3.0,
             recording: crate::detection::types::RecordingFile::parse(
@@ -829,7 +827,7 @@ mod tests {
             )
             .unwrap(),
             silent: false,
-            at_rates: Vec::new(),
+            samples_by_rate: Vec::new(),
         }
     }
 
@@ -958,10 +956,10 @@ mod tests {
         // The primary's copy scores everything far below either bar; the
         // 32 kHz copy scores Species0 at 0.9.
         let mut chunk = chunk_of(144_000);
-        chunk.spectrogram.data.fill(-5.0);
+        chunk.primary_samples.fill(-5.0);
         let mut at_32k = vec![0.0_f32; 96_000];
         at_32k[0] = 0.9;
-        chunk.at_rates = vec![(32_000, at_32k)];
+        chunk.samples_by_rate = vec![(32_000, at_32k)];
 
         let out = infer_chunk(&mut registry, &[0, 1], &chunk, 20).expect("both answer");
         let s0 = out
@@ -975,7 +973,7 @@ mod tests {
 
         // Counterpart: a chunk with no copy at that rate is that classifier's
         // failed window, said in its health; the primary still answers.
-        chunk.at_rates.clear();
+        chunk.samples_by_rate.clear();
         let out = infer_chunk(&mut registry, &[0, 1], &chunk, 20).expect("the primary answers");
         assert!(out.detections.is_empty(), "{:?}", out.detections);
         let health = registry.health();
@@ -1027,10 +1025,10 @@ mod tests {
         )
         .expect("both load");
         let mut chunk = chunk_of(144_000);
-        chunk.spectrogram.data.fill(-5.0);
+        chunk.primary_samples.fill(-5.0);
         let mut at_32k = vec![0.0_f32; 96_000];
         at_32k[0] = 0.9;
-        chunk.at_rates = vec![(32_000, at_32k)];
+        chunk.samples_by_rate = vec![(32_000, at_32k)];
 
         let out = infer_chunk(&mut registry, &[0, 1], &chunk, 20).expect("both answer");
         let s0 = out
@@ -1047,8 +1045,8 @@ mod tests {
     /// V2.4 as logits through the sigmoid).
     fn chunk_scoring(head: &[f32]) -> PreparedChunk {
         let mut chunk = chunk_of(144_000);
-        chunk.spectrogram.data.fill(0.0);
-        chunk.spectrogram.data[..head.len()].copy_from_slice(head);
+        chunk.primary_samples.fill(0.0);
+        chunk.primary_samples[..head.len()].copy_from_slice(head);
         chunk
     }
 
@@ -1156,7 +1154,7 @@ mod tests {
         assert_eq!(answer_of(s0, "birdnet").state, Heard, "precondition");
         // Then a half window, which the V2.4 model refuses and V3.0 takes.
         let mut half = chunk_of(60_000);
-        half.spectrogram.data[..1].copy_from_slice(&[0.9]);
+        half.primary_samples[..1].copy_from_slice(&[0.9]);
         let out = infer_chunk(&mut registry, &[0, 1], &half, 20).unwrap();
         let s0 = out
             .detections
@@ -1255,7 +1253,7 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let mut registry = two_classifiers(tmp.path());
         let mut nan = chunk_of(144_000);
-        nan.spectrogram.data.fill(f32::NAN);
+        nan.primary_samples.fill(f32::NAN);
         infer_chunk(&mut registry, &[0], &nan, 20).expect("it answers");
         assert!(
             registry.primary().model.last_non_finite_scores() > 0,
@@ -1444,7 +1442,6 @@ mod tests {
             confirmation: ConfirmationLevel::Off,
         };
         let pipeline_config = PipelineConfig {
-            raw_audio_input: true,
             target_sample_rate: 48_000,
             chunk_duration_secs: 3.0,
             ..PipelineConfig::default()
@@ -1732,8 +1729,9 @@ mod tests {
     /// A V3.0 window starting at `start_secs` whose classes score `head`.
     fn scored(head: &[f32], start_secs: f32) -> PreparedChunk {
         let mut chunk = chunk_of(96_000);
-        chunk.spectrogram.data.fill(0.0);
-        chunk.spectrogram.data[..head.len()].copy_from_slice(head);
+        chunk.primary_rate = 32_000;
+        chunk.primary_samples.fill(0.0);
+        chunk.primary_samples[..head.len()].copy_from_slice(head);
         chunk.start_secs = start_secs;
         chunk.end_secs = start_secs + 3.0;
         chunk

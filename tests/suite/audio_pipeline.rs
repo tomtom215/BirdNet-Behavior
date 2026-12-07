@@ -332,8 +332,8 @@ fn full_pipeline_process_file() {
     assert_eq!(chunks.len(), 2, "expected 2 chunks for 6s audio");
 
     for (i, chunk) in chunks.iter().enumerate() {
-        assert_eq!(chunk.spectrogram.n_mels, 128);
-        assert!(chunk.spectrogram.n_frames > 0);
+        assert_eq!(chunk.primary_rate, 48_000);
+        assert_eq!(chunk.primary_samples.len(), 144_000);
         assert_eq!(chunk.recording.date, "2026-03-12");
         assert_eq!(chunk.recording.time, "06:30:00");
 
@@ -359,7 +359,8 @@ fn full_pipeline_short_file_pads_to_chunk_size() {
 
     // Should produce 1 zero-padded chunk
     assert_eq!(chunks.len(), 1);
-    assert_eq!(chunks[0].spectrogram.n_mels, 128);
+    assert_eq!(chunks[0].primary_rate, 48_000);
+    assert_eq!(chunks[0].primary_samples.len(), 144_000);
 }
 
 #[test]
@@ -437,10 +438,10 @@ fn pipeline_latency_under_5_seconds() {
 
     // Log for benchmarking
     eprintln!(
-        "Pipeline latency for 3s audio: {:.1}ms ({} chunks, {} mel frames)",
+        "Pipeline latency for 3s audio: {:.1}ms ({} chunks, {} samples)",
         elapsed.as_secs_f64() * 1000.0,
         chunks.len(),
-        chunks[0].spectrogram.n_frames
+        chunks[0].primary_samples.len()
     );
 }
 
@@ -608,21 +609,20 @@ fn real_audio_full_pipeline_pica_pica() {
     );
 
     for (i, chunk) in chunks.iter().enumerate() {
-        assert_eq!(chunk.spectrogram.n_mels, 128);
-        assert!(chunk.spectrogram.n_frames > 0);
+        assert_eq!(chunk.primary_rate, 48_000);
+        assert_eq!(chunk.primary_samples.len(), 144_000);
         assert_eq!(chunk.recording.date, "2026-03-12");
         assert_eq!(chunk.recording.time, "06:30:00");
 
-        // All spectrogram values must be finite
+        // All waveform samples must be finite
         let non_finite = chunk
-            .spectrogram
-            .data
+            .primary_samples
             .iter()
             .filter(|v| !v.is_finite())
             .count();
         assert_eq!(
             non_finite, 0,
-            "chunk {i} has {non_finite} non-finite spectrogram values"
+            "chunk {i} has {non_finite} non-finite waveform samples"
         );
     }
 

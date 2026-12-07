@@ -90,9 +90,10 @@ pub use quarantine::{
 };
 pub use species::{
     BulkOutcome, SpeciesInterval, SpeciesThreshold, SpeciesUsage, delete_species_detections,
-    delete_species_interval, delete_species_threshold, get_species_interval_map,
-    get_species_intervals, get_species_threshold_map, get_species_thresholds, prune_species_clips,
-    recent_by_species, search_species, set_species_interval, set_species_threshold,
+    delete_species_interval, delete_species_threshold, delete_species_threshold_for_model,
+    get_scoped_species_threshold_map, get_species_interval_map, get_species_intervals,
+    get_species_threshold_map, get_species_thresholds, prune_species_clips, recent_by_species,
+    search_species, set_species_interval, set_species_threshold, set_species_threshold_for_model,
     species_clip_files, species_count, species_daily_counts, species_disk_usage,
     species_first_detection, species_first_seen, species_hourly_activity,
     species_hourly_activity_batch, species_sparklines, species_summary, top_species,

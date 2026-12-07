@@ -1864,6 +1864,7 @@ async fn main() {
         let learned = |name: &str, level: u8, conf: u32, expires: i64, first: i64, last: i64| {
             birdnet_db::dynamic_thresholds::LearnedThreshold {
                 sci_name: name.to_owned(),
+                model_id: None,
                 level,
                 confirmations: conf,
                 expires_at_ms: now + expires * hour,

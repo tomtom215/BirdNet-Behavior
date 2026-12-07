@@ -12,9 +12,10 @@ use birdnet_integrations::notification::{
 };
 
 use super::disposition::{
-    DispositionDecision, confidence_pct_round, confidence_pct_trunc, decide_disposition,
-    derive_source_label, is_first_detection_today, latency_ms_to_seconds, passes_filter,
-    should_dispatch_notification, species_history,
+    DispositionDecision, applicable_threshold_for_model, confidence_pct_round,
+    confidence_pct_trunc, decide_disposition_for_model, derive_source_label,
+    is_first_detection_today, latency_ms_to_seconds, passes_filter, should_dispatch_notification,
+    species_history,
 };
 use birdnet_db::notifications::NotifStatus;
 use birdnet_integrations::webhook::dispatch_webhook;
@@ -74,10 +75,11 @@ impl DynamicThresholdState {
         match state.with_db(birdnet_db::dynamic_thresholds::load_all) {
             Ok(rows) => {
                 let count = rows.len();
-                tracker.restore(
+                tracker.restore_scoped(
                     rows.into_iter().map(|r| {
                         (
                             r.sci_name,
+                            r.model_id,
                             birdnet_core::detection::dynamic_threshold::SpeciesLevel {
                                 level: r.level,
                                 confirmations: r.confirmations,
@@ -161,6 +163,7 @@ impl DynamicThresholdState {
     /// detection suppressed as a duplicate — none of them has confirmed
     /// anything, and letting one lower its own species' threshold would turn a
     /// single false positive into a stream of them.
+    #[cfg(test)]
     fn confirm(
         &mut self,
         sci_name: &str,
@@ -168,7 +171,22 @@ impl DynamicThresholdState {
         now_ms: i64,
         state: &birdnet_web::state::AppState,
     ) {
-        if !self.enabled || !self.tracker.observe(sci_name, confidence, now_ms) {
+        self.confirm_for_model(sci_name, None, confidence, now_ms, state);
+    }
+
+    fn confirm_for_model(
+        &mut self,
+        sci_name: &str,
+        model_id: Option<&str>,
+        confidence: f32,
+        now_ms: i64,
+        state: &birdnet_web::state::AppState,
+    ) {
+        if !self.enabled
+            || !self
+                .tracker
+                .observe_for_model(sci_name, model_id, confidence, now_ms)
+        {
             return;
         }
         self.changed = true;
@@ -179,11 +197,12 @@ impl DynamicThresholdState {
     fn persist(&self, now_ms: i64, state: &birdnet_web::state::AppState) {
         let rows: Vec<birdnet_db::dynamic_thresholds::LearnedThreshold> = self
             .tracker
-            .snapshot(now_ms)
+            .snapshot_scoped(now_ms)
             .into_iter()
             .map(
-                |(sci_name, s)| birdnet_db::dynamic_thresholds::LearnedThreshold {
+                |(sci_name, model_id, s)| birdnet_db::dynamic_thresholds::LearnedThreshold {
                     sci_name,
+                    model_id,
                     level: s.level,
                     confirmations: s.confirmations,
                     expires_at_ms: s.expires_at_ms,
@@ -216,13 +235,31 @@ impl DynamicThresholdState {
 /// a dawn-chorus burst can push hundreds of events through this loop in a
 /// minute, and none of them need a threshold fresher than this.
 struct ThresholdCache {
+    /// Minimum per-species threshold across scopes, for publishing the model
+    /// inference floor and storable bars (`ACC-04`).
     map: std::collections::HashMap<String, f64>,
+    /// Classifier-scoped per-species thresholds `(sci_name, model_id) -> thresh`.
+    scoped: std::collections::HashMap<(String, Option<String>), f64>,
     refreshed: std::time::Instant,
     floor: Option<PublishedFloor>,
     /// The dynamic-threshold adjustments in force when last told
     /// ([`Self::learned`]), published with the thresholds as storable bars.
     adjustments:
         std::collections::HashMap<String, birdnet_core::detection::dynamic_threshold::Adjustment>,
+}
+
+/// Collapse classifier-scoped thresholds to the lowest bar per species so the
+/// inference loop never drops a detection that any classifier scope would admit.
+fn flatten_min_thresholds(
+    scoped: &std::collections::HashMap<(String, Option<String>), f64>,
+) -> std::collections::HashMap<String, f64> {
+    let mut flat: std::collections::HashMap<String, f64> = std::collections::HashMap::new();
+    for ((sci, _), &thresh) in scoped {
+        flat.entry(sci.clone())
+            .and_modify(|cur| *cur = cur.min(thresh))
+            .or_insert(thresh);
+    }
+    flat
 }
 
 /// What the processor publishes to the inference loop.
@@ -243,8 +280,13 @@ impl ThresholdCache {
     const TTL: std::time::Duration = std::time::Duration::from_secs(30);
 
     fn new(initial: std::collections::HashMap<String, f64>) -> Self {
+        let scoped = initial
+            .iter()
+            .map(|(k, &v)| ((k.clone(), None), v))
+            .collect();
         Self {
             map: initial,
+            scoped,
             refreshed: std::time::Instant::now(),
             floor: None,
             adjustments: std::collections::HashMap::new(),
@@ -289,16 +331,26 @@ impl ThresholdCache {
         dynamic: Option<&birdnet_core::detection::dynamic_threshold::DynamicThresholds>,
         now_ms: i64,
     ) {
-        self.adjustments = dynamic.map_or_else(Default::default, |tracker| {
-            tracker
-                .snapshot(now_ms)
-                .into_iter()
-                .filter_map(|(name, _)| {
-                    let adjustment = tracker.adjustment(&name, now_ms)?;
-                    Some((name, adjustment))
-                })
-                .collect()
-        });
+        let mut flat: std::collections::HashMap<
+            String,
+            birdnet_core::detection::dynamic_threshold::Adjustment,
+        > = std::collections::HashMap::new();
+        if let Some(tracker) = dynamic {
+            for (name, model_id, _) in tracker.snapshot_scoped(now_ms) {
+                let Some(adj) = tracker.adjustment_for_model(&name, model_id.as_deref(), now_ms)
+                else {
+                    continue;
+                };
+                flat.entry(name)
+                    .and_modify(|cur| {
+                        if adj.multiplier < cur.multiplier {
+                            *cur = adj;
+                        }
+                    })
+                    .or_insert(adj);
+            }
+        }
+        self.adjustments = flat;
         self.publish();
     }
 
@@ -310,11 +362,12 @@ impl ThresholdCache {
     fn current(
         &mut self,
         state: &birdnet_web::state::AppState,
-    ) -> &std::collections::HashMap<String, f64> {
+    ) -> &std::collections::HashMap<(String, Option<String>), f64> {
         if self.refreshed.elapsed() >= Self::TTL {
-            match state.with_db(birdnet_db::sqlite::get_species_threshold_map) {
+            match state.with_db(birdnet_db::sqlite::get_scoped_species_threshold_map) {
                 Ok(fresh) => {
-                    self.map = fresh;
+                    self.map = flatten_min_thresholds(&fresh);
+                    self.scoped = fresh;
                     self.publish();
                 }
                 Err(e) => {
@@ -323,7 +376,7 @@ impl ThresholdCache {
             }
             self.refreshed = std::time::Instant::now();
         }
-        &self.map
+        &self.scoped
     }
 }
 
@@ -368,7 +421,7 @@ pub(super) fn db_model_scores(
         .collect()
 }
 
-/// What [`decide_disposition`] would store each species at, for the model to
+/// What [`decide_disposition_for_model`] would store each species at, for the model to
 /// cut at before its top-N (ACC-04): the station's bar, every per-species
 /// threshold, and every learned adjustment.
 pub(super) fn storable_bars(
@@ -618,7 +671,7 @@ impl RunProvenance {
 /// species' threshold still judges whichever score it is shown.
 fn judged_by_an_accepting_classifier(
     mut event: birdnet_core::detection::daemon::DetectionEvent,
-    species_thresholds: &std::collections::HashMap<String, f64>,
+    species_thresholds: &std::collections::HashMap<(String, Option<String>), f64>,
     provenance: &RunProvenance,
     station: f32,
     dynamic: Option<&birdnet_core::detection::dynamic_threshold::DynamicThresholds>,
@@ -627,9 +680,10 @@ fn judged_by_an_accepting_classifier(
     let detection = &event.detection;
     let accepted = |model: Option<&str>, score: f32| {
         matches!(
-            decide_disposition(
+            decide_disposition_for_model(
                 score,
                 &detection.scientific_name,
+                model,
                 species_thresholds,
                 provenance.floor_for(model, station),
                 dynamic,
@@ -873,9 +927,10 @@ pub(super) fn event_processor(
         // daylight would never have recorded. A per-species miss still goes
         // on to the gates, so an implausible hour stays the reason it is filed
         // under.
-        let disposition = decide_disposition(
+        let disposition = decide_disposition_for_model(
             detection.confidence,
             &detection.scientific_name,
+            detection.model_id.as_deref(),
             species_thresholds,
             global_confidence,
             dynamic.tracker(),
@@ -911,9 +966,10 @@ pub(super) fn event_processor(
                     run_id: Some(event_run_id),
                     // The bar it would have been judged against, and the run's
                     // settings (DD-9): approval copies them onto the detection.
-                    cutoff: crate::daemon::disposition::applicable_threshold(
+                    cutoff: applicable_threshold_for_model(
                         detection.confidence,
                         &detection.scientific_name,
+                        detection.model_id.as_deref(),
                         species_thresholds,
                         global_confidence,
                         dynamic.tracker(),
@@ -998,9 +1054,10 @@ pub(super) fn event_processor(
                 run_id: Some(event_run_id),
                 // The bar it would have been judged against, and the run's
                 // settings (DD-9): approval copies them onto the detection.
-                cutoff: crate::daemon::disposition::applicable_threshold(
+                cutoff: applicable_threshold_for_model(
                     detection.confidence,
                     &detection.scientific_name,
+                    detection.model_id.as_deref(),
                     species_thresholds,
                     global_confidence,
                     dynamic.tracker(),
@@ -1063,9 +1120,10 @@ pub(super) fn event_processor(
                 run_id: Some(event_run_id),
                 // The bar it would have been judged against, and the run's
                 // settings (DD-9): approval copies them onto the detection.
-                cutoff: crate::daemon::disposition::applicable_threshold(
+                cutoff: applicable_threshold_for_model(
                     detection.confidence,
                     &detection.scientific_name,
+                    detection.model_id.as_deref(),
                     species_thresholds,
                     global_confidence,
                     dynamic.tracker(),
@@ -1434,8 +1492,9 @@ pub(super) fn event_processor(
         // detection that failed any of them took an early `continue`. A
         // confirmation from a detection the database then refused would be
         // learning from something the station did not record.
-        dynamic.confirm(
+        dynamic.confirm_for_model(
             &detection.scientific_name,
+            detection.model_id.as_deref(),
             detection.confidence,
             now_ms,
             &state,
@@ -2403,8 +2462,8 @@ mod tests {
             birdnet_db::sqlite::set_species_threshold(c, "Turdus merula", 0.5).unwrap();
         });
         let now = cache.current(&state);
-        assert!(now.contains_key("Pica pica"));
-        assert!(!now.contains_key("Turdus merula"));
+        assert!(now.contains_key(&("Pica pica".to_owned(), None)));
+        assert!(!now.contains_key(&("Turdus merula".to_owned(), None)));
     }
 
     #[test]
@@ -2425,7 +2484,7 @@ mod tests {
 
         let fresh = cache.current(&state);
         assert_eq!(
-            fresh.get("Turdus merula"),
+            fresh.get(&("Turdus merula".to_owned(), None)),
             Some(&0.5),
             "a threshold set at runtime must apply without a restart"
         );
@@ -2531,7 +2590,14 @@ mod tests {
         ] {
             for step in 0..=100_u8 {
                 let c = f32::from(step) / 100.0;
-                let decision = decide_disposition(c, species, &map, 0.7, dynamic.tracker(), now);
+                let decision = crate::daemon::disposition::decide_disposition(
+                    c,
+                    species,
+                    &map,
+                    0.7,
+                    dynamic.tracker(),
+                    now,
+                );
                 let admitted = bars.admits(species, c);
                 if matches!(decision, DispositionDecision::Accept { .. }) {
                     assert!(admitted, "{species} at {c} is accepted but cut");
@@ -2568,7 +2634,7 @@ mod tests {
             .expect("clock is well past the TTL");
 
         assert_eq!(
-            cache.current(&state).get("Pica pica"),
+            cache.current(&state).get(&("Pica pica".to_owned(), None)),
             Some(&0.9),
             "a failed refresh must not drop the thresholds already in force"
         );
@@ -5696,7 +5762,6 @@ mod tests {
         birdnet_core::detection::daemon::process_and_infer_filtered(
             &wav,
             &birdnet_core::detection::pipeline::PipelineConfig {
-                raw_audio_input: true,
                 target_sample_rate: 48_000,
                 chunk_duration_secs: 3.0,
                 ..birdnet_core::detection::pipeline::PipelineConfig::default()

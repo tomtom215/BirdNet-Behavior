@@ -133,7 +133,6 @@ fn our_starts(len: usize, step: usize, min_tail: usize) -> Vec<usize> {
 fn config(overlap: f32) -> PipelineConfig {
     PipelineConfig {
         target_sample_rate: RATE,
-        raw_audio_input: true,
         chunk_duration_secs: 3.0,
         chunk_overlap_secs: overlap,
         ..PipelineConfig::default()

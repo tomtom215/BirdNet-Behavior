@@ -177,7 +177,7 @@ handled	src/capture/sources.rs	resolve_sources_from_db	ok	AudioSourceStore::list
 handled	src/capture/sources.rs	seed_sources_from_config	match-err	match state.with_db(|conn| conn.insert(&new)) { Err .. }
 handled	src/daemon/duplicate.rs	reread	match-err	match state.with_db(birdnet_db::sqlite::get_species_interval_map) { Err .. }
 fail-closed	src/daemon/processor.rs	before_this_one	map_or	self.state .with_db(|conn| { birdnet_db::sqlite::species_detection_count_between(conn, sci_name, from, self.da
-fail-closed	src/daemon/processor.rs	current	match-err	match state.with_db(birdnet_db::sqlite::get_species_threshold_map) { Err .. }
+fail-closed	src/daemon/processor.rs	current	match-err	match state.with_db(birdnet_db::sqlite::get_scoped_species_threshold_map) { Err .. }
 fail-closed	src/daemon/processor.rs	event_processor	is_ok_and	birdnet_db::sqlite::detection_count_for_species_date( conn, &detection.date, &detection.scientific_name, )
 fail-closed	src/daemon/processor.rs	new	match-err	match state.with_db(birdnet_db::dynamic_thresholds::load_all) { Err .. }
 fail-closed	src/daemon/processor.rs	post_soundscape_for_row	match-err	match tokio::task::spawn_blocking(move || std::fs::read(&path)).await { Err .. }

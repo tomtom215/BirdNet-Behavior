@@ -1049,19 +1049,6 @@ pub fn fit_pipeline_to_classifiers(
         );
         pipeline_config.target_sample_rate = model_sample_rate;
     }
-    // Asked of the model rather than guessed from its sample rate (`G-10`
-    // Stage 1). The guess here was `infer_sample_rate() == 32_000`, which read
-    // "32 kHz" as "waveform" — true of V3.0 by coincidence, and false of V2.4,
-    // which is a 48 kHz waveform model that was therefore sent a mel
-    // spectrogram zero-padded to three-quarters of its input tensor.
-    let raw_mode = spec.is_waveform();
-    if raw_mode != pipeline_config.raw_audio_input {
-        tracing::info!(
-            raw_audio_input = raw_mode,
-            "adjusting pipeline input mode to match model"
-        );
-        pipeline_config.raw_audio_input = raw_mode;
-    }
 
     // A classifier at another rate is fed its own resample of each recording
     // (MMP-01): one more resample per file and per rate, logged because on a
@@ -1374,7 +1361,6 @@ mod tests {
             "144 000 samples at 32 kHz is 4.5 s, got {}",
             pipeline_config.chunk_duration_secs
         );
-        assert!(pipeline_config.raw_audio_input);
 
         // Counterpart: without a declaration the shape-derived 48 kHz / 3.0 s
         // stands, so the assertion above is about the declaration.

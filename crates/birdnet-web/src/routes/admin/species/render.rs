@@ -241,14 +241,24 @@ pub fn render_thresholds_partial(
         for t in thresholds {
             let esc = escape_html(&t.sci_name);
             let pct = t.confidence_threshold * 100.0;
+            let scope_badge = t.model_id.as_deref().map_or_else(String::new, |m| {
+                format!(r#" <span class="badge">{}</span>"#, escape_html(m))
+            });
+            let scope_input = t.model_id.as_deref().map_or_else(String::new, |m| {
+                format!(
+                    r#"<input type="hidden" name="model_id" value="{}">"#,
+                    escape_html(m)
+                )
+            });
             let _ = write!(
                 out,
                 r##"<tr>
-  <td>{esc}</td>
+  <td>{esc}{scope_badge}</td>
   <td class="cell-center">{pct:.0}%</td>
   <td class="cell-right">
     <form hx-post="/admin/species/thresholds/delete" hx-target="#thresholds-section" hx-swap="innerHTML" class="inline-form">
       <input type="hidden" name="sci_name" value="{esc}">
+      {scope_input}
       <button type="submit" class="btn btn-danger del-btn">Remove</button>
     </form>
   </td>

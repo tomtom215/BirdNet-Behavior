@@ -44,6 +44,7 @@ fn row(name: &str, level: u8, expires_in_ms: i64) -> LearnedThreshold {
     let now = now_ms();
     LearnedThreshold {
         sci_name: name.to_owned(),
+        model_id: None,
         level,
         confirmations: u32::from(level) + 1,
         expires_at_ms: now + expires_in_ms,

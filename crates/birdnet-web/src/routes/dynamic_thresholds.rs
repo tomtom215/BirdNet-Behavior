@@ -132,7 +132,7 @@ pub struct Snapshot {
 pub fn snapshot(state: &AppState, now_ms: i64) -> Result<Snapshot, birdnet_db::sqlite::DbError> {
     let (rows, species, floor) = state.with_read_db(|conn| {
         let rows = birdnet_db::dynamic_thresholds::load_all(conn)?;
-        let species = birdnet_db::sqlite::get_species_threshold_map(conn)?;
+        let species = birdnet_db::sqlite::get_scoped_species_threshold_map(conn)?;
         Ok::<_, birdnet_db::sqlite::DbError>((
             rows,
             species,
@@ -147,7 +147,12 @@ pub fn snapshot(state: &AppState, now_ms: i64) -> Result<Snapshot, birdnet_db::s
             let active = now_ms < row.expires_at_ms;
             let multiplier =
                 birdnet_core::detection::dynamic_threshold::level_multiplier(row.level);
-            let (base_threshold, base_is_species) = match species.get(&row.sci_name) {
+            let scoped_hit = row
+                .model_id
+                .as_ref()
+                .and_then(|m| species.get(&(row.sci_name.clone(), Some(m.clone()))))
+                .or_else(|| species.get(&(row.sci_name.clone(), None)));
+            let (base_threshold, base_is_species) = match scoped_hit {
                 Some(&t) => (t, true),
                 None => (floor, false),
             };

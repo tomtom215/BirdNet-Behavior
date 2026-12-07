@@ -63,14 +63,13 @@ fn parity_dump() {
     .unwrap();
     let cfg = PipelineConfig {
         target_sample_rate: model.infer_sample_rate(),
-        raw_audio_input: model.expects_raw_audio(),
         chunk_duration_secs: model.recommended_chunk_secs(),
         chunk_overlap_secs: overlap,
         ..PipelineConfig::default()
     };
     eprintln!(
-        "rate={} raw={} chunk_secs={} overlap={overlap}",
-        cfg.target_sample_rate, cfg.raw_audio_input, cfg.chunk_duration_secs
+        "rate={} chunk_secs={} overlap={overlap}",
+        cfg.target_sample_rate, cfg.chunk_duration_secs
     );
 
     let mut json = String::from("{\n");
@@ -91,7 +90,7 @@ fn parity_dump() {
         for (i, c) in chunks.iter().enumerate() {
             let pred = model
                 .predict_chunk(
-                    &c.spectrogram.data,
+                    &c.primary_samples,
                     "2026-06-15",
                     "10:00:00",
                     c.start_secs,
@@ -118,12 +117,12 @@ fn parity_dump() {
             }
             // What the window is, for stratifying the comparison: its peak-to-peak range
             // (exactly 0 for digital silence) and its RMS.
-            let (lo, hi, sq) = c.spectrogram.data.iter().fold(
+            let (lo, hi, sq) = c.primary_samples.iter().fold(
                 (f32::INFINITY, f32::NEG_INFINITY, 0.0_f64),
                 |(lo, hi, sq), &x| (lo.min(x), hi.max(x), sq + f64::from(x) * f64::from(x)),
             );
             #[allow(clippy::cast_precision_loss)]
-            let rms = (sq / c.spectrogram.data.len() as f64).sqrt();
+            let rms = (sq / c.primary_samples.len() as f64).sqrt();
             match pred.human_rank {
                 Some(rank) => write!(json, "],\"human_rank\":{rank}").unwrap(),
                 None => json.push_str("],\"human_rank\":null"),
@@ -131,8 +130,7 @@ fn parity_dump() {
             write!(json, ",\"ptp\":{:e},\"rms\":{rms:e}}}", hi - lo).unwrap();
             if i < 3 {
                 let bytes: Vec<u8> = c
-                    .spectrogram
-                    .data
+                    .primary_samples
                     .iter()
                     .flat_map(|s| s.to_le_bytes())
                     .collect();

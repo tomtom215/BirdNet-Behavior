@@ -214,14 +214,17 @@ impl Adjustment {
     }
 }
 
-/// The learned state for every species, and the rules that change it.
+/// The learned state for every `(species, model_id)` pair, and the rules that
+/// change it.
 ///
-/// Held in memory by the detection event processor and persisted so a restart
-/// does not forget what the site contains.
+/// Keyed by `(sci_name, model_id)` so confirmations from one classifier (e.g.
+/// Perch v2 softmax) never lower another classifier's (e.g. BirdNET sigmoid)
+/// bar. Held in memory by the detection event processor and persisted so a
+/// restart does not forget what the site contains.
 #[derive(Debug, Clone)]
 pub struct DynamicThresholds {
     config: DynamicThresholdConfig,
-    levels: HashMap<String, SpeciesLevel>,
+    levels: HashMap<(String, Option<String>), SpeciesLevel>,
 }
 
 impl DynamicThresholds {
@@ -255,10 +258,27 @@ impl DynamicThresholds {
     /// quarantine row records — which an operator reads.
     #[must_use]
     pub fn adjustment(&self, sci_name: &str, now_ms: i64) -> Option<Adjustment> {
+        self.adjustment_for_model(sci_name, None, now_ms)
+    }
+
+    /// The adjustment in force for `(sci_name, model_id)` right now, if any.
+    ///
+    /// Strictly isolated per classifier scale: a level learned under
+    /// `Some("perch-v2")` never applies when judging `Some("birdnet-v3")` or
+    /// `None`, and vice versa.
+    #[must_use]
+    pub fn adjustment_for_model(
+        &self,
+        sci_name: &str,
+        model_id: Option<&str>,
+        now_ms: i64,
+    ) -> Option<Adjustment> {
         if !self.config.enabled {
             return None;
         }
-        let state = self.levels.get(sci_name)?;
+        let state = self
+            .levels
+            .get(&(sci_name.to_owned(), model_id.map(str::to_owned)))?;
         if now_ms >= state.expires_at_ms {
             return None;
         }
@@ -294,15 +314,28 @@ impl DynamicThresholds {
     /// letting one lower its own species' threshold would compound a false
     /// positive into a stream of them.
     pub fn observe(&mut self, sci_name: &str, confidence: f32, now_ms: i64) -> bool {
+        self.observe_for_model(sci_name, None, confidence, now_ms)
+    }
+
+    /// Record a surviving detection scoped to `model_id` so each classifier's
+    /// score scale learns independently.
+    pub fn observe_for_model(
+        &mut self,
+        sci_name: &str,
+        model_id: Option<&str>,
+        confidence: f32,
+        now_ms: i64,
+    ) -> bool {
         if !self.config.enabled || confidence < self.config.trigger || sci_name.is_empty() {
             return false;
         }
         let valid_ms = i64::from(self.config.valid_hours) * 3_600_000;
+        let key = (sci_name.to_owned(), model_id.map(str::to_owned));
 
-        match self.levels.get_mut(sci_name) {
+        match self.levels.get_mut(&key) {
             None => {
                 self.levels.insert(
-                    sci_name.to_owned(),
+                    key,
                     SpeciesLevel {
                         level: 1,
                         confirmations: 1,
@@ -359,55 +392,60 @@ impl DynamicThresholds {
         before - self.levels.len()
     }
 
-    /// Every species with a live level, for persistence and for the UI.
+    /// Every species with a live level (unscoped / `model_id = None` rows).
     #[must_use]
     pub fn snapshot(&self, now_ms: i64) -> Vec<(String, SpeciesLevel)> {
         let mut out: Vec<(String, SpeciesLevel)> = self
             .levels
             .iter()
-            .filter(|(_, s)| now_ms < s.expires_at_ms)
-            .map(|(k, v)| (k.clone(), *v))
+            .filter(|((_, m), s)| m.is_none() && now_ms < s.expires_at_ms)
+            .map(|((k, _), v)| (k.clone(), *v))
             .collect();
         out.sort_by(|a, b| a.0.cmp(&b.0));
         out
     }
 
-    /// Reinstate persisted state after a restart.
-    ///
-    /// Lapsed entries are dropped on the way in rather than being restored and
-    /// swept later.
-    ///
-    /// This is housekeeping, not correctness, and the distinction is worth
-    /// stating because the first version of this comment got it wrong. It
-    /// claimed the filter stopped a station that had been off for a week from
-    /// "briefly honouring a week-old level" — which it does not, because
-    /// [`Self::effective_threshold`] checks expiry on every read and a
-    /// restored-but-lapsed entry is already inert. A mutant that removed the
-    /// filter entirely left all nineteen gates green, which is how that was
-    /// found. What it actually buys is a bounded set: a station restarting
-    /// after a season would otherwise load every species it had ever confirmed
-    /// and carry them until something swept. [`Self::tracked_count`] is what
-    /// makes that checkable.
+    /// Every `(sci_name, model_id)` pair with a live level, for persistence and
+    /// multi-model UI views.
+    #[must_use]
+    pub fn snapshot_scoped(&self, now_ms: i64) -> Vec<(String, Option<String>, SpeciesLevel)> {
+        let mut out: Vec<(String, Option<String>, SpeciesLevel)> = self
+            .levels
+            .iter()
+            .filter(|(_, s)| now_ms < s.expires_at_ms)
+            .map(|((k, m), v)| (k.clone(), m.clone(), *v))
+            .collect();
+        out.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+        out
+    }
+
+    /// Reinstate persisted unscoped (`model_id = None`) state after a restart.
     pub fn restore(&mut self, rows: impl IntoIterator<Item = (String, SpeciesLevel)>, now_ms: i64) {
-        for (name, state) in rows {
+        self.restore_scoped(rows.into_iter().map(|(n, s)| (n, None, s)), now_ms);
+    }
+
+    /// Reinstate persisted `(sci_name, model_id)` state after a restart,
+    /// dropping lapsed entries on the way in.
+    pub fn restore_scoped(
+        &mut self,
+        rows: impl IntoIterator<Item = (String, Option<String>, SpeciesLevel)>,
+        now_ms: i64,
+    ) {
+        for (name, model_id, state) in rows {
             if now_ms < state.expires_at_ms {
-                self.levels.insert(name, state);
+                self.levels.insert((name, model_id), state);
             }
         }
     }
 
-    /// Forget what was learned about one species. `true` if it had an entry.
-    ///
-    /// The operator's reset: the next confirmation starts the species again at
-    /// level 1 (see [`Self::observe`]), and until then its threshold is the
-    /// base. An entry that had already lapsed counts too, so the answer is
-    /// "there was something to forget", not "it was in force".
+    /// Forget what was learned about one species across all classifier scopes.
+    /// `true` if it had at least one entry.
     pub fn forget(&mut self, sci_name: &str) -> bool {
         // Without regard to ASCII case, as the stored rows are deleted: a reset
         // typed as `turdus merula` must reach the entry learned as `Turdus merula`.
         let before = self.levels.len();
         self.levels
-            .retain(|name, _| !name.eq_ignore_ascii_case(sci_name));
+            .retain(|(name, _), _| !name.eq_ignore_ascii_case(sci_name));
         self.levels.len() != before
     }
 

@@ -657,13 +657,13 @@ mod tests {
     #[test]
     fn the_doctor_names_the_output_scale_a_model_of_unknown_shape_needs() {
         let dir = tempfile::tempdir().unwrap();
-        let model = dir.path().join("mel.onnx");
+        let model = dir.path().join("custom.onnx");
         std::fs::write(
             &model,
-            include_bytes!("../../crates/birdnet-core/src/testdata/tiny_mel_test.onnx"),
+            include_bytes!("../../crates/birdnet-core/src/testdata/tiny_custom_waveform_test.onnx"),
         )
         .unwrap();
-        let labels = labels_file(dir.path(), 4);
+        let labels = labels_file(dir.path(), 11);
 
         let undeclared = check_model_loads(&model, Some(&labels), None);
         assert_eq!(undeclared.status, Status::Fail, "{undeclared:?}");
