@@ -67,6 +67,7 @@ fn v24_reproduces_birdnet_pi_on_the_magpie_recording() {
         labels,
         ModelConfig {
             sensitivity: DEFAULT_SENSITIVITY,
+            sensitivity_explicit: true,
             confidence_threshold: 0.0,
             top_n: 10,
             num_threads: 2,

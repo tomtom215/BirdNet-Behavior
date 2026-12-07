@@ -73,14 +73,14 @@ pub(super) fn render(out: &mut String, s: &HashMap<String, String>) {
         <input id="confidence_threshold" name="confidence_threshold" type="text"
                inputmode="decimal" pattern="[0-9]*[.,]?[0-9]*"
                value="{conf}" placeholder="{conf_default}">
-        <p class="hint">Detections below this threshold are discarded. Decimal separator: <code>.</code> or <code>,</code> (BirdNET-Pi: CONFIDENCE)</p>
+        <p class="hint">Detections below this threshold are discarded. Defaults when unset: 0.50 for BirdNET+ V3.0.1 (calibrated probabilities), 0.70 for BirdNET V2.4 (BirdNET-Pi parity). Decimal separator: <code>.</code> or <code>,</code> (BirdNET-Pi: CONFIDENCE)</p>
       </div>
       <div>
         <label for="sensitivity">Sensitivity (0.5–1.5)</label>
         <input id="sensitivity" name="sensitivity" type="text"
                inputmode="decimal" pattern="[0-9]*[.,]?[0-9]*"
                value="{sens}" placeholder="{sens_default}">
-        <p class="hint">BirdNET's own sigmoid setting, applied exactly as BirdNET-Pi applies it: a higher value flattens the confidence curve, so at the usual confidence thresholds (above 0.5) it gives fewer detections, not more. Applies to V2.4 models; BirdNET+ V3.0's scores already come out between 0 and 1, and it ignores it. Same key and same meaning as BirdNET-Pi's SENSITIVITY.</p>
+        <p class="hint">Sigmoid sensitivity (0.5–1.5). On BirdNET+ V3.0.1, the default is 1.0 (calibrated scores untouched); values above 1.0 shift recovered logits upward (more detections), matching upstream BirdNET. On BirdNET V2.4, the default is 1.25 and follows BirdNET-Pi's inverted slope (higher values flatten the curve for fewer detections above 0.5). Same key as BirdNET-Pi's SENSITIVITY.</p>
       </div>
     </div>
     <div class="grid-2">
@@ -96,7 +96,7 @@ pub(super) fn render(out: &mut String, s: &HashMap<String, String>) {
         <input id="sf_thresh" name="sf_thresh" type="text"
                inputmode="decimal" pattern="[0-9]*[.,]?[0-9]*"
                value="{sf}" placeholder="0.03" class="bnb-w-num">
-        <p class="hint">Filter unlikely species by occurrence frequency. Lower = more species. 0 lets through every species the occurrence model scores; one it has no entry for is never let through while the filter is on. With no location or occurrence model the filter is off. (BirdNET-Pi: SF_THRESH)</p>
+        <p class="hint">Filter unlikely species by occurrence frequency. Lower = more species. Defaults when unset: 0.10 for BirdNET+ Geomodel V4.0 (~0.3% eBird checklist frequency), 0.03 for BirdNET V2.4's range filter. 0 lets through every species the occurrence model scores; one it has no entry for is never let through while the filter is on. With no location or occurrence model the filter is off. (BirdNET-Pi: SF_THRESH)</p>
       </div>
     </div>
     <div class="grid-2">

@@ -3,8 +3,8 @@
 # BirdNet-Behavior container entrypoint
 #
 # Responsibilities:
-#   1. Choose the classifier (BirdNET V2.4 by default, the BirdNET+ V3.0 preview
-#      on request; an existing V3.0 volume stays on V3.0) and say which.
+#   1. Choose the classifier (BirdNET+ V3.0.1 by default, BirdNET V2.4 on
+#      request; an existing volume always keeps its current classifier) and say which.
 #   2. Install its files, and its species-occurrence filter's, by asking the
 #      binary: `birdnet-behavior --install-model <id>` for every model (MDL-09).
 #      The binary fetches each file from its origins in order (this project's
@@ -23,10 +23,10 @@
 #   5. Exec the birdnet-behavior binary, forwarding any extra arguments.
 #
 # Environment variables:
-#   BIRDNET_CLASSIFIER          birdnet-v24 (BirdNET V2.4 + range filter v2) or
-#                               birdnet-v3 (BirdNET+ V3.0 preview + geomodel).
-#                               Unset: a new volume gets birdnet-v24; a volume
-#                               that already holds the V3.0 model keeps running
+#   BIRDNET_CLASSIFIER          birdnet-v3 (BirdNET+ V3.0.1 + Geomodel V4.0) or
+#                               birdnet-v24 (BirdNET V2.4 + range filter v2).
+#                               Unset: a new volume gets birdnet-v3; a volume
+#                               that already holds a classifier keeps running
 #                               it, because an upgrade must never switch a
 #                               station's model under its history. This script
 #                               reads it and removes it before starting the

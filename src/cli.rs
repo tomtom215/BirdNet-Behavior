@@ -700,10 +700,11 @@ pub struct Cli {
     /// Path to the metadata model's own label file.
     ///
     /// The metadata model and the classifier do not score the same species
-    /// list — BirdNET Geomodel v3.0 covers 12 012 species where the V3.0
-    /// Global 11K classifier emits 11 560 — so the model's output positions
-    /// mean nothing without the labels it shipped with. Supply them and the
-    /// two are matched by scientific name.
+    /// list — BirdNET+ Geomodel V4.0 covers 17 612 species where BirdNET+
+    /// V3.0.1 Global 12K emits 11 725 — so the model's output positions mean
+    /// nothing without the labels it shipped with. Supply them and the two are
+    /// joined deterministically by `birdnet_id` (or by scientific name for
+    /// legacy geomodels without BirdNET IDs).
     ///
     /// Omit this only for a metadata model indexed identically to the
     /// classifier (a matched BirdNET pair). The station verifies that at
@@ -734,6 +735,8 @@ pub struct Cli {
     ///
     /// Species with occurrence probability below this threshold are filtered out.
     /// Lower values allow more species through; higher values are more restrictive.
+    /// When omitted, defaults to 0.10 for BirdNET+ Geomodel V4.0 and 0.03 for
+    /// BirdNET V2.4's range filter.
     #[arg(long, default_value = "0.03", env = "BIRDNET_SF_THRESH", value_parser = sf_thresh_in_range)]
     pub sf_thresh: f32,
 
@@ -914,7 +917,8 @@ pub struct Cli {
     /// Analysis window overlap in seconds (0.0-2.9, default 0.0).
     ///
     /// Controls how much consecutive analysis windows overlap (the model's
-    /// window: 3 s for BirdNET V2.4, 4.5 s for the bundled V3.0).
+    /// window: 3.0 s for BirdNET+ V3.0.1 and BirdNET V2.4; 4.5 s for legacy
+    /// V3.0-preview3).
     /// Higher overlap increases sensitivity at the cost of more CPU time.
     /// BirdNET-Pi equivalent: OVERLAP config option.
     #[arg(long, default_value = "0.0", env = "BIRDNET_OVERLAP", value_parser = overlap_in_range)]

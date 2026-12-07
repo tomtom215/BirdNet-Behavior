@@ -1342,6 +1342,8 @@ mod tests {
             ("birdnet-v24-range-v2", "CC BY-NC-SA 4.0"),
             ("birdnet-v3", "Apache-2.0"),
             ("birdnet-v3-geomodel", "Apache-2.0"),
+            ("birdnet-v3-pruned", "Apache-2.0"),
+            ("birdnet-v3-geomodel-int8", "Apache-2.0"),
             ("perch-v2", "Apache-2.0"),
         ] {
             let block = listed(id);
@@ -1372,12 +1374,18 @@ mod tests {
             listed("birdnet-v3")
         );
         assert!(
+            listed("birdnet-v3-pruned").contains("    taxonomy: BirdNET+ Taxonomy v0.5-Nov2026"),
+            "{}",
+            listed("birdnet-v3-pruned")
+        );
+        assert!(
             listed("birdnet-v24").contains("    taxonomy: not recorded"),
             "{}",
             listed("birdnet-v24")
         );
         assert!(!listed("birdnet-v24-range-v2").contains("taxonomy:"));
         assert!(!listed("birdnet-v3-geomodel").contains("taxonomy:"));
+        assert!(!listed("birdnet-v3-geomodel-int8").contains("taxonomy:"));
     }
 
     /// MDL-12: the listing shows every origin in the order it is tried, the

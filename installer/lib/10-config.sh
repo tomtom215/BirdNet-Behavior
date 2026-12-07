@@ -83,14 +83,13 @@ SERVICE_WAS_RUNNING=0
 # into the unprefixed CLASSIFIER / MODEL_FILE / LABELS_FILE / FILTER_ID that the
 # rest of the installer reads.
 #
-#   birdnet-v24  BirdNET V2.4 + its range (occurrence) filter v2. THE DEFAULT.
+#   birdnet-v3   BirdNET+ V3.0.1 Global 12K + Geomodel V4.0. THE DEFAULT.
+#                3.0 s windows at 32 kHz, calibrated probabilities, 11 725
+#                classes, Apache-2.0.
+#   birdnet-v24  BirdNET V2.4 + its range (occurrence) filter v2. Opt-in.
 #                The network BirdNET-Pi and birdnet-go run, so a station that
-#                installs with no customisation agrees with them about what it
+#                needs strict BirdNET-Pi parity agrees with them about what it
 #                heard (docs/book/guides/parity.md says what was measured).
-#   birdnet-v3   BirdNET+ V3.0 preview + the BirdNET geomodel. Opt-in. A
-#                different network (4.5 s windows at 32 kHz, calibrated
-#                probabilities, ~11 500 species): its detections differ from
-#                BirdNET-Pi's by design.
 #
 # A classifier and its occurrence filter are a pair and are never mixed: the
 # V2.4 range filter is indexed like the V2.4 labels (by position) and means

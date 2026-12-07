@@ -105,7 +105,7 @@ echo "=== 3. no model digest or URL in anything the shell ships ==="
 HF_LABELS_SHA="487937b6ad132b8506215523209a87b86adc9dce8e5ed3048ce9268189dddd3d"
 forbidden=("${HF_LABELS_SHA}" "zenodo.org" "huggingface.co" "birdnet-team/geomodel/releases"
            "BirdNET_MData_V2.onnx" "BirdNET_v2.4_fp32" "releases/download/models-")
-for id in "${IDS[@]}" perch-v2; do
+for id in "${IDS[@]}" birdnet-v3-pruned birdnet-v3-geomodel-int8 perch-v2; do
     for field in model_sha256 labels_sha256 model_url mirror_urls labels_url labels_mirror_urls; do
         v="$(catalogue "${id}" "${field}")"
         case "${v}" in "" | NONE) continue ;; esac

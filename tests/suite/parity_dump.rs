@@ -53,6 +53,7 @@ fn parity_dump() {
         labels,
         ModelConfig {
             sensitivity: 1.0,
+            sensitivity_explicit: true,
             confidence_threshold: 0.0,
             top_n: 10,
             num_threads: 2,

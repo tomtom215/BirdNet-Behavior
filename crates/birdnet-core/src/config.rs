@@ -42,6 +42,71 @@ pub const DEFAULT_CONFIG_PATH: &str = "/etc/birdnet/birdnet.conf";
 /// wizard's Accuracy step.
 pub const DEFAULT_CONFIDENCE_THRESHOLD: f32 = 0.70;
 
+/// Default minimum-confidence threshold for BirdNET+ V3.0.1 Global 12K
+/// (calibrated probability output, `birdnet_id`-keyed labels).
+///
+/// Empirically calibrated on real bird calls (0 dB, -12 dB, -24 dB, +10 dB
+/// noisy), synthetic pink noise floors, human speech, and digital silence on
+/// both full and pruned V3.0.1 FP16 models: sits cleanly above the pruned
+/// silence ceiling (~0.253) and background false-positive floor (~0.223) while
+/// preserving recall on distant/borderline calls that V2.4's 0.70 floor drops.
+/// Applied only when `CONFIDENCE` is unset on a V3.0.1 station; existing V2.4
+/// and V3.0-preview3 stations keep [`DEFAULT_CONFIDENCE_THRESHOLD`] (0.70).
+pub const DEFAULT_V3_CONFIDENCE_THRESHOLD: f32 = 0.50;
+
+/// Default detection sensitivity for probability-output models (V3.0 / V3.0.1).
+///
+/// `1.0` leaves the model's calibrated probabilities untouched (exact
+/// pass-through identity, matching upstream `birdnet-team/birdnet`).
+pub const DEFAULT_V3_SENSITIVITY: f32 = 1.0;
+
+/// Default species-occurrence filter threshold for BirdNET V2.4's range filter
+/// and legacy Geomodel V3.0 (`SF_THRESH=0.03`, BirdNET-Pi parity).
+pub const DEFAULT_SF_THRESH: f32 = 0.03;
+
+/// Default species-occurrence filter threshold for BirdNET+ Geomodel V4.0.
+///
+/// `0.10` matches upstream Geomodel V4.0's documented encounter-rate scale
+/// (~0.3% of eBird checklists; empirically yields 136–221 seasonal species
+/// across London, Berlin, Ithaca NY, and Tokyo). Applied only when `SF_THRESH`
+/// is unset on a `birdnet_id`-keyed Geomodel V4.0 station; existing V2.4 and
+/// legacy Geomodel V3.0 stations keep [`DEFAULT_SF_THRESH`] (`0.03`).
+pub const DEFAULT_GEOMODEL_V4_SF_THRESH: f32 = 0.10;
+
+/// Return the default confidence threshold for a station whose primary labels
+/// are (or are not) BirdNET+ V3.0.1 (`birdnet_id`-keyed).
+#[must_use]
+pub const fn default_confidence_for_v301(is_v301: bool) -> f32 {
+    if is_v301 {
+        DEFAULT_V3_CONFIDENCE_THRESHOLD
+    } else {
+        DEFAULT_CONFIDENCE_THRESHOLD
+    }
+}
+
+/// Return the default `SENSITIVITY` for a classifier given whether it emits
+/// calibrated probabilities (`OutputScale::Probability`, i.e. V3.0 / V3.0.1)
+/// or raw logits (`OutputScale::Logit`, i.e. BirdNET V2.4).
+#[must_use]
+pub const fn default_sensitivity_for_probability_model(is_probability: bool) -> f32 {
+    if is_probability {
+        DEFAULT_V3_SENSITIVITY
+    } else {
+        DEFAULT_SENSITIVITY
+    }
+}
+
+/// Return the default `SF_THRESH` for a station whose occurrence filter is (or
+/// is not) BirdNET+ Geomodel V4.0 (`birdnet_id`-keyed).
+#[must_use]
+pub const fn default_sf_thresh_for_geomodel_v4(is_geomodel_v4: bool) -> f32 {
+    if is_geomodel_v4 {
+        DEFAULT_GEOMODEL_V4_SF_THRESH
+    } else {
+        DEFAULT_SF_THRESH
+    }
+}
+
 /// Default notification trigger: `new-species`, a species seen five times or
 /// fewer in the last seven days.
 ///

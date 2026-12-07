@@ -29,14 +29,17 @@ use crate::cli::Cli;
 use crate::integrations::{AppriseHandle, EmailHandle, MqttHandle};
 
 use config::{
-    build_extraction_config, build_model_config, build_pipeline_config,
-    build_species_filter_config, resolve_required_paths, resolve_sensitivity,
-    species_lists_log_counts, species_thresholds_log_count, startup_species_thresholds,
+    build_extraction_config, build_model_config_with_explicit, build_pipeline_config,
+    build_species_filter_config, resolve_confidence_for_model, resolve_required_paths,
+    resolve_sensitivity_for_model, resolve_sf_thresh_for_model, species_lists_log_counts,
+    species_thresholds_log_count, startup_species_thresholds,
 };
 use processor::event_processor;
 
 mod config;
 
+#[cfg(test)]
+pub use config::resolve_confidence;
 /// Shared with `crate::doctor::config` and `crate::helpers::settings_overlay`
 /// so the diagnostic, the settings bridge and the detection daemon resolve
 /// these through one function each rather than their own copies. The doc on
@@ -44,8 +47,8 @@ mod config;
 /// of these rules was duplicated: a diagnostic that read the setting the
 /// runtime ignores reports on a station that does not exist.
 pub use config::{
-    clip_format, resolve_confidence, resolve_confirmation_level, resolve_f32_with_default,
-    resolve_i64_with_default, resolve_station_coords,
+    clip_format, resolve_confirmation_level, resolve_f32_with_default, resolve_i64_with_default,
+    resolve_station_coords,
 };
 mod alert_cooldown;
 mod alert_rules;
@@ -370,7 +373,7 @@ pub fn start_detection_daemon(
         );
     }
 
-    let settings = Settings::resolve(cli, config, &state);
+    let settings = Settings::resolve(cli, config, &state, &labels_path);
     let planned = plan_classifiers(config, &state, &model_path, &labels_path);
     let paths = Paths {
         watch_dir,
@@ -412,6 +415,7 @@ struct Paths {
 /// line, the configuration file and the settings table.
 struct Settings {
     sensitivity: f32,
+    sensitivity_explicit: bool,
     /// The station's confidence threshold.
     confidence: f32,
     dynamic: birdnet_core::detection::dynamic_threshold::DynamicThresholdConfig,
@@ -445,8 +449,19 @@ impl Settings {
         cli: &Cli,
         config: Option<&birdnet_core::config::Config>,
         state: &birdnet_web::state::AppState,
+        labels_path: &std::path::Path,
     ) -> Self {
-        let confidence = resolve_confidence(config);
+        let is_v301 = birdnet_core::inference::labels::file_has_birdnet_ids(labels_path);
+        let confidence = resolve_confidence_for_model(config, is_v301);
+        let (sensitivity, sensitivity_explicit) = resolve_sensitivity_for_model(config, is_v301);
+        let metadata_labels_path = cli
+            .metadata_labels
+            .clone()
+            .or_else(|| config.and_then(|c| c.get("METADATA_LABELS_PATH").map(PathBuf::from)));
+        let is_geomodel_v4 = metadata_labels_path
+            .as_deref()
+            .is_some_and(birdnet_core::inference::labels::file_has_birdnet_ids);
+        let sf_thresh = resolve_sf_thresh_for_model(cli, config, is_geomodel_v4);
         // The classifier applies its own threshold before the pipeline sees a
         // detection, so a lowered per-species threshold reaches nothing unless
         // the model is told to run at the floor. Getting this wrong is silent:
@@ -474,7 +489,8 @@ impl Settings {
         let (species_thresholds, species_lists, species_lists_provider) = species_settings(state);
         let (latitude, longitude) = resolve_station_coords(cli, config);
         Self {
-            sensitivity: resolve_sensitivity(config),
+            sensitivity,
+            sensitivity_explicit,
             confidence,
             dynamic,
             load_confidence,
@@ -483,19 +499,12 @@ impl Settings {
                 .metadata_model
                 .clone()
                 .or_else(|| config.and_then(|c| c.get("METADATA_MODEL_PATH").map(PathBuf::from))),
-            metadata_labels_path: cli
-                .metadata_labels
-                .clone()
-                .or_else(|| config.and_then(|c| c.get("METADATA_LABELS_PATH").map(PathBuf::from))),
+            metadata_labels_path,
             // No CLI flag: this is a file an operator curates over months, not
             // something worth typing at a one-off invocation.
             species_aliases_path: config
                 .and_then(|c| c.get("SPECIES_ALIASES_PATH").map(PathBuf::from)),
-            sf_thresh: resolve_f32_with_default(
-                cli.sf_thresh,
-                0.03,
-                config.and_then(|c| c.get_parsed::<f32>("SF_THRESH").ok()),
-            ),
+            sf_thresh,
             privacy_threshold: resolve_f32_with_default(
                 cli.privacy_threshold,
                 0.0,
@@ -689,7 +698,11 @@ fn daemon_config(
         primary_output_scale: primary.output_scale,
         model_routes: routes,
         pipeline: build_pipeline_config(watch_dir, settings.overlap),
-        model: build_model_config(settings.sensitivity, settings.load_confidence),
+        model: build_model_config_with_explicit(
+            settings.sensitivity,
+            settings.sensitivity_explicit,
+            settings.load_confidence,
+        ),
         process_existing: cli.process_existing,
         metadata_model_path: settings.metadata_model_path.clone(),
         metadata_labels_path: settings.metadata_labels_path.clone(),
@@ -1087,7 +1100,7 @@ mod settings_tests {
             ),
         ] {
             let cli = cli(args);
-            let settings = Settings::resolve(&cli, None, &state);
+            let settings = Settings::resolve(&cli, None, &state, std::path::Path::new(""));
             let extraction = extraction_config(&cli, None, &state, &settings);
             assert_eq!(extraction.own_segment_only, own_segment, "{args:?}");
             assert_eq!(extraction.output_dir, state.recording_dir(), "{args:?}");
@@ -1113,7 +1126,7 @@ mod settings_tests {
                 "--metadata-model",
                 metadata,
             ]);
-            let settings = Settings::resolve(&cli, None, &state);
+            let settings = Settings::resolve(&cli, None, &state, &labels);
             let planned = plan_classifiers(None, &state, &model, &labels);
             publish_occurrence_source(&state, &settings, &labels, &planned);
             state

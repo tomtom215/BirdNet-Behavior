@@ -317,6 +317,79 @@ pub const CATALOG: &[CatalogEntry] = &[
                 Do not pair it with BirdNET V2.4; that has its own range filter.",
     },
     CatalogEntry {
+        id: "birdnet-v3-pruned",
+        name: "BirdNET+ V3.0.1 pruned (global, 12K species, FP16 — low RAM)",
+        model_url: "https://zenodo.org/api/records/24362980/files/\
+                    BirdNET+_V3.0_Global_12K_FP16_pruned.onnx/content",
+        mirror_urls: &[],
+        source: "BirdNET+ V3.0.1 Global 12K pruned (Lasseck, Eibl, Klinck, Kahl; K. Lisa Yang \
+                 Center for Conservation Bioacoustics), published on Zenodo (DOI \
+                 10.5281/zenodo.24362980)",
+        licence: Some("Apache-2.0"),
+        licence_cited_from: "Zenodo record 24362980 metadata (license: apache2.0, \
+                             MODEL_LICENSE.txt) and ACCEPTABLE_USE.txt (guidance only), \
+                             read 2026-12-06",
+        model_sha256: "feadeccc84feb021aeb9c51ec5288f6f5bd7065fe3773e2d48a69ea8a26b412a",
+        model_bytes: 72_317_224,
+        legacy_model_name: Some("BirdNET+_V3.0_Global_12K_FP16_pruned.onnx"),
+        labels_url: Some(
+            "https://zenodo.org/api/records/24362980/files/\
+             BirdNET+_V3.0_Global_12K_Labels.csv/content",
+        ),
+        labels_mirror_urls: &[],
+        labels_embedded: None,
+        labels_sha256: Some("88d976477fac81127ac8ac4c215c37749d0a6537944112ea606d321317cb7640"),
+        labels_bytes: 8_007_144,
+        labels_ext: "csv",
+        legacy_labels_name: Some("BirdNET+_V3.0_Global_12K_Labels.csv"),
+        labels_also_accepted: &[],
+        sample_rate: 32_000,
+        usage: Use::PrimaryReplacement,
+        pairs_with: None,
+        notes: "Low-RAM build of BirdNET+ V3.0.1 Global 12K (~72 MB on disk, ~324 MiB peak \
+                RSS vs ~578 MiB for full FP16, ~18% faster CPU inference) suited to 1 GB \
+                boards (Raspberry Pi 3B+, Pi Zero 2 W). Same 11 725 classes, 3.0 s @ 32 kHz \
+                windows, and 1 280-dim embeddings. Pure digital silence can score up to ~0.25, \
+                so keep CONFIDENCE >= 0.35 (default 0.50). Pair with birdnet-v3-geomodel-int8 \
+                or birdnet-v3-geomodel.",
+    },
+    CatalogEntry {
+        id: "birdnet-v3-geomodel-int8",
+        name: "BirdNET+ Geomodel V4.0 species-occurrence filter (global, 17K species, INT8 — low RAM)",
+        model_url: "https://github.com/birdnet-team/geomodel/releases/download/v4.0/\
+                    BirdNET+_Geomodel_V4.0_Global_17K_INT8.onnx",
+        mirror_urls: &[],
+        source: "The BirdNET+ Geomodel V4.0 Global 17K INT8 (Stefan Kahl, K. Lisa Yang Center \
+                 for Conservation Bioacoustics), published in release v4.0 of \
+                 github.com/birdnet-team/geomodel",
+        licence: Some("Apache-2.0"),
+        licence_cited_from: "LICENSE-MODELS.md in release v4.0 of \
+                             github.com/birdnet-team/geomodel, read 2026-12-06 (\"Apache \
+                             License 2.0 — Model Weights and Artifacts\"; ACCEPTABLE_USE.md \
+                             is non-binding guidance)",
+        model_sha256: "2fb2e30c276dbc67015d1b89e2daf8726525a3bc834ee9d641650846e15b6641",
+        model_bytes: 9_891_358,
+        legacy_model_name: Some("BirdNET+_Geomodel_V4.0_Global_17K_INT8.onnx"),
+        labels_url: Some(
+            "https://github.com/birdnet-team/geomodel/releases/download/v4.0/\
+             BirdNET+_Geomodel_V4.0_Global_17K_Labels.txt",
+        ),
+        labels_mirror_urls: &[],
+        labels_embedded: None,
+        labels_sha256: Some("d29ac5169565bc26c89ec406bc969937622f0e41500ef9a40b959a1ec5e83615"),
+        labels_bytes: 851_671,
+        labels_ext: "txt",
+        legacy_labels_name: Some("BirdNET+_Geomodel_V4.0_Global_17K_Labels.txt"),
+        labels_also_accepted: &[],
+        sample_rate: 0,
+        usage: Use::RangeFilter,
+        pairs_with: Some("birdnet-v3-pruned"),
+        notes: "INT8 quantized BirdNET+ Geomodel V4.0 (~9.9 MB on disk, mean abs diff 0.00008 \
+                vs FP16 across 11 655 aligned species). Designed for 1 GB boards alongside \
+                birdnet-v3-pruned (combined peak RSS ~324 MiB). Joins deterministically by \
+                birdnet_id: set METADATA_LABELS_PATH to it as well.",
+    },
+    CatalogEntry {
         id: "perch-v2",
         name: "Google Perch v2 (14 795 classes)",
         model_url: "https://huggingface.co/justinchuby/Perch-onnx/resolve/\

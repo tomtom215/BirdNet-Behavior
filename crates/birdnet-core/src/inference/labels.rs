@@ -537,6 +537,59 @@ impl LabelSet {
             .iter()
             .filter_map(|l| Some((l.scientific_name.as_str(), l.species_code.as_deref()?)))
     }
+
+    /// Whether any entry in this label set carries a `birdnet_id` (e.g.
+    /// `"BN00001"`).
+    ///
+    /// True for BirdNET+ V3.0.1 Global 12K CSV and BirdNET+ Geomodel V4.0
+    /// Global 17K TSV; false for BirdNET V2.4, V3.0-preview3, Perch v2, and
+    /// legacy Geomodel V3.0.
+    #[must_use]
+    pub fn has_birdnet_ids(&self) -> bool {
+        self.labels.iter().any(|l| l.birdnet_id.is_some())
+    }
+}
+
+/// Fast peek at a label file on disk to determine whether it carries
+/// `birdnet_id` entries (BirdNET+ V3.0.1 CSV or Geomodel V4.0 TSV) without
+/// loading the entire file into memory.
+///
+/// Returns `false` if the file cannot be opened or read.
+#[must_use]
+pub fn file_has_birdnet_ids(path: &Path) -> bool {
+    use std::io::BufRead as _;
+
+    let Ok(file) = std::fs::File::open(path) else {
+        return false;
+    };
+    let reader = std::io::BufReader::new(file);
+    for line in reader.lines().map_while(Result::ok) {
+        let trimmed = line.trim_start_matches('\u{feff}').trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        // V3.0.1 CSV header carries a `birdnet_id` column.
+        if trimmed.split([',', ';', '\t']).any(|col| {
+            col.trim()
+                .trim_matches('"')
+                .eq_ignore_ascii_case("birdnet_id")
+        }) {
+            return true;
+        }
+        // Geomodel V4.0 TSV has no header; column 0 is `BN<digits>` followed by
+        // a tab (e.g. `BN00001\tAbeillia abeillei\t...`).
+        if let Some((first, _)) = trimmed.split_once('\t')
+            && first.starts_with("BN")
+            && first.len() > 2
+            && first[2..].bytes().all(|b| b.is_ascii_digit())
+        {
+            return true;
+        }
+        // First non-empty line was neither a V3.0.1 header nor a Geomodel V4.0
+        // row (e.g. V2.4 `Sci_Com`, preview3 `idx;id;sci_name;...`, Perch CSV).
+        return false;
+    }
+    false
 }
 
 /// Whether a token is a BirdNET taxonomy v0.5 identifier (`BN` followed by one

@@ -328,3 +328,319 @@ fn v301_real_bird_silence_embeddings_and_speech_gate() {
         );
     }
 }
+
+/// Deterministic pseudo-pink noise generator (Voss-McCartney style 1/f filter
+/// driven by an xorshift64 PRNG) at a target RMS amplitude. Used to stress-test
+/// V3.0.1 calibration across distant calls, urban/wind noise floors, and low-SNR
+/// mixtures without external audio dependencies.
+#[allow(
+    clippy::cast_precision_loss,
+    clippy::cast_possible_truncation,
+    reason = "PRNG state and sample length conversions to f64/f32 for synthetic test audio"
+)]
+fn deterministic_pink_noise(len: usize, target_rms: f32, seed: u64) -> Vec<f32> {
+    let mut state = seed.max(1);
+    let mut b0 = 0.0_f64;
+    let mut b1 = 0.0_f64;
+    let mut b2 = 0.0_f64;
+    let mut raw = Vec::with_capacity(len);
+    let mut sum_sq = 0.0_f64;
+    for _ in 0..len {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        let white = ((state as f64) / (u64::MAX as f64)) * 2.0 - 1.0;
+        b0 = 0.99765 * b0 + white * 0.099_046_0;
+        b1 = 0.96300 * b1 + white * 0.296_516_4;
+        b2 = 0.57000 * b2 + white * 1.052_691_3;
+        let sample = b0 + b1 + b2 + white * 0.1848;
+        sum_sq += sample * sample;
+        raw.push(sample);
+    }
+    let rms = (sum_sq / len.max(1) as f64).sqrt().max(1e-12);
+    let gain = f64::from(target_rms) / rms;
+    raw.into_iter()
+        .map(|s| (s * gain).clamp(-1.0, 1.0) as f32)
+        .collect()
+}
+
+fn load_pica_32k_chunks() -> Vec<Vec<f32>> {
+    let audio = decode::decode_file(Path::new(PICA_PICA_WAV)).expect("decode Pica WAV");
+    let samples =
+        resample::resample(&audio.samples, audio.sample_rate, 32_000).expect("resample to 32 kHz");
+    let chunk_len = 96_000usize;
+    (0..samples.len())
+        .step_by(chunk_len)
+        .filter_map(|start| {
+            let end = (start + chunk_len).min(samples.len());
+            if end - start < 48_000 {
+                return None;
+            }
+            let mut win = samples[start..end].to_vec();
+            win.resize(chunk_len, 0.0);
+            Some(win)
+        })
+        .collect()
+}
+
+fn run_calibration_gain_noise_sweep(model: &mut BirdNetModel, pica_chunks: &[Vec<f32>]) {
+    let active_indices = [1usize, 4, 7];
+    let chunk_len = 96_000usize;
+    for (name, gain_db, noise_rms) in [
+        ("clean 0dB", 0.0_f32, 0.0_f32),
+        ("distant -12dB", -12.0, 0.0),
+        ("very-distant -24dB", -24.0, 0.0),
+        ("noisy +10dB-floor", 0.0, 0.01),
+    ] {
+        let gain = 10.0_f32.powf(gain_db / 20.0);
+        let noise = if noise_rms > 0.0 {
+            deterministic_pink_noise(chunk_len, noise_rms, 42)
+        } else {
+            vec![0.0_f32; chunk_len]
+        };
+        let mut tp_scores = Vec::new();
+        let mut fp_at_50 = 0usize;
+        for (idx, chunk) in pica_chunks.iter().enumerate() {
+            let mixed: Vec<f32> = chunk
+                .iter()
+                .zip(&noise)
+                .map(|(&s, &n)| (s * gain + n).clamp(-1.0, 1.0))
+                .collect();
+            let pred = model
+                .predict_chunk(&mixed, "2026-05-15", "06:30:00", 0.0, 3.0, 19)
+                .expect("chunk infers");
+            if active_indices.contains(&idx) {
+                let pica = pred
+                    .detections
+                    .iter()
+                    .find(|d| d.scientific_name == "Pica pica")
+                    .map_or(0.0, |d| d.confidence);
+                tp_scores.push(pica);
+            }
+            fp_at_50 += pred
+                .detections
+                .iter()
+                .filter(|d| d.scientific_name != "Pica pica" && d.confidence >= 0.50)
+                .count();
+        }
+        eprintln!("CAL [{name:18}]: Pica_TP={tp_scores:.3?} | FP@0.50={fp_at_50}");
+        assert_eq!(fp_at_50, 0, "{name} must have zero false positives >= 0.50");
+        if noise_rms == 0.0 {
+            assert!(
+                tp_scores.iter().all(|&s| s > 0.85),
+                "{name} Pica calls must score > 0.85: {tp_scores:?}"
+            );
+        }
+    }
+}
+
+/// Empirical calibration sweep across clean/distant/noisy bird calls, pink
+/// noise floors, and Geomodel V4.0 species counts at candidate `sf_thresh`
+/// cutoffs.
+#[test]
+fn v301_calibration_stress_benchmark() {
+    let Some((model_path, labels_path)) = common::model_paths() else {
+        return;
+    };
+    let labels = LabelSet::load(&labels_path).expect("V3.0.1 CSV labels load");
+    if labels.len() < 11_700 {
+        return;
+    }
+
+    let mut model = BirdNetModel::load(
+        &model_path,
+        labels.clone(),
+        ModelConfig {
+            confidence_threshold: 0.10,
+            sensitivity: 1.0,
+            ..ModelConfig::default()
+        },
+    )
+    .expect("V3.0.1 model loads");
+
+    let pica_chunks = load_pica_32k_chunks();
+    run_calibration_gain_noise_sweep(&mut model, &pica_chunks);
+
+    // Pure background noise floors must produce zero detections >= 0.50.
+    for rms in [0.01_f32, 0.056] {
+        for seed in 1..=3_u64 {
+            let noise = deterministic_pink_noise(96_000, rms, seed * 1009);
+            let pred = model
+                .predict_chunk(&noise, "2026-05-15", "06:30:00", 0.0, 3.0, 19)
+                .expect("noise infers");
+            assert!(
+                pred.detections.iter().all(|d| d.confidence < 0.50),
+                "pink noise (rms={rms}) produced false positive >= 0.50: {:?}",
+                pred.detections
+            );
+        }
+    }
+
+    // Geomodel V4.0 threshold sanity across representative sites at sf_thresh=0.10.
+    if let Some((geo_path, geo_labels_path)) = geomodel_paths() {
+        let geo_labels = LabelSet::load(&geo_labels_path).expect("geo labels");
+        let mut filter = SpeciesFilter::load_with_vocabulary(
+            &geo_path,
+            Some(geo_labels),
+            &labels,
+            &HashMap::new(),
+            SpeciesFilterConfig {
+                sf_thresh: 0.10,
+                ..SpeciesFilterConfig::default()
+            },
+        )
+        .expect("geo loads");
+        for (site, lat, lon) in [
+            ("London w20", 51.51, -0.13),
+            ("Berlin w20", 52.52, 13.40),
+            ("Ithaca NY w20", 42.44, -76.50),
+            ("Tokyo w20", 35.68, 139.69),
+        ] {
+            let scores = filter
+                .occurrence_scores((lat, lon), 20, &labels)
+                .expect("geo scores")
+                .expect("geo active");
+            let c10 = scores.iter().filter(|s| s.probability >= 0.10).count();
+            eprintln!("GEO [{site:14}]: pass@0.10={c10}");
+            assert!(
+                (80..=400).contains(&c10),
+                "{site} expected 80..=400 seasonal species at sf_thresh=0.10, got {c10}"
+            );
+        }
+    }
+}
+
+fn check_geomodel_int8_parity(
+    labels: &LabelSet,
+    int8_path: &Path,
+    fp16_path: &Path,
+    geo_labels_path: &Path,
+) {
+    let geo_labels = LabelSet::load(geo_labels_path).expect("geo labels");
+    let mut f_int8 = SpeciesFilter::load_with_vocabulary(
+        int8_path,
+        Some(geo_labels.clone()),
+        labels,
+        &HashMap::new(),
+        SpeciesFilterConfig {
+            sf_thresh: 0.10,
+            ..SpeciesFilterConfig::default()
+        },
+    )
+    .expect("INT8 geomodel loads");
+    let s_int8 = f_int8
+        .occurrence_scores((51.5, -0.1), 20, labels)
+        .expect("INT8 London")
+        .expect("INT8 active");
+
+    let mut f_fp16 = SpeciesFilter::load_with_vocabulary(
+        fp16_path,
+        Some(geo_labels),
+        labels,
+        &HashMap::new(),
+        SpeciesFilterConfig {
+            sf_thresh: 0.10,
+            ..SpeciesFilterConfig::default()
+        },
+    )
+    .expect("FP16 geomodel loads");
+    let s_fp16 = f_fp16
+        .occurrence_scores((51.5, -0.1), 20, labels)
+        .expect("FP16 London")
+        .expect("FP16 active");
+
+    let max_diff = s_int8
+        .iter()
+        .zip(&s_fp16)
+        .map(|(a, b)| (a.probability - b.probability).abs())
+        .fold(0.0_f32, f32::max);
+    eprintln!("GEOMODEL INT8 vs FP16 (London w20): max_abs_diff={max_diff:.4}");
+    assert!(
+        max_diff < 0.05,
+        "INT8 geomodel diverged too far from FP16: max_abs_diff={max_diff}"
+    );
+}
+
+/// Empirical gate for `birdnet-v3-pruned` (`BirdNET+_V3.0_Global_12K_FP16_pruned.onnx`)
+/// and `BirdNET+_Geomodel_V4.0_Global_17K_INT8.onnx` for 1 GB Raspberry Pi boards.
+#[test]
+fn v301_pruned_and_geomodel_int8_empirical_gate() {
+    let Ok(pruned_path) = std::env::var("BIRDNET_TEST_PRUNED_MODEL") else {
+        return;
+    };
+    let Some((_, labels_path)) = common::model_paths() else {
+        return;
+    };
+    let pruned_path = PathBuf::from(pruned_path);
+    if !pruned_path.is_file() {
+        return;
+    }
+
+    let labels = LabelSet::load(&labels_path).expect("V3.0.1 CSV labels load");
+    let mut pruned = BirdNetModel::load(
+        &pruned_path,
+        labels.clone(),
+        ModelConfig {
+            confidence_threshold: 0.15,
+            sensitivity: 1.0,
+            ..ModelConfig::default()
+        },
+    )
+    .expect("pruned V3.0.1 loads");
+    assert_eq!(pruned.output_dimension(), Some(11_725));
+
+    // Digital silence: zero NaNs and bounded below 0.35 (empirically ~0.253).
+    let silence = vec![0.0_f32; 96_000];
+    let silent_out = pruned
+        .predict_chunk(&silence, "2026-05-15", "06:00:00", 0.0, 3.0, 19)
+        .expect("pruned silence");
+    assert_eq!(pruned.last_non_finite_scores(), 0);
+    let silence_max = silent_out
+        .detections
+        .iter()
+        .map(|d| d.confidence)
+        .fold(0.0_f32, f32::max);
+    assert!(
+        silence_max < 0.35,
+        "pruned silence max {silence_max} exceeded expected ~0.25 bound"
+    );
+
+    let emb = pruned.embed(&silence).expect("pruned embeddings");
+    assert_eq!(emb.len(), 1280);
+    assert!(emb.iter().all(|v| v.is_finite()));
+
+    let mut pica_scores = Vec::new();
+    for chunk in load_pica_32k_chunks() {
+        let pred = pruned
+            .predict_chunk(&chunk, "2026-05-15", "06:30:00", 0.0, 3.0, 19)
+            .expect("pruned Pica chunk");
+        for d in pred.detections {
+            if d.scientific_name == "Pica pica" {
+                pica_scores.push(d.confidence);
+            } else {
+                assert!(
+                    d.confidence < 0.50,
+                    "pruned produced false positive >= 0.50: {d:?}"
+                );
+            }
+        }
+    }
+    assert!(
+        pica_scores.len() >= 3,
+        "pruned must detect >= 3 Pica chunks"
+    );
+    assert!(
+        pica_scores.iter().copied().fold(0.0_f32, f32::max) > 0.70,
+        "pruned Pica peak must exceed 0.70"
+    );
+
+    if let (Ok(int8_path), Some((fp16_path, geo_labels_path))) = (
+        std::env::var("BIRDNET_TEST_GEOMODEL_INT8"),
+        geomodel_paths(),
+    ) {
+        let int8_path = PathBuf::from(int8_path);
+        if int8_path.is_file() {
+            check_geomodel_int8_parity(&labels, &int8_path, &fp16_path, &geo_labels_path);
+        }
+    }
+}

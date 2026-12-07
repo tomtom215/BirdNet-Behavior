@@ -64,11 +64,22 @@ impl std::error::Error for InferenceError {}
 /// Configuration for the `BirdNET` model.
 #[derive(Debug, Clone)]
 pub struct ModelConfig {
-    /// BirdNET's `SENSITIVITY` (0.5–1.5), applied to logit-output (V2.4) models
-    /// as a sigmoid slope of `clamp(2 − sensitivity, 0.5, 1.5)` (see
-    /// [`logit_slope`]); a higher value is a *lower* slope. Ignored by models
-    /// that already emit probabilities.
+    /// BirdNET's `SENSITIVITY` (0.5–1.5).
+    ///
+    /// * On logit-output models (`OutputScale::Logit`, BirdNET V2.4): applied
+    ///   as a sigmoid slope of `clamp(2 − sensitivity, 0.5, 1.5)` (BirdNET-Pi
+    ///   mapping; see [`logit_slope`], default `1.25`).
+    /// * On probability-output models (`OutputScale::Probability`, BirdNET+
+    ///   V3.0 / V3.0.1): default `1.0` leaves calibrated scores untouched
+    ///   (exact identity); any other value recovers the pre-sigmoid logit and
+    ///   shifts it by `(sensitivity − 1.0) × 10.0` clipped to `±15.0` before
+    ///   re-applying sigmoid, matching upstream `birdnet-team/birdnet`.
     pub sensitivity: f32,
+    /// Whether `sensitivity` was explicitly configured by the operator (via
+    /// `SENSITIVITY` in `birdnet.conf`, DB settings, or CLI/env). When `false`,
+    /// probability-output models normalise an unset default to `1.0` (exact
+    /// identity) so BirdNET-Pi's `1.25` default never warps V3.0 scores.
+    pub sensitivity_explicit: bool,
     /// Minimum confidence to include in results.
     pub confidence_threshold: f32,
     /// Maximum number of detections per chunk.
@@ -86,6 +97,7 @@ impl Default for ModelConfig {
     fn default() -> Self {
         Self {
             sensitivity: 1.0,
+            sensitivity_explicit: false,
             // Deliberately the same constant the daemon enforces and the admin
             // form advertises. This used to be a hard-coded 0.25 — a third
             // value contradicting both — so any construction that spread
@@ -299,9 +311,14 @@ impl BirdNetModel {
         let input_shape = extract_input_shape(&session)?;
 
         let output_scale = resolve_output_scale(&input_shape, config.output_scale)?;
+        let mut config = config;
+        if !config.sensitivity_explicit && output_scale == OutputScale::Probability {
+            config.sensitivity = crate::config::DEFAULT_V3_SENSITIVITY;
+        }
         tracing::info!(
             input_shape = ?input_shape,
             output_scale = output_scale.as_str(),
+            sensitivity = config.sensitivity,
             "model loaded successfully"
         );
 
@@ -346,6 +363,10 @@ impl BirdNetModel {
 
         let input_shape = extract_input_shape(&session)?;
         let output_scale = resolve_output_scale(&input_shape, config.output_scale)?;
+        let mut config = config;
+        if !config.sensitivity_explicit && output_scale == OutputScale::Probability {
+            config.sensitivity = crate::config::DEFAULT_V3_SENSITIVITY;
+        }
 
         let human_indices = human_indices(&labels);
         let class_index = class_index(&labels);
@@ -1451,12 +1472,15 @@ const fn expected_input_length(input_shape: &[usize]) -> Option<usize> {
 /// output, branching on whether the model already emits calibrated
 /// probabilities.
 ///
-/// * `is_probability == true` (V3.0): clamp to `[0, 1]` so adversarial or
-///   numerically-noisy values can't escape the valid range, but otherwise
-///   pass through. The sensitivity parameter is **deliberately ignored**
-///   here because it is semantically a *pre-sigmoid* scale factor — applying
-///   it to an already-calibrated probability is meaningless and was the
-///   cause of the 52 % → 93 % Magpie fix in this session.
+/// * `is_probability == true` (BirdNET+ V3.0 / V3.0.1): clamp to `[0, 1]`.
+///   At the default `sensitivity == 1.0`, returns the clamped probability
+///   verbatim (exact pass-through identity, zero rounding drift). When
+///   `sensitivity != 1.0`, applies upstream `birdnet-team/birdnet`'s exact
+///   in-graph-sigmoid sensitivity transform (`flat_logit_fast` +
+///   `flat_sigmoid_logaddexp_fast`):
+///   `logit = ln(p) − ln(1 − p)`, `shifted = clamp(logit + (sensitivity − 1.0) × 10.0, −15.0, 15.0)`,
+///   `p' = sigmoid(shifted)`. Values above `1.0` shift scores upward (more
+///   detections); values below `1.0` shift scores downward (fewer detections).
 ///
 /// * `is_probability == false` (V2.4): apply `sigmoid(slope * raw)` with
 ///   `slope = logit_slope(sensitivity)`, which is `clamp(2 − sensitivity, 0.5, 1.5)`.
@@ -1489,7 +1513,19 @@ pub fn compute_confidence(raw: f32, sensitivity: f32, is_probability: bool) -> f
         return 0.0;
     }
     if is_probability {
-        raw.clamp(0.0, 1.0)
+        let p = raw.clamp(0.0, 1.0);
+        if !sensitivity.is_finite() || (sensitivity - 1.0).abs() < f32::EPSILON {
+            p
+        } else {
+            // Upstream `birdnet-team/birdnet` (`birdnet/utils/dsp.py`):
+            // `flat_logit_fast`: `log(p) - log1p(-p)` maps 0.0 -> -inf and
+            // 1.0 -> +inf; `flat_sigmoid_logaddexp_fast` then adds
+            // `(sensitivity - 1.0) * 10.0` and clips to [-15.0, 15.0].
+            let logit = p.ln() - (-p).ln_1p();
+            let bias = (sensitivity - 1.0) * 10.0;
+            let shifted = (logit + bias).clamp(-15.0, 15.0);
+            sigmoid(shifted)
+        }
     } else {
         sigmoid(logit_slope(sensitivity) * raw)
     }
@@ -2838,13 +2874,38 @@ mod tests {
     // before the fix. Each test pins one cell in the decision matrix.
 
     #[test]
-    fn compute_confidence_v30_probabilities_pass_through() {
-        // sensitivity is deliberately ignored on the probability path.
-        let raw = 0.9247_f32;
-        let with_sensitivity_1 = compute_confidence(raw, 1.0, true);
-        let with_sensitivity_2 = compute_confidence(raw, 2.0, true);
-        assert!((with_sensitivity_1 - raw).abs() < 1e-6);
-        assert!((with_sensitivity_2 - raw).abs() < 1e-6);
+    fn compute_confidence_v30_probabilities_pass_through_at_default_sensitivity() {
+        // At default sensitivity 1.0, calibrated V3.0 probabilities pass
+        // through verbatim (exact bit-for-bit identity).
+        for raw in [0.0_f32, 0.001, 0.25, 0.5, 0.9247, 1.0] {
+            let out = compute_confidence(raw, 1.0, true);
+            assert_eq!(out.to_bits(), raw.to_bits(), "identity at 1.0 for {raw}");
+        }
+    }
+
+    #[test]
+    fn compute_confidence_v30_sensitivity_matches_upstream_birdnet_logit_shift() {
+        // Upstream `birdnet-team/birdnet` (`flat_logit_fast` +
+        // `flat_sigmoid_logaddexp_fast`): higher sensitivity shifts logits UP
+        // (more detections); lower sensitivity shifts logits DOWN (fewer).
+        let p = 0.5_f32;
+        let lower = compute_confidence(p, 0.75, true);
+        let base = compute_confidence(p, 1.0, true);
+        let higher = compute_confidence(p, 1.25, true);
+        assert!(
+            lower < base && base < higher,
+            "monotonic in sensitivity: lower={lower}, base={base}, higher={higher}"
+        );
+        // logit(0.5) = 0; at sens=1.25 bias = +2.5 -> sigmoid(2.5) = 0.9241418
+        assert!((higher - sigmoid(2.5)).abs() < 1e-6, "got {higher}");
+        // at sens=0.75 bias = -2.5 -> sigmoid(-2.5) = 0.0758582
+        assert!((lower - sigmoid(-2.5)).abs() < 1e-6, "got {lower}");
+
+        // Saturated endpoints 0.0 and 1.0 must stay finite (clipped at +-15).
+        let zero_hi = compute_confidence(0.0, 1.25, true);
+        let one_lo = compute_confidence(1.0, 0.75, true);
+        assert!(zero_hi.is_finite() && zero_hi < 1e-5, "got {zero_hi}");
+        assert!(one_lo.is_finite() && one_lo > 0.99999, "got {one_lo}");
     }
 
     #[test]

@@ -1,13 +1,14 @@
-# Publish a shared model release: the BirdNET+ V3.0 preview's (the default
-# input) or BirdNET V2.4's (`classifier: birdnet-v24`, the second job below).
+# Publish a shared model release: BirdNET+ V3.0.1 + Geomodel V4.0 (the default
+# input), BirdNET V2.4 (`classifier: birdnet-v24`), or Perch v2 (`classifier: perch-v2`).
 #
-# V3.0: this workflow mirrors the ~541 MB BirdNET+ V3.0 model + labels from Zenodo
-# (the upstream source) into a **stable, arch-independent GitHub release** that
-# every app release's install.sh / Docker entrypoint pulls from. It is run
-# **once per model version** (manually, via the "Run workflow" button), not on
-# every app release — the model is identical across app versions, so re-uploading
-# 541 MB per patch would be pure waste. Re-run it only if the model file or its
-# pinned checksums in the model catalogue change.
+# V3.0.1: this workflow mirrors the BirdNET+ V3.0.1 Global 12K FP16 (~174 MB),
+# pruned FP16 (~72 MB), labels CSV (~8 MB), Geomodel V4.0 FP16 (~19 MB),
+# Geomodel V4.0 INT8 (~9.9 MB), Geomodel V4.0 labels, and upstream Apache-2.0
+# license + acceptable-use notices from Zenodo (`24362980`) and
+# `birdnet-team/geomodel` (`v4.0`) into a **stable, arch-independent GitHub
+# release** (`models-v3.0.1`) that every app release's install.sh / Docker
+# entrypoint pulls from. It is run **once per model version** (manually, via
+# the "Run workflow" button), not on every app release.
 #
 # V2.4: mirrors the BirdNET V2.4 model and its range filter v2 from their pinned
 # upstream URLs into `models-v2.4`, verifying sha256 AND size against the Rust
@@ -30,10 +31,10 @@
 #     attestation over the model + labels, so consumers can verify both.
 #
 # Why a separate release (not an asset on each vX.Y.Z release): the model is
-# arch- and app-version-independent. One stable `models-v3.0-preview3` release
-# is uploaded once and referenced by all app releases (installer falls back to
-# Zenodo for older app releases whose line predates this release). GitHub caps a
-# single asset at 2 GB; 541 MB is comfortably under it.
+# arch- and app-version-independent. One stable `models-v3.0.1` release is
+# uploaded once and referenced by all app releases (the binary falls back to
+# Zenodo / upstream GitHub if mirror assets are absent). GitHub caps a single
+# asset at 2 GB; every file here is well under 200 MB.
 #
 # See RELEASING.md → "The shared model release" for the runbook.
 
@@ -89,12 +90,9 @@ jobs:
           field() { bash installer/catalogue-field.sh "$1" "$2"; }
 
           # The catalogue (crates/birdnet-integrations/src/model_catalog.rs) is
-          # the one place the digests, origins and names of the BirdNET+ V3.0
-          # preview live; the installer carries none of them. Read them here so
-          # this workflow and the binary can never disagree about what "the
-          # model" is. The release holds each file under its publisher's name
-          # (the catalogue's legacy_*_name), which is what the binary's first
-          # origin (mirror_urls) asks this release for.
+          # the one place the digests, origins and names of BirdNET+ V3.0.1 and
+          # Geomodel V4.0 live; the installer carries none of them. Read them
+          # here so this workflow and the binary can never disagree.
           zenodo_url=$(field birdnet-v3 model_url)
           mirror_url=$(field birdnet-v3 mirror_urls)
           model_file=$(field birdnet-v3 legacy_model_name)
@@ -102,7 +100,14 @@ jobs:
           model_sha=$(field birdnet-v3 model_sha256)
           labels_sha=$(field birdnet-v3 labels_sha256)
           record=$(grep -oP 'zenodo\.org/api/records/\K[0-9]+' <<<"$zenodo_url" || true)
+          # While mirror_urls is staged empty before the first publish, default
+          # the target tag to models-v3.0.1. Once mirror_urls is populated in
+          # model_catalog.rs, the dispatch tag must match it exactly.
           cfg_tag=$(grep -oP '/releases/download/\K[^/]+' <<<"$mirror_url" || true)
+          cfg_tag="${cfg_tag:-models-v3.0.1}"
+
+          pruned_file=$(field birdnet-v3-pruned legacy_model_name)
+          pruned_sha=$(field birdnet-v3-pruned model_sha256)
 
           # The geomodel (species occurrence filter) is mirrored into the same
           # release: it pairs with this classifier, and a station that fetched
@@ -115,10 +120,15 @@ jobs:
           geo_labels=$(field birdnet-v3-geomodel legacy_labels_name)
           geo_sha=$(field birdnet-v3-geomodel model_sha256)
           geo_labels_sha=$(field birdnet-v3-geomodel labels_sha256)
+          geo_int8_file=$(field birdnet-v3-geomodel-int8 legacy_model_name)
+          geo_int8_sha=$(field birdnet-v3-geomodel-int8 model_sha256)
           geo_tag=$(grep -oP '/releases/download/\K[^/]+' <<<"$geo_mirror" || true)
+          geo_tag="${geo_tag:-$cfg_tag}"
 
           for v in record model_file labels_file model_sha labels_sha cfg_tag \
-                   geo_ver geo_file geo_labels geo_sha geo_labels_sha geo_tag; do
+                   pruned_file pruned_sha \
+                   geo_ver geo_file geo_labels geo_sha geo_labels_sha \
+                   geo_int8_file geo_int8_sha geo_tag; do
             if [[ -z "${!v}" || "${!v}" == NONE ]]; then
               echo "::error::Could not read '$v' from the catalogue"
               exit 1
@@ -141,51 +151,69 @@ jobs:
           {
             echo "record=$record"
             echo "model_file=$model_file"
+            echo "pruned_file=$pruned_file"
             echo "labels_file=$labels_file"
             echo "model_sha=$model_sha"
+            echo "pruned_sha=$pruned_sha"
             echo "labels_sha=$labels_sha"
             echo "tag=$cfg_tag"
             echo "geo_ver=$geo_ver"
             echo "geo_file=$geo_file"
+            echo "geo_int8_file=$geo_int8_file"
             echo "geo_labels=$geo_labels"
             echo "geo_sha=$geo_sha"
+            echo "geo_int8_sha=$geo_int8_sha"
             echo "geo_labels_sha=$geo_labels_sha"
           } >> "$GITHUB_OUTPUT"
 
           echo "::group::Model metadata"
           echo "tag=$cfg_tag  record=$record"
           echo "model=$model_file ($model_sha)"
+          echo "pruned=$pruned_file ($pruned_sha)"
           echo "labels=$labels_file ($labels_sha)"
           echo "geomodel=$geo_file ($geo_sha) from birdnet-team/geomodel $geo_ver"
+          echo "geomodel_int8=$geo_int8_file ($geo_int8_sha)"
           echo "geomodel labels=$geo_labels ($geo_labels_sha)"
           echo "::endgroup::"
 
-      - name: Download model + labels from Zenodo
+      - name: Download model + labels + licenses from Zenodo
         shell: bash
         env:
           RECORD: ${{ steps.cfg.outputs.record }}
           MODEL_FILE: ${{ steps.cfg.outputs.model_file }}
+          PRUNED_FILE: ${{ steps.cfg.outputs.pruned_file }}
           LABELS_FILE: ${{ steps.cfg.outputs.labels_file }}
         run: |
           set -euo pipefail
           mkdir -p dist
           base="https://zenodo.org/api/records/${RECORD}/files"
 
-          echo "Fetching ${MODEL_FILE} (~541 MB)…"
+          echo "Fetching ${MODEL_FILE} (~174 MB)…"
           curl -fSL --retry 5 --retry-delay 5 --retry-all-errors \
             -o "dist/${MODEL_FILE}" "${base}/${MODEL_FILE}/content"
 
-          echo "Fetching ${LABELS_FILE}…"
+          echo "Fetching ${PRUNED_FILE} (~72 MB)…"
+          curl -fSL --retry 5 --retry-delay 5 --retry-all-errors \
+            -o "dist/${PRUNED_FILE}" "${base}/${PRUNED_FILE}/content"
+
+          echo "Fetching ${LABELS_FILE} (~8 MB)…"
           curl -fSL --retry 5 --retry-delay 5 --retry-all-errors \
             -o "dist/${LABELS_FILE}" "${base}/${LABELS_FILE}/content"
 
+          echo "Fetching upstream Apache-2.0 license and acceptable-use notices…"
+          curl -fSL --retry 5 --retry-delay 5 --retry-all-errors \
+            -o "dist/MODEL_LICENSE.txt" "${base}/MODEL_LICENSE.txt/content"
+          curl -fSL --retry 5 --retry-delay 5 --retry-all-errors \
+            -o "dist/ACCEPTABLE_USE.txt" "${base}/ACCEPTABLE_USE.txt/content"
+
           ls -lh dist/
 
-      - name: Download the geomodel from birdnet-team/geomodel
+      - name: Download the geomodel + license from birdnet-team/geomodel
         shell: bash
         env:
           GEO_VER: ${{ steps.cfg.outputs.geo_ver }}
           GEO_FILE: ${{ steps.cfg.outputs.geo_file }}
+          GEO_INT8_FILE: ${{ steps.cfg.outputs.geo_int8_file }}
           GEO_LABELS: ${{ steps.cfg.outputs.geo_labels }}
         run: |
           set -euo pipefail
@@ -194,38 +222,52 @@ jobs:
           # The '+' in these filenames is a literal path character, not an
           # encoded space; curl sends it as-is and GitHub serves it. Verified
           # against the live release.
-          echo "Fetching ${GEO_FILE} (~14 MB)…"
+          echo "Fetching ${GEO_FILE} (~19 MB)…"
           curl -fSL --retry 5 --retry-delay 5 --retry-all-errors \
             -o "dist/${GEO_FILE}" "${base}/${GEO_FILE}"
+
+          echo "Fetching ${GEO_INT8_FILE} (~9.9 MB)…"
+          curl -fSL --retry 5 --retry-delay 5 --retry-all-errors \
+            -o "dist/${GEO_INT8_FILE}" "${base}/${GEO_INT8_FILE}"
 
           echo "Fetching ${GEO_LABELS}…"
           curl -fSL --retry 5 --retry-delay 5 --retry-all-errors \
             -o "dist/${GEO_LABELS}" "${base}/${GEO_LABELS}"
 
+          echo "Fetching geomodel license notices…"
+          curl -fSL --retry 5 --retry-delay 5 --retry-all-errors \
+            -o "dist/LICENSE-MODELS.md" "${base}/LICENSE-MODELS.md"
+          curl -fSL --retry 5 --retry-delay 5 --retry-all-errors \
+            -o "dist/ACCEPTABLE_USE.md" "${base}/ACCEPTABLE_USE.md"
+
           ls -lh dist/
 
-      - name: Verify Zenodo bytes against the pinned checksums
+      - name: Verify upstream bytes against the pinned checksums
         shell: bash
         env:
           MODEL_FILE: ${{ steps.cfg.outputs.model_file }}
+          PRUNED_FILE: ${{ steps.cfg.outputs.pruned_file }}
           LABELS_FILE: ${{ steps.cfg.outputs.labels_file }}
           MODEL_SHA: ${{ steps.cfg.outputs.model_sha }}
+          PRUNED_SHA: ${{ steps.cfg.outputs.pruned_sha }}
           LABELS_SHA: ${{ steps.cfg.outputs.labels_sha }}
           GEO_FILE: ${{ steps.cfg.outputs.geo_file }}
+          GEO_INT8_FILE: ${{ steps.cfg.outputs.geo_int8_file }}
           GEO_LABELS: ${{ steps.cfg.outputs.geo_labels }}
           GEO_SHA: ${{ steps.cfg.outputs.geo_sha }}
+          GEO_INT8_SHA: ${{ steps.cfg.outputs.geo_int8_sha }}
           GEO_LABELS_SHA: ${{ steps.cfg.outputs.geo_labels_sha }}
         run: |
           set -euo pipefail
           cd dist
-          # If these fail, Zenodo's content no longer matches the hashes pinned
-          # in the installer — either the upstream file changed (bump the pins +
-          # the release tag) or the download was corrupted. Either way, do not
-          # publish a mismatched asset.
-          echo "${MODEL_SHA}  ${MODEL_FILE}"   | sha256sum -c -
-          echo "${LABELS_SHA}  ${LABELS_FILE}" | sha256sum -c -
-          echo "${GEO_SHA}  ${GEO_FILE}"          | sha256sum -c -
-          echo "${GEO_LABELS_SHA}  ${GEO_LABELS}" | sha256sum -c -
+          # If these fail, upstream content no longer matches the hashes pinned
+          # in model_catalog.rs — do not publish a mismatched asset.
+          echo "${MODEL_SHA}  ${MODEL_FILE}"        | sha256sum -c -
+          echo "${PRUNED_SHA}  ${PRUNED_FILE}"      | sha256sum -c -
+          echo "${LABELS_SHA}  ${LABELS_FILE}"      | sha256sum -c -
+          echo "${GEO_SHA}  ${GEO_FILE}"            | sha256sum -c -
+          echo "${GEO_INT8_SHA}  ${GEO_INT8_FILE}"  | sha256sum -c -
+          echo "${GEO_LABELS_SHA}  ${GEO_LABELS}"   | sha256sum -c -
           echo "Checksums match the pinned values in the model catalogue."
 
       - name: Generate SHA256SUMS
@@ -233,71 +275,78 @@ jobs:
         working-directory: dist
         env:
           MODEL_FILE: ${{ steps.cfg.outputs.model_file }}
+          PRUNED_FILE: ${{ steps.cfg.outputs.pruned_file }}
           LABELS_FILE: ${{ steps.cfg.outputs.labels_file }}
           GEO_FILE: ${{ steps.cfg.outputs.geo_file }}
+          GEO_INT8_FILE: ${{ steps.cfg.outputs.geo_int8_file }}
           GEO_LABELS: ${{ steps.cfg.outputs.geo_labels }}
         run: |
           set -euo pipefail
-          sha256sum "${MODEL_FILE}" "${LABELS_FILE}" "${GEO_FILE}" "${GEO_LABELS}" | tee SHA256SUMS
+          sha256sum "${MODEL_FILE}" "${PRUNED_FILE}" "${LABELS_FILE}" \
+            "${GEO_FILE}" "${GEO_INT8_FILE}" "${GEO_LABELS}" \
+            MODEL_LICENSE.txt ACCEPTABLE_USE.txt LICENSE-MODELS.md ACCEPTABLE_USE.md \
+            | tee SHA256SUMS
 
       - name: Attest build provenance (SLSA)
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
           subject-path: |
             dist/${{ steps.cfg.outputs.model_file }}
+            dist/${{ steps.cfg.outputs.pruned_file }}
             dist/${{ steps.cfg.outputs.labels_file }}
             dist/${{ steps.cfg.outputs.geo_file }}
+            dist/${{ steps.cfg.outputs.geo_int8_file }}
             dist/${{ steps.cfg.outputs.geo_labels }}
 
       - name: Create or update the model release
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ steps.cfg.outputs.tag }}
+          RECORD: ${{ steps.cfg.outputs.record }}
           MODEL_FILE: ${{ steps.cfg.outputs.model_file }}
+          PRUNED_FILE: ${{ steps.cfg.outputs.pruned_file }}
           LABELS_FILE: ${{ steps.cfg.outputs.labels_file }}
           MODEL_SHA: ${{ steps.cfg.outputs.model_sha }}
+          PRUNED_SHA: ${{ steps.cfg.outputs.pruned_sha }}
           LABELS_SHA: ${{ steps.cfg.outputs.labels_sha }}
           GEO_VER: ${{ steps.cfg.outputs.geo_ver }}
           GEO_FILE: ${{ steps.cfg.outputs.geo_file }}
+          GEO_INT8_FILE: ${{ steps.cfg.outputs.geo_int8_file }}
           GEO_LABELS: ${{ steps.cfg.outputs.geo_labels }}
           GEO_SHA: ${{ steps.cfg.outputs.geo_sha }}
+          GEO_INT8_SHA: ${{ steps.cfg.outputs.geo_int8_sha }}
           GEO_LABELS_SHA: ${{ steps.cfg.outputs.geo_labels_sha }}
         shell: bash
         run: |
           set -euo pipefail
-          TITLE="BirdNET+ V3.0 model assets (developer preview 3)"
+          TITLE="BirdNET+ V3.0.1 Global 12K + Geomodel V4.0 model assets"
 
           # Release body. This is a *data* release shared by every app release —
           # mark it non-latest so it never shadows the app release's "Latest"
           # badge.
           {
-            echo "Shared, arch-independent BirdNET+ V3.0 (developer preview 3) model"
-            echo "assets, mirrored from the upstream Zenodo record"
-            echo "(<https://doi.org/10.5281/zenodo.18247420>) so that \`install.sh\` and"
-            echo "the Docker entrypoint fetch the binary **and** the model from the same"
-            echo "host (GitHub). Every app release references this one release; it is not"
-            echo "re-uploaded per app version."
+            echo "Shared, arch-independent BirdNET+ V3.0.1 Global 12K (FP16 and low-RAM"
+            echo "pruned FP16) and BirdNET+ Geomodel V4.0 Global 17K (FP16 and INT8)"
+            echo "model assets, mirrored byte-for-byte from Zenodo"
+            echo "(<https://doi.org/10.5281/zenodo.${RECORD}>) and"
+            echo "<https://github.com/birdnet-team/geomodel/releases/tag/${GEO_VER}>"
+            echo "so that \`install.sh\` and the Docker entrypoint fetch the binary and"
+            echo "models from the same host (GitHub)."
             echo ""
-            echo "The model is the FP32 ONNX BirdNET-Pi also uses (~541 MB), and works on"
-            echo "every platform. \`birdnet-behavior --install-model\` holds each file to the"
-            echo "sha256 below before accepting it, and falls back to Zenodo if these assets"
-            echo "are absent."
+            echo "\`birdnet-behavior --install-model\` verifies each file against the"
+            echo "sha256 below before accepting it, and falls back to Zenodo / upstream"
+            echo "GitHub if these assets are absent."
             echo ""
             echo "### Files"
             echo ""
             echo "| File | sha256 |"
             echo "|------|--------|"
             echo "| \`${MODEL_FILE}\` | \`${MODEL_SHA}\` |"
+            echo "| \`${PRUNED_FILE}\` | \`${PRUNED_SHA}\` |"
             echo "| \`${LABELS_FILE}\` | \`${LABELS_SHA}\` |"
             echo "| \`${GEO_FILE}\` | \`${GEO_SHA}\` |"
+            echo "| \`${GEO_INT8_FILE}\` | \`${GEO_INT8_SHA}\` |"
             echo "| \`${GEO_LABELS}\` | \`${GEO_LABELS_SHA}\` |"
-            echo ""
-            echo "The last two are the **BirdNET geomodel** (species occurrence"
-            echo "filter), mirrored from"
-            echo "<https://github.com/birdnet-team/geomodel/releases/tag/${GEO_VER}>."
-            echo "It is what stops a station reporting birds that do not occur"
-            echo "near it, and it is optional: the installer and the container"
-            echo "warn and carry on when it cannot be fetched."
             echo ""
             echo "### Verify"
             echo ""
@@ -308,17 +357,31 @@ jobs:
             echo ""
             echo "### License"
             echo ""
-            echo "The BirdNET+ V3.0 developer-preview model and labels are © their"
-            echo "authors (Lasseck, Eibl, Klinck, Kahl) and licensed **CC-BY-SA-4.0**;"
-            echo "this release only mirrors them. See the upstream record's"
-            echo "\`TERMS_OF_USE.txt\` and <https://github.com/birdnet-team/birdnet-V3.0-dev>."
+            echo "BirdNET+ V3.0.1 Global 12K model weights and labels are © their"
+            echo "authors (Lasseck, Eibl, Klinck, Kahl; K. Lisa Yang Center for"
+            echo "Conservation Bioacoustics) and licensed **Apache-2.0**; see"
+            echo "\`MODEL_LICENSE.txt\` and \`ACCEPTABLE_USE.txt\` (non-binding guidance)"
+            echo "attached to this release."
             echo ""
-            echo "The geomodel weights are © Stefan Kahl / K. Lisa Yang Center for"
-            echo "Conservation Bioacoustics and licensed **CC-BY-SA-4.0**, with"
-            echo "prohibited uses covering poaching and military applications; this"
-            echo "release only mirrors them. See \`MODEL_LICENSE.txt\` in the upstream"
-            echo "release and <https://github.com/birdnet-team/geomodel>."
+            echo "BirdNET+ Geomodel V4.0 weights and labels are © Stefan Kahl / K. Lisa"
+            echo "Yang Center for Conservation Bioacoustics and licensed **Apache-2.0**;"
+            echo "see \`LICENSE-MODELS.md\` and \`ACCEPTABLE_USE.md\` attached to this"
+            echo "release."
           } > release_body.md
+
+          ASSETS=(
+            "dist/${MODEL_FILE}"
+            "dist/${PRUNED_FILE}"
+            "dist/${LABELS_FILE}"
+            "dist/${GEO_FILE}"
+            "dist/${GEO_INT8_FILE}"
+            "dist/${GEO_LABELS}"
+            dist/MODEL_LICENSE.txt
+            dist/ACCEPTABLE_USE.txt
+            dist/LICENSE-MODELS.md
+            dist/ACCEPTABLE_USE.md
+            dist/SHA256SUMS
+          )
 
           if gh release view "$TAG" >/dev/null 2>&1; then
             echo "::warning::Release ${TAG} already exists — updating in place."
@@ -326,22 +389,13 @@ jobs:
               --title "$TITLE" \
               --notes-file release_body.md \
               --latest=false
-            gh release upload "$TAG" --clobber \
-              "dist/${MODEL_FILE}" \
-              "dist/${LABELS_FILE}" \
-              "dist/${GEO_FILE}" \
-              "dist/${GEO_LABELS}" \
-              dist/SHA256SUMS
+            gh release upload "$TAG" --clobber "${ASSETS[@]}"
           else
             gh release create "$TAG" \
               --title "$TITLE" \
               --notes-file release_body.md \
               --latest=false \
-              "dist/${MODEL_FILE}" \
-              "dist/${LABELS_FILE}" \
-              "dist/${GEO_FILE}" \
-              "dist/${GEO_LABELS}" \
-              dist/SHA256SUMS
+              "${ASSETS[@]}"
           fi
 
           echo "::notice::Published model release ${TAG}"

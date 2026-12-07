@@ -244,10 +244,27 @@ pub(super) fn build_pipeline_config(watch_dir: PathBuf, chunk_overlap_secs: f32)
 ///
 /// Pins `sensitivity` and `confidence_threshold` from CLI/config; every
 /// other knob (`top_n`, `num_threads`) comes from the model's defaults.
+#[cfg(test)]
 #[must_use]
 pub(super) fn build_model_config(sensitivity: f32, confidence_threshold: f32) -> ModelConfig {
+    build_model_config_with_explicit(sensitivity, true, confidence_threshold)
+}
+
+/// Build the [`ModelConfig`] used by ML inference, recording whether
+/// `sensitivity` was explicitly configured by the operator.
+///
+/// When `sensitivity_explicit` is `false`, probability-output models (BirdNET+
+/// V3.0 / V3.0.1) normalise to `1.0` (exact pass-through identity) at load
+/// time rather than applying BirdNET-Pi's `1.25` logit-slope default.
+#[must_use]
+pub(super) fn build_model_config_with_explicit(
+    sensitivity: f32,
+    sensitivity_explicit: bool,
+    confidence_threshold: f32,
+) -> ModelConfig {
     ModelConfig {
         sensitivity,
+        sensitivity_explicit,
         confidence_threshold,
         ..ModelConfig::default()
     }
@@ -416,22 +433,84 @@ pub fn clip_format(cli: &Cli, config: Option<&birdnet_core::config::Config>) -> 
 ///
 /// Extracted from `start_detection_daemon` so the precedence rule and the
 /// default are observable in a unit test rather than only through a live run.
+#[cfg(test)]
 #[must_use]
 pub fn resolve_confidence(config: Option<&birdnet_core::config::Config>) -> f32 {
+    resolve_confidence_for_model(config, false)
+}
+
+/// Resolve the minimum-confidence threshold for a station whose primary labels
+/// are (`is_v301 == true`) or are not (`false`) BirdNET+ V3.0.1.
+///
+/// Any explicit `CONFIDENCE` in `config` (including overlaid admin DB
+/// settings) always wins; when unset, V3.0.1 stations use
+/// [`DEFAULT_V3_CONFIDENCE_THRESHOLD`](birdnet_core::config::DEFAULT_V3_CONFIDENCE_THRESHOLD)
+/// (`0.50`) and V2.4 / legacy stations keep
+/// [`DEFAULT_CONFIDENCE_THRESHOLD`](birdnet_core::config::DEFAULT_CONFIDENCE_THRESHOLD)
+/// (`0.70`).
+#[must_use]
+pub fn resolve_confidence_for_model(
+    config: Option<&birdnet_core::config::Config>,
+    is_v301: bool,
+) -> f32 {
     config
         .and_then(|c| c.get_parsed::<f32>("CONFIDENCE").ok())
-        .unwrap_or(birdnet_core::config::DEFAULT_CONFIDENCE_THRESHOLD)
+        .unwrap_or_else(|| birdnet_core::config::default_confidence_for_v301(is_v301))
 }
 
 /// Resolve the detection sensitivity the daemon will apply.
 ///
-/// Same precedence and fallback rule as [`resolve_confidence`], against
+/// Same precedence and fallback rule as [`resolve_confidence_for_model`], against
 /// `SENSITIVITY` / [`DEFAULT_SENSITIVITY`](birdnet_core::config::DEFAULT_SENSITIVITY).
+#[cfg(test)]
 #[must_use]
 pub(super) fn resolve_sensitivity(config: Option<&birdnet_core::config::Config>) -> f32 {
+    resolve_sensitivity_for_model(config, false).0
+}
+
+/// Resolve `(sensitivity, was_explicit)` for a station whose primary labels
+/// are (`is_v301 == true`) or are not BirdNET+ V3.0.1.
+///
+/// Returns `(value, true)` when `SENSITIVITY` is explicitly set in `config`;
+/// otherwise `(1.0, false)` for V3.0.1 and `(1.25, false)` for V2.4 / legacy.
+#[must_use]
+pub(super) fn resolve_sensitivity_for_model(
+    config: Option<&birdnet_core::config::Config>,
+    is_v301: bool,
+) -> (f32, bool) {
     config
         .and_then(|c| c.get_parsed::<f32>("SENSITIVITY").ok())
-        .unwrap_or(birdnet_core::config::DEFAULT_SENSITIVITY)
+        .map_or_else(
+            || {
+                (
+                    birdnet_core::config::default_sensitivity_for_probability_model(is_v301),
+                    false,
+                )
+            },
+            |v| (v, true),
+        )
+}
+
+/// Resolve the species-occurrence filter threshold (`SF_THRESH`) for a station
+/// whose occurrence filter is (`is_geomodel_v4 == true`) or is not BirdNET+
+/// Geomodel V4.0.
+///
+/// Precedence: explicit `--sf-thresh` / `BIRDNET_SF_THRESH` → explicit
+/// `SF_THRESH` in `config` (or DB settings overlay) → model-family default
+/// (`0.10` for Geomodel V4.0, `0.03` for V2.4 range filter / legacy).
+#[must_use]
+pub(super) fn resolve_sf_thresh_for_model(
+    cli: &Cli,
+    config: Option<&birdnet_core::config::Config>,
+    is_geomodel_v4: bool,
+) -> f32 {
+    if cli.explicit.has("sf_thresh") {
+        cli.sf_thresh
+    } else if let Some(v) = config.and_then(|c| c.get_parsed::<f32>("SF_THRESH").ok()) {
+        v
+    } else {
+        birdnet_core::config::default_sf_thresh_for_geomodel_v4(is_geomodel_v4)
+    }
 }
 
 /// Build the [`ExtractionConfig`] for the detection-clip extractor.
@@ -1533,6 +1612,47 @@ mod tests {
         );
         let cfg = config_with(&[("SENSITIVITY", "1.4")]);
         assert!((resolve_sensitivity(Some(&cfg)) - 1.4).abs() < f32::EPSILON);
+    }
+
+    #[test]
+    fn model_family_defaults_apply_only_when_unset_and_preserve_explicit_configs() {
+        // V3.0.1 unset defaults: 0.50 confidence, 1.0 sensitivity, 0.10 sf_thresh.
+        assert!((resolve_confidence_for_model(None, true) - 0.50).abs() < f32::EPSILON);
+        assert_eq!(resolve_sensitivity_for_model(None, true), (1.0, false));
+        let cli_default = Cli::parse_tracked_from(["birdnet-behavior"]);
+        assert!(
+            (resolve_sf_thresh_for_model(&cli_default, None, true) - 0.10).abs() < f32::EPSILON
+        );
+
+        // V2.4 / legacy unset defaults remain unchanged (0.70 / 1.25 / 0.03).
+        assert!((resolve_confidence_for_model(None, false) - 0.70).abs() < f32::EPSILON);
+        assert_eq!(resolve_sensitivity_for_model(None, false), (1.25, false));
+        assert!(
+            (resolve_sf_thresh_for_model(&cli_default, None, false) - 0.03).abs() < f32::EPSILON
+        );
+
+        // Explicit config values ALWAYS win even on V3.0.1 / Geomodel V4.0.
+        let cfg = config_with(&[
+            ("CONFIDENCE", "0.75"),
+            ("SENSITIVITY", "1.15"),
+            ("SF_THRESH", "0.05"),
+        ]);
+        assert!((resolve_confidence_for_model(Some(&cfg), true) - 0.75).abs() < f32::EPSILON);
+        assert_eq!(
+            resolve_sensitivity_for_model(Some(&cfg), true),
+            (1.15, true)
+        );
+        assert!(
+            (resolve_sf_thresh_for_model(&cli_default, Some(&cfg), true) - 0.05).abs()
+                < f32::EPSILON
+        );
+
+        // Explicit CLI flag wins over both config and model-family default.
+        let cli_explicit = Cli::parse_tracked_from(["birdnet-behavior", "--sf-thresh", "0.02"]);
+        assert!(
+            (resolve_sf_thresh_for_model(&cli_explicit, Some(&cfg), true) - 0.02).abs()
+                < f32::EPSILON
+        );
     }
 
     // ── repeat-confirmation level ───────────────────────────────────────
