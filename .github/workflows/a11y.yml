@@ -66,6 +66,8 @@ jobs:
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           shared-key: ci-a11y
+      - name: Clean incomplete cached DuckDB source unpacks
+        run: bash tools/ci/clean-duckdb-sources.sh
       - name: Build screenshot server (analytics fixture)
         run: cargo build -p birdnet-web --example screenshot_server --features analytics
       - name: Install QA tooling (Playwright + axe-core)

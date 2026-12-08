@@ -414,6 +414,9 @@ jobs:
         with:
           shared-key: release-ci-${{ matrix.name }}
 
+      - name: Clean incomplete cached DuckDB source unpacks
+        run: bash tools/ci/clean-duckdb-sources.sh
+
       - name: ${{ matrix.name }}
         run: ${{ matrix.command }}
 
@@ -527,6 +530,9 @@ jobs:
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           shared-key: release-build-${{ matrix.target }}
+
+      - name: Clean incomplete cached DuckDB source unpacks
+        run: bash tools/ci/clean-duckdb-sources.sh
 
       - name: Fetch behavioral DuckDB extension (matching bundled DuckDB version)
         # Embeds the community-built `behavioral` extension into the release

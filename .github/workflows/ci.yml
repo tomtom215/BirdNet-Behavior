@@ -77,6 +77,8 @@ jobs:
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           shared-key: ci-clippy
+      - name: Clean incomplete cached DuckDB source unpacks
+        run: bash tools/ci/clean-duckdb-sources.sh
       - name: Clippy — default features (deny warnings)
         run: cargo clippy --workspace --all-targets -- -D warnings
       - name: Clippy — all features incl. analytics (deny warnings)
@@ -158,6 +160,8 @@ jobs:
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           shared-key: ci-test
+      - name: Clean incomplete cached DuckDB source unpacks
+        run: bash tools/ci/clean-duckdb-sources.sh
       - name: Embed the behavioral extension (offline-load coverage)
         # Fetch the community-built `behavioral` extension and point build.rs at
         # it (the same mechanism release.yml uses to embed it in the shipped
@@ -289,6 +293,8 @@ jobs:
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           shared-key: ci-inference
+      - name: Clean incomplete cached DuckDB source unpacks
+        run: bash tools/ci/clean-duckdb-sources.sh
       # The model is ~174 MB and immutable for a given release tag, so key the
       # cache on its checksum: it is fetched once and reused by every later run.
       - name: Cache the BirdNET model
@@ -447,6 +453,8 @@ jobs:
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           shared-key: ci-doc
+      - name: Clean incomplete cached DuckDB source unpacks
+        run: bash tools/ci/clean-duckdb-sources.sh
       - name: Build docs (deny broken intra-doc links, all features)
         env:
           RUSTDOCFLAGS: "-D warnings"
@@ -471,6 +479,8 @@ jobs:
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           shared-key: ci-build
+      - name: Clean incomplete cached DuckDB source unpacks
+        run: bash tools/ci/clean-duckdb-sources.sh
       - name: Build workspace (debug)
         run: cargo build --workspace
       - name: Check generated CLI help is current
@@ -587,6 +597,8 @@ jobs:
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           shared-key: ci-msrv
+      - name: Clean incomplete cached DuckDB source unpacks
+        run: bash tools/ci/clean-duckdb-sources.sh
       - name: Check MSRV build (all features incl. bundled DuckDB)
         # --all-features proves the DuckDB / duckdb-rs tree also builds on the
         # declared MSRV, not just the default feature set. --all-targets puts the
@@ -628,6 +640,8 @@ jobs:
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           shared-key: ci-cross-aarch64
+      - name: Clean incomplete cached DuckDB source unpacks
+        run: bash tools/ci/clean-duckdb-sources.sh
       - name: Check aarch64 build (all features)
         run: cargo check --workspace --all-features --target aarch64-unknown-linux-gnu
 
@@ -679,6 +693,8 @@ jobs:
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           shared-key: ci-test-aarch64
+      - name: Clean incomplete cached DuckDB source unpacks
+        run: bash tools/ci/clean-duckdb-sources.sh
       - name: Embed the ICU extension for this architecture (best effort)
         # `birdnet-timeseries`'s date-window queries need ICU, which the
         # bundled libduckdb does not link statically. The arm64 build of the
