@@ -30,9 +30,9 @@ use crate::integrations::{AppriseHandle, EmailHandle, MqttHandle};
 
 use config::{
     build_extraction_config, build_model_config_with_explicit, build_pipeline_config,
-    build_species_filter_config, resolve_confidence_for_model, resolve_required_paths,
-    resolve_sensitivity_for_model, resolve_sf_thresh_for_model, species_lists_log_counts,
-    species_thresholds_log_count, startup_species_thresholds,
+    build_species_filter_config, resolve_capture_embeddings_flag, resolve_confidence_for_model,
+    resolve_required_paths, resolve_sensitivity_for_model, resolve_sf_thresh_for_model,
+    species_lists_log_counts, species_thresholds_log_count, startup_species_thresholds,
 };
 use processor::event_processor;
 
@@ -549,20 +549,20 @@ impl Settings {
             latitude,
             longitude,
             daylight: config::build_daylight_filter(cli, config, latitude, longitude),
-            capture_embeddings: std::env::var("BIRDNET_CAPTURE_EMBEDDINGS")
-                .ok()
-                .or_else(|| {
-                    config
-                        .and_then(|c| c.get("BIRDNET_CAPTURE_EMBEDDINGS"))
-                        .map(str::to_owned)
-                })
-                .as_deref()
-                .is_some_and(|v| {
-                    matches!(
-                        v.trim().to_ascii_lowercase().as_str(),
-                        "1" | "true" | "yes" | "on"
-                    )
-                }),
+            capture_embeddings: {
+                let raw = std::env::var("BIRDNET_CAPTURE_EMBEDDINGS")
+                    .ok()
+                    .or_else(|| {
+                        config
+                            .and_then(|c| c.get("BIRDNET_CAPTURE_EMBEDDINGS"))
+                            .map(str::to_owned)
+                    });
+                let (enabled, warn) = resolve_capture_embeddings_flag(raw.as_deref());
+                if let Some(msg) = warn {
+                    tracing::warn!("{msg}");
+                }
+                enabled
+            },
         }
     }
 }
@@ -590,8 +590,11 @@ fn species_settings(
     birdnet_core::inference::species_filter::SpeciesLists,
     birdnet_core::inference::species_filter::SpeciesListsProvider,
 ) {
-    let (species_thresholds, thresholds_warning) =
-        startup_species_thresholds(state.with_db(birdnet_db::sqlite::get_species_threshold_map));
+    let (species_thresholds, thresholds_warning) = startup_species_thresholds(
+        state
+            .with_db(birdnet_db::sqlite::get_scoped_species_threshold_map)
+            .map(|scoped| processor::flatten_min_thresholds(&scoped)),
+    );
     if let Some(warning) = thresholds_warning {
         tracing::warn!("{warning}");
     }
@@ -839,6 +842,7 @@ fn run_and_process(
                 &state,
                 &daemon_config,
                 &settings,
+                handle.primary_sensitivity(),
                 processing.model_thresholds,
             );
             let floor = daemon_config.threshold_floor.clone();
@@ -913,6 +917,7 @@ fn run_manifest(
     state: &birdnet_web::state::AppState,
     daemon_config: &birdnet_core::detection::daemon::DaemonConfig,
     settings: &Settings,
+    executed_sensitivity: f32,
     model_thresholds: std::collections::HashMap<String, f32>,
 ) -> run::RunManifest {
     run::RunManifest {
@@ -936,7 +941,7 @@ fn run_manifest(
             .flatten(),
         app_version: env!("CARGO_PKG_VERSION"),
         confidence: f64::from(settings.confidence),
-        sensitivity: f64::from(settings.sensitivity),
+        sensitivity: f64::from(executed_sensitivity),
         overlap: f64::from(settings.overlap),
         sf_thresh: f64::from(settings.sf_thresh),
         lat: settings.latitude,

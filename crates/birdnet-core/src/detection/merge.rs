@@ -104,6 +104,9 @@ pub fn merge_verdicts(verdicts: &[ModelVerdict]) -> Vec<Detection> {
         let mut cleared_here: Vec<&str> = Vec::new();
 
         for detection in &verdict.detections {
+            if !detection.confidence.is_finite() {
+                continue;
+            }
             let key = detection.scientific_name.clone();
             let cleared = detection.confidence >= verdict.threshold;
             let first_from_this_model = !seen_here.contains(&detection.scientific_name.as_str());
@@ -170,8 +173,7 @@ pub fn merge_verdicts(verdicts: &[ModelVerdict]) -> Vec<Detection> {
     // two equally-confident species could swap places between runs.
     merged.sort_by(|a, b| {
         b.confidence
-            .partial_cmp(&a.confidence)
-            .unwrap_or(std::cmp::Ordering::Equal)
+            .total_cmp(&a.confidence)
             .then_with(|| a.scientific_name.cmp(&b.scientific_name))
     });
     merged
@@ -473,5 +475,19 @@ mod tests {
         };
         assert_eq!(names(&forward), names(&backward));
         assert_eq!(names(&forward), vec!["Aaa aaa", "Bbb bbb"]);
+    }
+
+    #[test]
+    fn non_finite_detections_are_discarded_without_breaking_sort() {
+        let out = merge_verdicts(&[verdict(
+            "a",
+            vec![
+                det("NaN bird", f32::NAN),
+                det("Inf bird", f32::INFINITY),
+                det("Turdus merula", 0.7),
+            ],
+        )]);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].scientific_name, "Turdus merula");
     }
 }

@@ -90,7 +90,7 @@ impl InputSpec {
 /// | `[1, N]` | a flat window of `N` samples |
 /// | `[1, 1, N]` | the same, rank-3 |
 /// | `[1, M, F]`, `M > 1` | a mel spectrogram, `M` bands × `F` frames |
-/// | all-dynamic | V3.0 preview: waveform, 144 000 samples at 32 kHz |
+/// | all-dynamic | V3.0.1: waveform, 96 000 samples (3.0 s) at 32 kHz (legacy V3.0-preview3: 144 000 / 4.5 s via [`dynamic_window_samples_for_labels`]) |
 ///
 /// Both BirdNET V2.4 (`[1, 144_000]` = 48 kHz × 3 s) and BirdNET+ V3.0
 /// (`[1, 96_000]` = 32 kHz × 3 s) are **waveform** models: each declared
@@ -99,6 +99,16 @@ impl InputSpec {
 /// wrong for V2.4.
 #[must_use]
 pub const fn input_spec_from_shape(input_shape: &[usize]) -> InputSpec {
+    input_spec_from_shape_with_dynamic_window(input_shape, DYNAMIC_WINDOW_SAMPLES)
+}
+
+/// Derive the input spec from an ONNX input shape, using `dynamic_window` when
+/// the shape does not declare a concrete sample length.
+#[must_use]
+pub(super) const fn input_spec_from_shape_with_dynamic_window(
+    input_shape: &[usize],
+    dynamic_window: usize,
+) -> InputSpec {
     let sample_rate = infer_sample_rate_from_shape(input_shape);
     match input_shape {
         // A rank-3 shape whose middle dimension is greater than one is the
@@ -112,7 +122,7 @@ pub const fn input_spec_from_shape(input_shape: &[usize]) -> InputSpec {
             // FFT size, which the tensor shape does not carry, so this is the
             // dynamic-shape default until a real mel classifier exists to
             // declare one. No model in this project takes mel input today.
-            window_samples: DYNAMIC_WINDOW_SAMPLES,
+            window_samples: dynamic_window,
             format: InputFormat::MelSpectrogram {
                 n_mels: *n_mels,
                 n_frames: *n_frames,
@@ -120,7 +130,10 @@ pub const fn input_spec_from_shape(input_shape: &[usize]) -> InputSpec {
         },
         _ => InputSpec {
             sample_rate,
-            window_samples: recommended_chunk_samples_from_shape(input_shape),
+            window_samples: recommended_chunk_samples_from_shape_with_dynamic_window(
+                input_shape,
+                dynamic_window,
+            ),
             format: InputFormat::Waveform,
         },
     }
@@ -242,15 +255,50 @@ pub const fn infer_sample_rate_from_shape(input_shape: &[usize]) -> u32 {
 /// aligning with BirdNET V2.4's 3.0 s window without trailing silence padding.
 pub const DYNAMIC_WINDOW_SAMPLES: usize = 96_000;
 
+/// Window length for legacy dynamic-shape BirdNET+ V3.0 preview models
+/// (Global 11K CSV without `birdnet_id` codes, e.g. `V3.0-preview3` shipped in
+/// v0.17.x).
+///
+/// Empirically swept in `docs/architecture/15-model-chunking.md`: on
+/// `Pica_pica_30s.wav`, `V3.0-preview3` peaks at ~0.72 at 4.5 s (144 000
+/// samples @ 32 kHz) vs ~0.52 at 3.0 s (below the 0.70 default confidence
+/// gate). Keeping 4.5 s for non-`birdnet_id` dynamic models ensures stations
+/// upgrading from v0.17.x continue detecting without changing their model files
+/// or confidence settings.
+pub const LEGACY_V3_DYNAMIC_WINDOW_SAMPLES: usize = 144_000;
+
+/// Choose the dynamic-shape window length from whether the model's label file
+/// carries stable `birdnet_id` codes (BirdNET+ V3.0.1 Global 12K) or not
+/// (legacy BirdNET+ V3.0-preview3 Global 11K).
+#[must_use]
+pub const fn dynamic_window_samples_for_labels(has_birdnet_ids: bool) -> usize {
+    if has_birdnet_ids {
+        DYNAMIC_WINDOW_SAMPLES
+    } else {
+        LEGACY_V3_DYNAMIC_WINDOW_SAMPLES
+    }
+}
+
 /// Pure helper: derive the recommended chunk length in samples from any ONNX input shape.
 ///
 /// Fixed-shape models report their own training length directly. Dynamic shapes
 /// (BirdNET+ V3.0.1) default to [`DYNAMIC_WINDOW_SAMPLES`] (96 000 = 3.0 s × 32 kHz).
 #[must_use]
 pub const fn recommended_chunk_samples_from_shape(input_shape: &[usize]) -> usize {
+    recommended_chunk_samples_from_shape_with_dynamic_window(input_shape, DYNAMIC_WINDOW_SAMPLES)
+}
+
+/// Derive the recommended chunk length in samples from an ONNX input shape,
+/// falling back to `dynamic_window` when the shape does not state a concrete
+/// sample count.
+#[must_use]
+pub(super) const fn recommended_chunk_samples_from_shape_with_dynamic_window(
+    input_shape: &[usize],
+    dynamic_window: usize,
+) -> usize {
     match input_shape {
         [_, n] | [_, _, n] if *n > 1 => *n,
-        _ => DYNAMIC_WINDOW_SAMPLES,
+        _ => dynamic_window,
     }
 }
 
@@ -262,10 +310,21 @@ pub const fn recommended_chunk_samples_from_shape(input_shape: &[usize]) -> usiz
 /// (e.g. rank > 3, or rank-2 with leading dim > 1). Kept separate from
 /// `recommended_chunk_samples_from_shape` because the latter is part of the
 /// public per-model recommendation API and tolerates a wider input domain.
+#[cfg(test)]
 pub(super) const fn expected_input_length(input_shape: &[usize]) -> Option<usize> {
+    expected_input_length_with_dynamic_window(input_shape, DYNAMIC_WINDOW_SAMPLES)
+}
+
+/// Resolve the expected input length the tensor builder pads/truncates to,
+/// substituting `dynamic_window` for fully-dynamic V3.0-style shapes.
+#[must_use]
+pub(super) const fn expected_input_length_with_dynamic_window(
+    input_shape: &[usize],
+    dynamic_window: usize,
+) -> Option<usize> {
     match input_shape {
         [_, n] | [_, _, n] if *n > 1 => Some(*n),
-        [1] | [1, 1] | [1, 1, 1] => Some(DYNAMIC_WINDOW_SAMPLES),
+        [1] | [1, 1] | [1, 1, 1] => Some(dynamic_window),
         _ => None,
     }
 }

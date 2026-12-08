@@ -224,6 +224,7 @@ fn row_json(state: &AppState, l: &Learned) -> Value {
     let secs = |ms: i64| birdnet_core::civil::rfc3339_utc(ms.div_euclid(1000));
     json!({
         "scientific_name": r.sci_name,
+        "model_id": r.model_id,
         "display_name": common,
         "level": r.level,
         "multiplier": r4(l.multiplier),
@@ -370,21 +371,51 @@ async fn stats(State(state): State<AppState>) -> (StatusCode, Json<Value>) {
         .await
 }
 
+/// Query for [`one`].
+#[derive(Deserialize)]
+struct OneQuery {
+    /// Optional classifier identifier (e.g. `birdnet-v3`, `perch-v2`) to
+    /// select a specific classifier's learned threshold when a species has
+    /// multiple model-scoped rows.
+    model_id: Option<String>,
+}
+
 /// `GET /api/v2/dynamic-thresholds/{species}` — one species, by scientific name.
 async fn one(
     State(state): State<AppState>,
     Path(species): Path<String>,
+    Query(q): Query<OneQuery>,
 ) -> (StatusCode, Json<Value>) {
+    let want_model = q
+        .model_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
     state
         .run_blocking(move |state| {
             let snap = match public_snapshot(state, epoch_ms()) {
                 Ok(s) => s,
                 Err(e) => return unavailable("dynamic thresholds not readable", &e),
             };
-            let found = snap
-                .rows
-                .iter()
-                .find(|l| l.row.sci_name.eq_ignore_ascii_case(species.trim()));
+            let sci = species.trim();
+            let found = match want_model.as_deref() {
+                Some(model) => snap.rows.iter().find(|l| {
+                    l.row.sci_name.eq_ignore_ascii_case(sci)
+                        && l.row.model_id.as_deref() == Some(model)
+                }),
+                None => snap
+                    .rows
+                    .iter()
+                    .find(|l| {
+                        l.row.sci_name.eq_ignore_ascii_case(sci) && l.row.model_id.is_none()
+                    })
+                    .or_else(|| {
+                        snap.rows
+                            .iter()
+                            .find(|l| l.row.sci_name.eq_ignore_ascii_case(sci))
+                    }),
+            };
             found.map_or_else(
                 || {
                     (

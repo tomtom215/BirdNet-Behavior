@@ -178,7 +178,7 @@ run_entrypoint "${vol}"; rc=$?
     && pass "the daemon starts with BirdNET+ V3.0.1, its labels, and Geomodel V4.0 + labels" \
     || fail "daemon env: model '$(denv BIRDNET_MODEL)' filter '$(denv BIRDNET_METADATA_MODEL)'"
 [ "$(classifier_lines)" = 1 ] && grep -q 'Classifier: BirdNET+ V3.0.1' "${WORK}/e2e.out" \
-    && grep 'Classifier:' "${WORK}/e2e.out" | grep -q 'BIRDNET_CLASSIFIER=birdnet-v24' \
+    && grep -q 'BIRDNET_CLASSIFIER=birdnet-v24' < <(grep 'Classifier:' "${WORK}/e2e.out") \
     && pass "one Classifier line, V3.0.1, saying how to choose V2.4" || fail "Classifier lines: $(grep 'Classifier:' "${WORK}/e2e.out")"
 grep -q 'DAEMON-ARGS: --some-arg' "${WORK}/e2e.out" && pass "extra arguments are forwarded" || fail "arguments were not forwarded"
 no_downloads_of_its_own "new volume"
@@ -221,7 +221,7 @@ seed "${vol}" "${V24_MODEL}" "${V24_LABELS}" "${V24_RANGE}"
 run_entrypoint "${vol}"; rc=$?
 [ "${rc}" -eq 0 ] && [ "$(denv BIRDNET_MODEL)" = "${vol}/${V24_MODEL}" ] \
     && [ "$(denv BIRDNET_METADATA_MODEL)" = "${vol}/${V24_RANGE}" ] && [ "$(wrote)" = 0 ] \
-    && grep 'Classifier:' "${WORK}/e2e.out" | grep -q 'keeps running it' \
+    && grep -q 'keeps running it' < <(grep 'Classifier:' "${WORK}/e2e.out") \
     && pass "an existing V2.4 volume keeps V2.4 untouched on upgrade" \
     || fail "existing V2.4 volume: model '$(denv BIRDNET_MODEL)' calls '$(asked)'"
 
@@ -242,7 +242,7 @@ run_entrypoint "${vol}"; rc=$?
 left=""
 for f in "${vol}"/BirdNET+_*; do [ -e "${f}" ] && left="${left} ${f##*/}"; done
 if [ -n "${left}" ]; then fail "old names left:${left}"; else pass "the old names are gone"; fi
-if [ "$(classifier_lines)" = 1 ] && grep 'Classifier:' "${WORK}/e2e.out" | grep -q 'keeps running it'; then
+if [ "$(classifier_lines)" = 1 ] && grep -q 'keeps running it' < <(grep 'Classifier:' "${WORK}/e2e.out"); then
     pass "exactly one log line says it kept V3.0"
 else
     fail "the notice: $(grep 'Classifier:' "${WORK}/e2e.out")"
@@ -265,7 +265,7 @@ run_entrypoint "${vol}" BIRDNET_CLASSIFIER=birdnet-v3
 [ "$(denv BIRDNET_MODEL)" = "${vol}/${V3_MODEL}" ] && [ "$(denv BIRDNET_METADATA_MODEL)" = "${vol}/${GEO_MODEL}" ] \
     && [ "$(asked)" = "birdnet-v3 birdnet-v3-geomodel " ] \
     && pass "the binary installed the V3.0 model and the geomodel" || fail "model '$(denv BIRDNET_MODEL)' calls '$(asked)'"
-grep 'Classifier:' "${WORK}/e2e.out" | grep -q 'BIRDNET_CLASSIFIER=birdnet-v3' && pass "the log credits BIRDNET_CLASSIFIER" || fail "the log does not credit BIRDNET_CLASSIFIER"
+grep -q 'BIRDNET_CLASSIFIER=birdnet-v3' < <(grep 'Classifier:' "${WORK}/e2e.out") && pass "the log credits BIRDNET_CLASSIFIER" || fail "the log does not credit BIRDNET_CLASSIFIER"
 no_downloads_of_its_own "explicit V3.0"
 assert_unmixed "explicit V3.0"
 
@@ -308,7 +308,7 @@ else
 fi
 vol="${WORK}/own-v24"
 run_entrypoint "${vol}" BIRDNET_MODEL="${vol}/${V24_MODEL}"
-grep 'Classifier:' "${WORK}/e2e.out" | grep -q 'BIRDNET_MODEL is the V2.4 file' \
+grep -q 'BIRDNET_MODEL is the V2.4 file' < <(grep 'Classifier:' "${WORK}/e2e.out") \
     && pass "BIRDNET_MODEL naming the V2.4 file is V2.4" || fail "selected: $(grep 'Classifier:' "${WORK}/e2e.out")"
 
 echo "=== 7. an operator-set BIRDNET_METADATA_MODEL is theirs ==="
@@ -332,7 +332,7 @@ run_entrypoint "${vol}" BIRDNET_SKIP_MODEL_DOWNLOAD=1
 vol="${WORK}/skip-old-v3"
 seed "${vol}" "${OLD_V3_MODEL}:${V3_MODEL}"
 run_entrypoint "${vol}" BIRDNET_SKIP_MODEL_DOWNLOAD=1
-grep 'Classifier:' "${WORK}/e2e.out" | grep -q 'keeps running it' && [ ! -s "${WORK}/stub.log" ] \
+grep -q 'keeps running it' < <(grep 'Classifier:' "${WORK}/e2e.out") && [ ! -s "${WORK}/stub.log" ] \
     && pass "a volume holding the old V3.0 model is still recognised as V3.0" || fail "$(grep 'Classifier:' "${WORK}/e2e.out")"
 
 echo "=== 10. the filter failing leaves a working container without it ==="

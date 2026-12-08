@@ -107,11 +107,10 @@ if command -v systemd-analyze >/dev/null 2>&1; then
     fi
     # Anything else verify complains about is worth seeing, except the
     # unavoidable "does not exist" for paths that are not on this machine.
-    if grep -Ev "Unknown key name|does not exist|not found|Failed to (open|resolve)" <<<"${OUT}" \
-        | grep -q "[^[:space:]]"; then
+    OTHER="$(grep -Ev "Unknown key name|does not exist|not found|Failed to (open|resolve)" <<<"${OUT}" || true)"
+    if grep -q "[^[:space:]]" <<<"${OTHER}"; then
         printf '  NOTE  systemd-analyze also said:\n'
-        grep -Ev "Unknown key name|does not exist|not found|Failed to (open|resolve)" <<<"${OUT}" \
-            | sed 's/^/        /'
+        sed 's/^/        /' <<<"${OTHER}"
     fi
 else
     fail "systemd-analyze is not installed, so unit validity was NOT checked. \

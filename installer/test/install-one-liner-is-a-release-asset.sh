@@ -60,12 +60,12 @@ else
 fi
 
 echo "== the scan itself =="
-if printf '%s\n' 'curl -fsSL https://raw.githubusercontent.com/o/r/main/install.sh | sudo bash' | grep -qE "${BRANCH_FORM}"; then
+if grep -qE "${BRANCH_FORM}" <<<'curl -fsSL https://raw.githubusercontent.com/o/r/main/install.sh | sudo bash'; then
     pass "the branch pattern matches a branch one-liner"
 else
     fail "the branch pattern does not match a branch one-liner"
 fi
-if printf '%s\n' 'curl -fsSL https://github.com/o/r/releases/latest/download/install.sh | sudo bash' | grep -qE "${BRANCH_FORM}"; then
+if grep -qE "${BRANCH_FORM}" <<<'curl -fsSL https://github.com/o/r/releases/latest/download/install.sh | sudo bash'; then
     fail "the branch pattern matches the release-asset form"
 else
     pass "the branch pattern leaves the release-asset form alone"

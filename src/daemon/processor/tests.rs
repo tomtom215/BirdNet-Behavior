@@ -4960,4 +4960,307 @@ mod unit_tests {
 
         assert_eq!(counts(&state), (1, 0));
     }
+
+    /// When a different classifier accepts a detection whose winning score was
+    /// below the threshold, an embedding captured from the previous classifier
+    /// MUST be cleared so it is never persisted under the accepting
+    /// classifier's `model_sha256`.
+    #[test]
+    fn judged_by_an_accepting_classifier_clears_embedding_from_other_model() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state = birdnet_web::state::AppState::new(tmp.path().join("birds.db")).unwrap();
+        let provenance = test_provenance(&state);
+        let mut scoped: HashMap<(String, Option<String>), f64> = HashMap::new();
+        scoped.insert(("Turdus merula".into(), None), 0.50);
+
+        let mut ev = make_event(
+            "Turdus merula",
+            "Eurasian Blackbird",
+            0.40,
+            tmp.path().join("r.wav"),
+            "c1",
+        );
+        ev.detection.model_id = Some("perch-v2".into());
+        ev.detection.model_scores = vec![
+            birdnet_core::detection::types::ModelAnswer {
+                model_id: "perch-v2".into(),
+                state: birdnet_core::detection::types::AnswerState::Heard,
+                score: Some(0.40),
+                bar: Some(0.35),
+                window_start_secs: 0.0,
+                window_end_secs: 5.0,
+            },
+            birdnet_core::detection::types::ModelAnswer {
+                model_id: "birdnet-v3".into(),
+                state: birdnet_core::detection::types::AnswerState::BelowBar,
+                score: Some(0.65),
+                bar: Some(0.70),
+                window_start_secs: 0.0,
+                window_end_secs: 3.0,
+            },
+        ];
+        ev.embedding = Some(birdnet_core::detection::types::CapturedEmbedding {
+            model_id: Some("perch-v2".into()),
+            vector: vec![1.0, 0.0, 0.0],
+        });
+
+        let swapped =
+            super::judged_by_an_accepting_classifier(ev, &scoped, &provenance, 0.70, None, 1_000);
+        assert_eq!(swapped.detection.model_id.as_deref(), Some("birdnet-v3"));
+        assert!(
+            swapped.embedding.is_none(),
+            "embedding from perch-v2 must be cleared when birdnet-v3 takes over"
+        );
+    }
+
+    #[test]
+    fn threshold_cache_with_scoped_from_loads_classifier_scoped_overrides_at_startup() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state = birdnet_web::state::AppState::new(tmp.path().join("birds.db")).unwrap();
+        state
+            .with_db(|conn| {
+                birdnet_db::sqlite::set_species_threshold_for_model(
+                    conn,
+                    "Turdus merula",
+                    Some("perch-v2"),
+                    0.25,
+                )?;
+                birdnet_db::sqlite::set_species_threshold_for_model(
+                    conn,
+                    "Turdus merula",
+                    Some("birdnet-v3"),
+                    0.80,
+                )
+            })
+            .unwrap();
+
+        let mut cache = ThresholdCache::new(HashMap::new()).with_scoped_from(&state);
+        let current = cache.current(&state);
+        assert_eq!(
+            current.get(&("Turdus merula".to_owned(), Some("perch-v2".to_owned()))),
+            Some(&0.25)
+        );
+        assert_eq!(
+            current.get(&("Turdus merula".to_owned(), Some("birdnet-v3".to_owned()))),
+            Some(&0.80)
+        );
+    }
+
+    #[test]
+    fn run_provenance_resolves_per_model_sha256_and_algorithm_with_primary_fallback() {
+        let mut model_sha256s = HashMap::new();
+        model_sha256s.insert("perch-v2".to_owned(), "sha-perch".to_owned());
+        let mut model_algorithms = HashMap::new();
+        model_algorithms.insert("perch-v2".to_owned(), Some("perch"));
+        model_algorithms.insert("custom-model".to_owned(), None);
+        let provenance = RunProvenance {
+            run_id: 1,
+            algorithm: Some("birdnet"),
+            model_sha256: Some("sha-primary".to_owned()),
+            model_sha256s,
+            model_algorithms,
+            lat: None,
+            lon: None,
+            sensitivity: 1.0,
+            overlap: 0.0,
+            model_thresholds: HashMap::new(),
+        };
+
+        assert_eq!(provenance.sha256_for(Some("perch-v2")), Some("sha-perch"));
+        assert_eq!(provenance.sha256_for(Some("other")), Some("sha-primary"));
+        assert_eq!(provenance.sha256_for(None), Some("sha-primary"));
+
+        assert_eq!(provenance.algorithm_for(Some("perch-v2")), Some("perch"));
+        assert_eq!(provenance.algorithm_for(Some("custom-model")), None);
+        assert_eq!(provenance.algorithm_for(Some("other")), Some("birdnet"));
+        assert_eq!(provenance.algorithm_for(None), Some("birdnet"));
+    }
+
+    #[test]
+    fn mqtt_payload_file_name_prefers_clip_then_nonempty_fallback() {
+        assert_eq!(
+            super::mqtt_payload_file_name(Some("clip.mp3"), "raw.wav"),
+            Some("clip.mp3".to_owned())
+        );
+        assert_eq!(
+            super::mqtt_payload_file_name(None, "raw.wav"),
+            Some("raw.wav".to_owned())
+        );
+        assert_eq!(super::mqtt_payload_file_name(None, ""), None);
+    }
+
+    #[test]
+    fn threshold_cache_learned_publishes_lowest_multiplier_across_models() {
+        use birdnet_core::detection::daemon::ThresholdFloor;
+        use birdnet_core::detection::dynamic_threshold::{
+            DynamicThresholdConfig, DynamicThresholds,
+        };
+
+        let floor = std::sync::Arc::new(ThresholdFloor::new(0.70));
+        let mut cache = ThresholdCache::new(HashMap::new()).publishing(Some(PublishedFloor {
+            floor: floor.clone(),
+            model: 0.20,
+            station: 0.70,
+        }));
+        let mut tracker = DynamicThresholds::new(DynamicThresholdConfig {
+            enabled: true,
+            trigger: 0.80,
+            min: 0.20,
+            valid_hours: 24,
+        });
+        // Same species confirmed at two different levels (and thus different
+        // multipliers) across two classifiers. Space confirmations past
+        // `LEARN_COOLDOWN_MS` so `perch-v2` climbs to a higher level.
+        let hour_ms = 3_600_000_i64;
+        tracker.observe_for_model("Turdus merula", Some("birdnet-v3"), 0.90, hour_ms);
+        tracker.observe_for_model("Turdus merula", Some("perch-v2"), 0.95, hour_ms);
+        tracker.observe_for_model("Turdus merula", Some("perch-v2"), 0.95, 2 * hour_ms);
+        tracker.observe_for_model("Turdus merula", Some("perch-v2"), 0.95, 3 * hour_ms);
+        let now_ms = 3 * hour_ms;
+        let adj_birdnet = tracker
+            .adjustment_for_model("Turdus merula", Some("birdnet-v3"), now_ms)
+            .expect("birdnet adjustment");
+        let adj_perch = tracker
+            .adjustment_for_model("Turdus merula", Some("perch-v2"), now_ms)
+            .expect("perch adjustment");
+        assert!(
+            adj_perch.multiplier < adj_birdnet.multiplier,
+            "perch level must have strictly lower multiplier ({}) than birdnet ({})",
+            adj_perch.multiplier,
+            adj_birdnet.multiplier
+        );
+
+        cache.learned(Some(&tracker), now_ms);
+        let published = floor
+            .bars()
+            .expect("storable bars published")
+            .for_classifier(None)
+            .bar_for("Turdus merula");
+        let expected = adj_perch.apply(0.70);
+        assert!(
+            (published - expected).abs() < 1e-9,
+            "expected lowest adjusted bar {expected}, got {published}"
+        );
+    }
+
+    #[tokio::test]
+    async fn event_processor_persists_embedding_only_when_provenance_matches_winning_model() {
+        use birdnet_core::audio::extraction::ExtractionConfig;
+        use birdnet_core::detection::daemon::DetectionEvent;
+        use birdnet_core::detection::types::{CapturedEmbedding, Detection};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let state = birdnet_web::state::AppState::new(tmp.path().join("birds.db")).unwrap();
+        let broadcast = state.detection_broadcast();
+
+        let now = i64::try_from(
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_secs(),
+        )
+        .unwrap();
+        let civil = birdnet_core::civil::civil_from_unix_secs(
+            now + birdnet_db::clock::local_utc_offset_secs(),
+        );
+        let date = format!("{:04}-{:02}-{:02}", civil.year, civil.month, civil.day);
+
+        let mut matching = DetectionEvent {
+            detection: Detection {
+                date: date.clone(),
+                time: "09:00:00".into(),
+                scientific_name: "Pica pica".into(),
+                common_name: "Eurasian Magpie".into(),
+                confidence: 0.95,
+                start: 0.0,
+                stop: 3.0,
+                week: 19,
+                file_name_extr: None,
+                model_id: Some("birdnet-v3".into()),
+                agreeing_models: None,
+                model_scores: Vec::new(),
+            },
+            source_file: tmp.path().join("rec1.wav"),
+            latency_ms: 10,
+            correlation_id: "emb-match".into(),
+            lease: None,
+            out_of_range: None,
+            embedding: Some(CapturedEmbedding {
+                model_id: Some("birdnet-v3".into()),
+                vector: vec![3.0, 4.0],
+            }),
+        };
+        let mut mismatched = matching.clone();
+        mismatched.detection.time = "09:01:00".into();
+        mismatched.detection.scientific_name = "Turdus merula".into();
+        mismatched.detection.common_name = "Eurasian Blackbird".into();
+        mismatched.source_file = tmp.path().join("rec2.wav");
+        mismatched.correlation_id = "emb-mismatch".into();
+        mismatched.embedding = Some(CapturedEmbedding {
+            model_id: Some("perch-v2".into()),
+            vector: vec![1.0, 0.0],
+        });
+        matching.detection.file_name_extr = None;
+
+        let (tx, rx) = mpsc::channel();
+        tx.send(matching).unwrap();
+        tx.send(mismatched).unwrap();
+        drop(tx);
+
+        let mut provenance = test_provenance(&state);
+        provenance
+            .model_sha256s
+            .insert("birdnet-v3".to_owned(), "sha-birdnet-v301".to_owned());
+
+        let filter = birdnet_integrations::notification::NotificationFilter {
+            trigger: birdnet_integrations::notification::TriggerMode::EachDetection,
+            species_filter: birdnet_integrations::notification::SpeciesFilter::new(None, None),
+        };
+        let state_for_processor = state.clone();
+        let rt_handle = tokio::runtime::Handle::current();
+        tokio::task::spawn_blocking(move || {
+            super::event_processor(
+                rx,
+                state_for_processor,
+                broadcast,
+                None,
+                None,
+                None,
+                None,
+                filter,
+                birdnet_integrations::notification::NotificationTemplate::default(),
+                rt_handle,
+                HashMap::new(),
+                0.25,
+                Extractor::new(ExtractionConfig::default()),
+                0,
+                crate::daemon::daylight::DaylightFilter::new(None, 60, 0, Vec::new()),
+                birdnet_core::detection::dynamic_threshold::DynamicThresholds::new(
+                    birdnet_core::detection::dynamic_threshold::DynamicThresholdConfig::default(),
+                ),
+                provenance,
+                None,
+            );
+        })
+        .await
+        .unwrap();
+
+        let rows: Vec<(String, String, i64, f64)> = state.with_db(|conn| {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT sci_name, model_sha256, embedding_dim, l2_norm
+                     FROM detection_embeddings ORDER BY sci_name",
+                )
+                .unwrap();
+            stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+                .unwrap()
+                .map(|r| r.unwrap())
+                .collect()
+        });
+        assert_eq!(rows.len(), 1, "only matching provenance must be persisted");
+        assert_eq!(rows[0].0, "Pica pica");
+        assert_eq!(rows[0].1, "sha-birdnet-v301");
+        assert_eq!(rows[0].2, 2);
+        assert!((rows[0].3 - 5.0).abs() < 1e-5);
+    }
 }

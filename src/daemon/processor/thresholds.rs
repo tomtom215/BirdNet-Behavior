@@ -232,7 +232,7 @@ pub(super) struct ThresholdCache {
 
 /// Collapse classifier-scoped thresholds to the lowest bar per species so the
 /// inference loop never drops a detection that any classifier scope would admit.
-pub(super) fn flatten_min_thresholds(
+pub(in crate::daemon) fn flatten_min_thresholds(
     scoped: &std::collections::HashMap<(String, Option<String>), f64>,
 ) -> std::collections::HashMap<String, f64> {
     let mut flat: std::collections::HashMap<String, f64> = std::collections::HashMap::new();
@@ -273,6 +273,21 @@ impl ThresholdCache {
             floor: None,
             adjustments: std::collections::HashMap::new(),
         }
+    }
+
+    /// Seed the exact `(sci_name, model_id)` scoped map immediately from SQLite
+    /// at startup so classifier-scoped thresholds take effect on the very first
+    /// event (including spool replay) rather than waiting for the first TTL
+    /// refresh. Keeps the in-memory `initial` map when the table is empty or
+    /// unreadable.
+    pub(super) fn with_scoped_from(mut self, state: &birdnet_web::state::AppState) -> Self {
+        if let Ok(fresh) = state.with_db(birdnet_db::sqlite::get_scoped_species_threshold_map)
+            && !fresh.is_empty()
+        {
+            self.map = flatten_min_thresholds(&fresh);
+            self.scoped = fresh;
+        }
+        self
     }
 
     /// Keep the inference loop's floor at the lowest threshold in force: the
@@ -325,9 +340,8 @@ impl ThresholdCache {
                 };
                 flat.entry(name)
                     .and_modify(|cur| {
-                        if adj.multiplier < cur.multiplier {
-                            *cur = adj;
-                        }
+                        cur.multiplier = cur.multiplier.min(adj.multiplier);
+                        cur.floor = cur.floor.min(adj.floor);
                     })
                     .or_insert(adj);
             }

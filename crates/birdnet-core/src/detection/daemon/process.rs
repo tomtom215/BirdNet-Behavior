@@ -220,6 +220,8 @@ fn infer_chunk(
     let mut human_rank: Option<usize> = None;
     let mut loudest_noise = None;
     let mut embedding = None;
+    let mut embeddings_by_model = Vec::new();
+    let mut non_finite_scores = 0_usize;
     // The first classifier error, returned only if no routed classifier
     // answered: one model failing must not silence the others (`e853776`).
     let mut first_error = None;
@@ -309,8 +311,12 @@ fn infer_chunk(
         {
             loudest_noise = Some(noise);
         }
-        if embedding.is_none() && prediction.embedding.is_some() {
-            embedding = prediction.embedding;
+        non_finite_scores = non_finite_scores.saturating_add(prediction.non_finite_scores);
+        if let Some(emb) = prediction.embedding {
+            if embedding.is_none() {
+                embedding = Some(emb.clone());
+            }
+            embeddings_by_model.push((model_id.clone(), emb));
         }
         verdicts.push(crate::detection::merge::ModelVerdict {
             model_id,
@@ -344,6 +350,8 @@ fn infer_chunk(
         human_rank,
         loudest_noise,
         embedding,
+        embeddings_by_model,
+        non_finite_scores,
     })
 }
 
@@ -399,9 +407,13 @@ fn infer_chunks_batched_single(
     let batch_preds = match registered.model.predict_chunks_batch(&windows) {
         Ok(preds) => {
             let per_window = started.elapsed() / u32::try_from(windows.len()).unwrap_or(1);
-            for _ in &preds {
+            for pred in &preds {
                 registered.health.record_inference_time(per_window);
-                record_window(registered, Ok(()), now);
+                if pred.non_finite_scores > 0 {
+                    record_window(registered, Err((ErrorClass::NonFiniteOutput, None)), now);
+                } else {
+                    record_window(registered, Ok(()), now);
+                }
             }
             preds
         }
@@ -412,6 +424,10 @@ fn infer_chunks_batched_single(
     };
 
     for (chunk_idx, mut pred) in active_indices.into_iter().zip(batch_preds) {
+        if let Some(ref emb) = pred.embedding {
+            pred.embeddings_by_model
+                .push((model_id.clone(), emb.clone()));
+        }
         let verdicts = [crate::detection::merge::ModelVerdict {
             model_id: model_id.clone(),
             detections: pred.detections,
@@ -692,6 +708,26 @@ pub fn process_and_infer_filtered(
                 );
             }
 
+            let embedding = match detection.model_id.as_deref() {
+                Some(mid) => raw_pred
+                    .embeddings_by_model
+                    .iter()
+                    .find(|(id, _)| id == mid)
+                    .map(|(id, vec)| crate::detection::types::CapturedEmbedding {
+                        model_id: Some(id.clone()),
+                        vector: vec.clone(),
+                    }),
+                None if raw_pred.embeddings_by_model.is_empty() => {
+                    raw_pred.embedding.as_ref().map(|vec| {
+                        crate::detection::types::CapturedEmbedding {
+                            model_id: None,
+                            vector: vec.clone(),
+                        }
+                    })
+                }
+                None => None,
+            };
+
             events.push(DetectionEvent {
                 detection: detection.clone(),
                 source_file: path.to_path_buf(),
@@ -699,7 +735,7 @@ pub fn process_and_infer_filtered(
                 correlation_id: correlation_id.to_owned(),
                 lease: None,
                 out_of_range,
-                embedding: raw_pred.embedding.clone(),
+                embedding,
             });
         }
     }

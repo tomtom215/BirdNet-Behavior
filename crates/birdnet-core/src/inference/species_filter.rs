@@ -241,6 +241,17 @@ fn occurrence_probabilities(
                 .and_then(|d| usize::try_from(d).ok())
                 .filter(|&w| w > 0)
                 .unwrap_or(flat.len() / 48);
+            if width == 0 || flat.len() != 48 * width {
+                return Err(InferenceError::Shape(format!(
+                    "batched year-round metadata model returned {} values, expected 48 × {width}",
+                    flat.len()
+                )));
+            }
+            if let Some(bad) = flat.iter().position(|v| !v.is_finite()) {
+                return Err(InferenceError::Runtime(format!(
+                    "metadata model returned a non-finite probability at year-round index {bad}"
+                )));
+            }
             let mut max_probs = vec![f32::NEG_INFINITY; width];
             for row in flat.chunks_exact(width) {
                 for (dst, &p) in max_probs.iter_mut().zip(row) {
@@ -263,9 +274,21 @@ fn occurrence_probabilities(
                 let (_, flat) = outputs[0].try_extract_tensor::<f32>().map_err(|e| {
                     InferenceError::Runtime(format!("cannot extract probabilities: {e}"))
                 })?;
+                if let Some(bad) = flat.iter().position(|v| !v.is_finite()) {
+                    return Err(InferenceError::Runtime(format!(
+                        "metadata model returned a non-finite probability for week {w} at index {bad}"
+                    )));
+                }
                 if max_probs.is_empty() {
                     max_probs = flat.to_vec();
                 } else {
+                    if flat.len() != max_probs.len() {
+                        return Err(InferenceError::Shape(format!(
+                            "metadata model output width changed across weeks: week 1 had {}, week {w} had {}",
+                            max_probs.len(),
+                            flat.len()
+                        )));
+                    }
                     for (dst, &p) in max_probs.iter_mut().zip(flat) {
                         if p > *dst {
                             *dst = p;
@@ -586,17 +609,23 @@ impl SpeciesFilter {
         let meta_vocabulary = meta_labels.unwrap_or_else(|| classifier.clone());
 
         if let Some(stats) = alignment.as_ref().map(Alignment::stats) {
+            let how = if stats.by_birdnet_id > 0 {
+                "matching by BirdNET ID through the model's own labels"
+            } else {
+                "matching by name through the model's own labels"
+            };
             tracing::info!(
                 meta_species = stats.metadata_species,
                 classifier_species = stats.classifier_species,
                 declared_outputs = declared,
+                matched_by_birdnet_id = stats.by_birdnet_id,
                 matched_by_scientific_name = stats.by_scientific_name,
                 matched_by_common_name = stats.by_common_name,
                 matched_by_operator_alias = stats.by_alias,
                 unmatched_metadata_species = stats.unmatched,
                 classifier_species_unreachable = stats.classifier_unreachable,
                 recovered_sample = ?stats.recovered_sample,
-                "metadata model loaded; species occurrence filtering is active, matching by name through the model's own labels"
+                "metadata model loaded; species occurrence filtering is active, {how}"
             );
         } else {
             tracing::info!(

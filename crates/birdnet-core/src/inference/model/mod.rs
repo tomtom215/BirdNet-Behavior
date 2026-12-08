@@ -30,12 +30,16 @@ mod tests;
 
 pub use scoring::{OutputScale, compute_confidence, logit_slope, resolve_output_scale};
 pub use spec::{
-    DYNAMIC_WINDOW_SAMPLES, InputFormat, InputSpec, class_output_index, embedding_output_index,
+    DYNAMIC_WINDOW_SAMPLES, InputFormat, InputSpec, LEGACY_V3_DYNAMIC_WINDOW_SAMPLES,
+    class_output_index, dynamic_window_samples_for_labels, embedding_output_index,
     infer_sample_rate_from_shape, input_spec_from_shape, recommended_chunk_samples_from_shape,
 };
 
 use scoring::{Scoring, human_rank};
-use spec::expected_input_length;
+use spec::{
+    expected_input_length_with_dynamic_window, input_spec_from_shape_with_dynamic_window,
+    recommended_chunk_samples_from_shape_with_dynamic_window,
+};
 /// Errors during model loading or inference.
 #[derive(Debug)]
 pub enum InferenceError {
@@ -214,6 +218,11 @@ pub struct BirdNetModel {
     labels: LabelSet,
     config: ModelConfig,
     input_shape: Vec<usize>,
+    /// Window length used when `input_shape` is fully dynamic (`[1]` / `[1, 1]`
+    /// / `[1, 1, 1]`): 96 000 samples (3.0 s @ 32 kHz) for BirdNET+ V3.0.1
+    /// (`birdnet_id`-keyed labels), 144 000 samples (4.5 s @ 32 kHz) for legacy
+    /// BirdNET+ V3.0-preview3 models without `birdnet_id` codes.
+    dynamic_window_samples: usize,
     /// How this model's raw output becomes a confidence: already a probability
     /// (BirdNET+ V3.0), a logit through a sigmoid and the sensitivity setting
     /// (BirdNET V2.4), or a logit through a softmax over all classes (Perch).
@@ -295,6 +304,17 @@ fn refuse_mel_spectrogram_input(input_shape: &[usize]) -> Result<(), InferenceEr
     Ok(())
 }
 
+/// Pure helper: whether an ONNX dimension value denotes a dynamic axis (`d < 0`).
+///
+/// Extracted from [`session_has_dynamic_batch`] for the same reason as
+/// [`dim_to_usize`]: real ONNX sessions emit `-1` (dynamic) or `>= 1` (fixed),
+/// never `0`, so keeping the boundary predicate pure lets unit tests pin the
+/// `d == 0` boundary directly.
+#[must_use]
+const fn is_dynamic_dim(d: i64) -> bool {
+    d < 0
+}
+
 /// Whether the session's primary input tensor declares a dynamic batch axis
 /// (`shape[0] < 0`).
 fn session_has_dynamic_batch(session: &Session) -> bool {
@@ -302,9 +322,23 @@ fn session_has_dynamic_batch(session: &Session) -> bool {
         .inputs()
         .first()
         .is_some_and(|input| match input.dtype() {
-            ValueType::Tensor { shape, .. } => shape.first().is_some_and(|&d| d < 0),
+            ValueType::Tensor { shape, .. } => shape.first().copied().is_some_and(is_dynamic_dim),
             _ => false,
         })
+}
+
+/// Split a flat batched ONNX output tensor of `total_len` elements into
+/// `batch_size` non-empty equal-width rows, returning the per-row stride.
+///
+/// Extracted as a pure helper so divisibility and degenerate zero-length edge
+/// cases are directly unit-testable independently of ONNX Runtime's own checks.
+fn batch_stride(total_len: usize, batch_size: usize, kind: &str) -> Result<usize, InferenceError> {
+    if batch_size == 0 || total_len == 0 || !total_len.is_multiple_of(batch_size) {
+        return Err(InferenceError::Shape(format!(
+            "batched {kind} output length {total_len} is not divisible by batch size {batch_size}"
+        )));
+    }
+    Ok(total_len / batch_size)
 }
 
 /// Extract the input shape from a loaded session.
@@ -399,48 +433,13 @@ impl BirdNetModel {
             .commit_from_file(model_path)
             .map_err(|e| InferenceError::Model(e.to_string()))?;
 
-        let input_shape = extract_input_shape(&session)?;
-        let output_scale = resolve_output_scale(&input_shape, config.output_scale)?;
-        refuse_mel_spectrogram_input(&input_shape)?;
-        let mut config = config;
-        if !config.sensitivity_explicit && output_scale == OutputScale::Probability {
-            config.sensitivity = crate::config::DEFAULT_V3_SENSITIVITY;
-        }
+        let model = Self::from_session(session, labels, config)?;
         tracing::info!(
-            input_shape = ?input_shape,
-            output_scale = output_scale.as_str(),
-            sensitivity = config.sensitivity,
+            input_shape = ?model.input_shape,
+            output_scale = model.output_scale.as_str(),
+            sensitivity = model.config.sensitivity,
             "model loaded successfully"
         );
-
-        let human_indices = human_indices(&labels);
-        let class_index = class_index(&labels);
-        let descriptors = session_output_descriptors(&session);
-        let class_output_idx = class_output_index(&descriptors, labels.len());
-        let embedding_output_idx = embedding_output_index(&descriptors);
-        let embedding_dim =
-            embedding_output_idx.and_then(|idx| descriptors.get(idx).and_then(|(_, w)| *w));
-        let has_dynamic_batch = session_has_dynamic_batch(&session);
-        let model = Self {
-            session,
-            labels,
-            config,
-            input_shape,
-            output_scale,
-            warned_label_count_mismatch: false,
-            warned_non_finite: false,
-            last_non_finite: 0,
-            last_scores: Vec::new(),
-            class_output_idx,
-            embedding_output_idx,
-            embedding_dim,
-            has_dynamic_batch,
-            class_index,
-            human_indices,
-            noise_indices: Vec::new(),
-            storable: None,
-        };
-        model.refuse_non_f32_class_output()?;
         Ok(model)
     }
 
@@ -458,11 +457,19 @@ impl BirdNetModel {
         let session = classifier_session_builder(config.num_threads)?
             .commit_from_memory(bytes)
             .map_err(|e| InferenceError::Model(e.to_string()))?;
+        Self::from_session(session, labels, config)
+    }
 
+    /// Shared post-session initialisation for [`Self::load`] and
+    /// [`Self::load_from_bytes`].
+    fn from_session(
+        session: Session,
+        labels: LabelSet,
+        mut config: ModelConfig,
+    ) -> Result<Self, InferenceError> {
         let input_shape = extract_input_shape(&session)?;
         let output_scale = resolve_output_scale(&input_shape, config.output_scale)?;
         refuse_mel_spectrogram_input(&input_shape)?;
-        let mut config = config;
         if !config.sensitivity_explicit && output_scale == OutputScale::Probability {
             config.sensitivity = crate::config::DEFAULT_V3_SENSITIVITY;
         }
@@ -475,11 +482,13 @@ impl BirdNetModel {
         let embedding_dim =
             embedding_output_idx.and_then(|idx| descriptors.get(idx).and_then(|(_, w)| *w));
         let has_dynamic_batch = session_has_dynamic_batch(&session);
+        let dynamic_window_samples = dynamic_window_samples_for_labels(labels.has_birdnet_ids());
         let model = Self {
             session,
             labels,
             config,
             input_shape,
+            dynamic_window_samples,
             output_scale,
             warned_label_count_mismatch: false,
             warned_non_finite: false,
@@ -634,26 +643,31 @@ impl BirdNetModel {
         let (_shape, flat_logits) = outputs[output_idx]
             .try_extract_tensor::<f32>()
             .map_err(|e| InferenceError::Runtime(format!("cannot extract logits: {e}")))?;
-        let raw_scores = flat_logits.to_vec();
-        let raw_embedding = if let Some(idx) = emb_idx {
+
+        let mut scorer = RowScorer {
+            labels: &self.labels,
+            config: &self.config,
+            output_scale: self.output_scale,
+            human_indices: &self.human_indices,
+            noise_indices: &self.noise_indices,
+            storable: self.storable.as_ref(),
+            last_scores: &mut self.last_scores,
+            last_non_finite: &mut self.last_non_finite,
+            warned_label_count_mismatch: &mut self.warned_label_count_mismatch,
+            warned_non_finite: &mut self.warned_non_finite,
+        };
+        let mut pred = scorer.score_row(flat_logits, date, time, start_secs, end_secs, week);
+
+        if !pred.detections.is_empty()
+            && let Some(idx) = emb_idx
+        {
             let (_eshape, flat_emb) = outputs[idx]
                 .try_extract_tensor::<f32>()
                 .map_err(|e| InferenceError::Runtime(format!("cannot extract embedding: {e}")))?;
-            Some(flat_emb.to_vec())
-        } else {
-            None
-        };
-        drop(outputs);
+            pred.embedding = Some(flat_emb.to_vec());
+        }
 
-        Ok(self.score_row(
-            &raw_scores,
-            date,
-            time,
-            start_secs,
-            end_secs,
-            week,
-            raw_embedding.as_deref(),
-        ))
+        Ok(pred)
     }
 
     /// Run inference over multiple audio windows, combining up to
@@ -661,8 +675,9 @@ impl BirdNetModel {
     /// the model declares a dynamic batch axis ([`Self::has_dynamic_batch`]).
     ///
     /// Falls back transparently to [`Self::predict_chunk`] for fixed-batch
-    /// models or single-window inputs, and shares the internal row scorer so
-    /// batched and single-chunk scoring stay identical.
+    /// models, when `max_batch_size <= 1`, or for single-window inputs, and
+    /// shares the internal row scorer so batched and single-chunk scoring stay
+    /// identical.
     ///
     /// # Errors
     ///
@@ -675,7 +690,7 @@ impl BirdNetModel {
         if windows.is_empty() {
             return Ok(Vec::new());
         }
-        if !self.has_dynamic_batch || windows.len() == 1 {
+        if !self.has_dynamic_batch || self.config.max_batch_size <= 1 {
             return windows
                 .iter()
                 .map(|w| {
@@ -697,18 +712,6 @@ impl BirdNetModel {
 
         let mut results = Vec::with_capacity(windows.len());
         for group in windows.chunks(batch_cap) {
-            if group.len() == 1 {
-                let w = group[0];
-                results.push(self.predict_chunk(
-                    w.audio,
-                    w.date,
-                    w.time,
-                    w.start_secs,
-                    w.end_secs,
-                    w.week,
-                )?);
-                continue;
-            }
             let batch_size = group.len();
             let input_tensor = self.build_batch_input_tensor(group)?;
             let outputs = self
@@ -719,266 +722,78 @@ impl BirdNetModel {
             let (_shape, flat_logits) = outputs[output_idx]
                 .try_extract_tensor::<f32>()
                 .map_err(|e| InferenceError::Runtime(format!("cannot extract logits: {e}")))?;
-            if flat_logits.len() % batch_size != 0 {
-                return Err(InferenceError::Shape(format!(
-                    "batched class output length {} is not divisible by batch size {batch_size}",
-                    flat_logits.len()
-                )));
-            }
-            let class_stride = flat_logits.len() / batch_size;
-            let scores_buf = flat_logits.to_vec();
+            let class_stride = batch_stride(flat_logits.len(), batch_size, "class")?;
 
-            let emb_buf = if let Some(idx) = emb_idx {
-                let (_eshape, flat_emb) =
-                    outputs[idx].try_extract_tensor::<f32>().map_err(|e| {
-                        InferenceError::Runtime(format!("cannot extract embedding: {e}"))
-                    })?;
-                if flat_emb.len() % batch_size != 0 {
-                    return Err(InferenceError::Shape(format!(
-                        "batched embedding output length {} is not divisible by batch size {batch_size}",
-                        flat_emb.len()
-                    )));
-                }
-                Some((flat_emb.len() / batch_size, flat_emb.to_vec()))
-            } else {
-                None
+            let mut scorer = RowScorer {
+                labels: &self.labels,
+                config: &self.config,
+                output_scale: self.output_scale,
+                human_indices: &self.human_indices,
+                noise_indices: &self.noise_indices,
+                storable: self.storable.as_ref(),
+                last_scores: &mut self.last_scores,
+                last_non_finite: &mut self.last_non_finite,
+                warned_label_count_mismatch: &mut self.warned_label_count_mismatch,
+                warned_non_finite: &mut self.warned_non_finite,
             };
-            drop(outputs);
-
-            for (b, w) in group.iter().enumerate() {
-                let row = &scores_buf[b * class_stride..(b + 1) * class_stride];
-                let emb_slice = emb_buf
-                    .as_ref()
-                    .map(|(stride, buf)| &buf[b * *stride..(b + 1) * *stride]);
-                results.push(self.score_row(
+            let group_start = results.len();
+            for (w, row) in group.iter().zip(flat_logits.chunks_exact(class_stride)) {
+                results.push(scorer.score_row(
                     row,
                     w.date,
                     w.time,
                     w.start_secs,
                     w.end_secs,
                     w.week,
-                    emb_slice,
                 ));
+            }
+
+            if results[group_start..]
+                .iter()
+                .any(|p| !p.detections.is_empty())
+                && let Some(idx) = emb_idx
+            {
+                let (_eshape, flat_emb) =
+                    outputs[idx].try_extract_tensor::<f32>().map_err(|e| {
+                        InferenceError::Runtime(format!("cannot extract embedding: {e}"))
+                    })?;
+                let emb_stride = batch_stride(flat_emb.len(), batch_size, "embedding")?;
+                for (pred, emb_row) in results[group_start..]
+                    .iter_mut()
+                    .zip(flat_emb.chunks_exact(emb_stride))
+                {
+                    if !pred.detections.is_empty() {
+                        pred.embedding = Some(emb_row.to_vec());
+                    }
+                }
             }
         }
         Ok(results)
     }
 
-    /// Score one row of raw class outputs into a [`ChunkPrediction`],
-    /// optionally attaching its single-pass embedding when detections survive.
-    #[allow(
-        clippy::too_many_arguments,
-        reason = "internal row scorer shared by single-chunk and batched inference"
-    )]
-    fn score_row(
-        &mut self,
-        flat_logits: &[f32],
-        date: &str,
-        time: &str,
-        start_secs: f32,
-        end_secs: f32,
-        week: u32,
-        embedding: Option<&[f32]>,
-    ) -> ChunkPrediction {
-        let model_output_count = flat_logits.len();
-
-        // Output-to-confidence mapping depends on the model family:
-        //
-        //   * V2.4 (input shape [1, 144_000]) emits raw logits in roughly
-        //     [-5, 5]; BirdNET-Analyzer and BirdNET-Pi apply a
-        //     sensitivity-scaled sigmoid to map them into [0, 1] (slope
-        //     `clamp(2 − SENSITIVITY, 0.5, 1.5)`, see `logit_slope`). On the
-        //     bundled Pica WAV at the default 1.25 that gives 0.912 / 0.932 /
-        //     0.886 for its three magpie windows: BirdNET-Pi's own expected
-        //     values for the same recording.
-        //
-        //   * V3.0 preview models (dynamic input shape) emit values that
-        //     are *already* probabilities in [0, 1] — the official
-        //     `birdnet-V3.0-dev/analyze.py` reference uses them as-is,
-        //     with a default `--min-conf 0.15` threshold that only makes
-        //     sense against a probability distribution. Applying sigmoid
-        //     on top compresses the [0, 1] range into [0.5, 0.73], so a
-        //     0.92 Magpie detection silently becomes 0.72 — the bug the
-        //     user originally flagged.
-        //
-        // The two regimes are distinguished by `is_probability_output`,
-        // which is set at load time from the input shape (V3.0 ⇒ true).
-        // `sensitivity` only multiplies into the logit path because it is
-        // semantically a pre-sigmoid scale factor; mathematically it is
-        // not meaningful on values that are already probabilities.
-
-        // A detection's timestamp is the moment the *chunk* was heard, not the
-        // moment its recording began. `date`/`time` describe the file, and one
-        // 15-second segment is five 3-second chunks, so stamping all five with
-        // the file's start second collapses fifteen seconds of birdsong onto a
-        // single instant: the rows become indistinguishable in the UI (they
-        // differ only in `chunk_offset_secs`, which the API does not expose),
-        // and every time-bucketed analytic — sessionisation, gap analysis, the
-        // dawn-chorus curve — sees five simultaneous detections that never
-        // happened.
-        //
-        // BirdNET-Pi has always done this addition, in the same place: its
-        // `Detection.__init__` computes `file_date + timedelta(seconds=start)`.
-        // Doing it here rather than at the database write means notifications,
-        // MQTT, BirdWeather and the log line all agree with the stored row, and
-        // it puts natively-recorded detections on the same convention as the
-        // BirdNET-Pi rows the migration importer writes — which previously sat
-        // in the same table under a different one.
-        //
-        // Falling back to the unshifted pair keeps this total: `date`/`time`
-        // originate in a filename, and an unparseable one must not become an
-        // invented timestamp.
-        let (date, time) = crate::civil::shift_datetime(date, time, f64::from(start_secs))
-            .unwrap_or_else(|| (date.to_string(), time.to_string()));
-
-        let mut detections = Vec::new();
-
-        // Every conversion of a raw output to a confidence below goes through
-        // this one object, so the detections, the kept scores, the privacy gate
-        // and the noise filter cannot disagree about what a number means.
-        let scoring = Scoring::new(self.output_scale, self.config.sensitivity, flat_logits);
-        self.last_scores.clear();
-        self.last_scores.reserve(flat_logits.len());
-        for (i, &raw) in flat_logits.iter().enumerate() {
-            let confidence = scoring.confidence(raw);
-            // Kept for every class, before either cut below: a species this
-            // window did not report is still a species the window scored.
-            self.last_scores.push(if raw.is_finite() {
-                confidence
-            } else {
-                f32::NAN
-            });
-
-            // Held to its species' storable bar as well as the floor, before
-            // the top-N cut below (ACC-04): a class the station would drop
-            // must not take a slot from one it would store. Non-animal sound
-            // classes (Engine, Wind, Vehicle, Speech, ...) are likewise
-            // excluded before top-N — privacy and noise rules read them
-            // directly from `flat_logits` via `human_indices`/`noise_indices`.
-            if confidence >= self.config.confidence_threshold
-                && let Some(label) = self.labels.get(i)
-                && !crate::detection::sound_class::is_sound_label(label)
-                && self
-                    .storable
-                    .as_ref()
-                    .is_none_or(|bars| bars.admits(&label.scientific_name, confidence))
-            {
-                detections.push(Detection {
-                    date: date.clone(),
-                    time: time.clone(),
-                    scientific_name: label.scientific_name.clone(),
-                    common_name: label.common_name.clone(),
-                    confidence,
-                    start: start_secs,
-                    stop: end_secs,
-                    week,
-                    file_name_extr: None,
-                    // Stamped by the merge, which is the only place that knows
-                    // which classifier this pass belongs to and whether any
-                    // other one agreed. A single-model station's merge fills
-                    // both in with one classifier and an agreement of one.
-                    model_id: None,
-                    agreeing_models: None,
-                    model_scores: Vec::new(),
-                });
-            }
+    /// Reject slices shorter than half the expected model window width.
+    ///
+    /// Padding is for a ragged edge — the last chunk of a recording that ran
+    /// out of audio — and that is a few per cent at most. A slice less than
+    /// half the expected width is not a short chunk; it is different data, and
+    /// filling the rest with silence turns a category error into a confident
+    /// wrong answer (for example, a 36 096-value mel spectrogram zero-padded
+    /// into a 144 000-wide V2.4 waveform tensor).
+    fn check_window_len(
+        &self,
+        actual_len: usize,
+        expected_len: usize,
+    ) -> Result<(), InferenceError> {
+        if actual_len * 2 < expected_len {
+            return Err(InferenceError::Shape(format!(
+                "input is {actual_len} values but this model takes {expected_len} ({:?}); \
+                 that is too far short to be a partial window, so it is most likely \
+                 the wrong kind of data — check whether the pipeline is sending a \
+                 mel spectrogram to a waveform model",
+                self.input_shape
+            )));
         }
-
-        // A model whose output dimension does not match the label count means
-        // the model and labels file are almost certainly not a matched pair:
-        // species are assigned positionally, so the surplus is dropped and the
-        // rest may be mislabeled. Warn once (not every 3 s) rather than fail —
-        // a running station keeps detecting — but make the misconfig visible.
-        if Self::should_warn_label_count_mismatch(
-            model_output_count,
-            self.labels.len(),
-            self.warned_label_count_mismatch,
-        ) {
-            self.warned_label_count_mismatch = true;
-            tracing::warn!(
-                model_outputs = model_output_count,
-                labels = self.labels.len(),
-                "model output dimension does not match the loaded label count; species are \
-                 mapped positionally and may be wrong or truncated — verify the model and \
-                 labels file are a matched pair"
-            );
-        }
-
-        self.last_non_finite = flat_logits.iter().filter(|v| !v.is_finite()).count();
-        if let Some(non_finite) = Self::non_finite_to_warn(flat_logits, self.warned_non_finite) {
-            self.warned_non_finite = true;
-            tracing::warn!(
-                non_finite,
-                outputs = flat_logits.len(),
-                "the model produced non-finite scores (NaN or infinity); they are never \
-                 reported as detections, and a human-class score that is not finite \
-                 masks the clip. A model that does this is damaged or mis-quantised; \
-                 replace the model file with a fresh download"
-            );
-        }
-
-        // Sort by confidence descending
-        detections.sort_by(|a, b| {
-            b.confidence
-                .partial_cmp(&a.confidence)
-                .unwrap_or(std::cmp::Ordering::Equal)
-        });
-
-        // Take top-N, of the candidates the station could store.
-        detections.truncate(self.config.top_n);
-
-        // The human score comes from the same output, before either cut above:
-        // a human class that scored below the detection threshold is exactly
-        // the case the privacy filter's own threshold exists to decide.
-        let human_score = self
-            .human_indices
-            .iter()
-            .filter_map(|&i| flat_logits.get(i))
-            .map(|&raw| scoring.human_confidence(raw))
-            .fold(0.0_f32, f32::max);
-
-        // The watched noise classes, likewise before either cut: the noise
-        // filter has its own threshold, and a list already cut at the
-        // detection threshold cannot answer for one set below it.
-        let loudest_noise = self
-            .noise_indices
-            .iter()
-            .filter_map(|&i| Some((i, *flat_logits.get(i)?)))
-            .map(|(i, raw)| (i, scoring.confidence(raw)))
-            .max_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal))
-            .and_then(|(i, confidence)| {
-                let label = self.labels.get(i)?;
-                Some(Detection {
-                    date: date.clone(),
-                    time: time.clone(),
-                    scientific_name: label.scientific_name.clone(),
-                    common_name: label.common_name.clone(),
-                    confidence,
-                    start: start_secs,
-                    stop: end_secs,
-                    week,
-                    file_name_extr: None,
-                    model_id: None,
-                    agreeing_models: None,
-                    model_scores: Vec::new(),
-                })
-            });
-
-        let human_rank = human_rank(flat_logits, &self.human_indices);
-
-        let embedding = if detections.is_empty() {
-            None
-        } else {
-            embedding.map(<[f32]>::to_vec)
-        };
-
-        ChunkPrediction {
-            detections,
-            human_score,
-            human_rank,
-            loudest_noise,
-            embedding,
-        }
+        Ok(())
     }
 
     /// Build a `[B, expected_len]` (or `[B, 1, expected_len]`) input tensor
@@ -987,7 +802,11 @@ impl BirdNetModel {
         &self,
         windows: &[BatchWindow<'_>],
     ) -> Result<Tensor<f32>, InferenceError> {
-        let expected_len = expected_input_length(&self.input_shape).ok_or_else(|| {
+        let expected_len = expected_input_length_with_dynamic_window(
+            &self.input_shape,
+            self.dynamic_window_samples,
+        )
+        .ok_or_else(|| {
             InferenceError::Shape(format!(
                 "unsupported input shape: {:?}, expected [B, N] or [B, 1, N]",
                 self.input_shape
@@ -995,18 +814,10 @@ impl BirdNetModel {
         })?;
         let batch_size = windows.len();
         let mut buf = vec![0.0_f32; batch_size * expected_len];
-        for (b, w) in windows.iter().enumerate() {
-            if w.audio.len() * 2 < expected_len {
-                return Err(InferenceError::Shape(format!(
-                    "input is {} values but this model takes {expected_len} ({:?}); \
-                     that is too far short to be a partial window",
-                    w.audio.len(),
-                    self.input_shape
-                )));
-            }
+        for (w, dst_row) in windows.iter().zip(buf.chunks_exact_mut(expected_len)) {
+            self.check_window_len(w.audio.len(), expected_len)?;
             let copy_len = w.audio.len().min(expected_len);
-            let dst = &mut buf[b * expected_len..b * expected_len + copy_len];
-            dst.copy_from_slice(&w.audio[..copy_len]);
+            dst_row[..copy_len].copy_from_slice(&w.audio[..copy_len]);
         }
         let shape = if matches!(self.input_shape.as_slice(), [_, 1, _]) {
             vec![batch_size, 1, expected_len]
@@ -1019,34 +830,22 @@ impl BirdNetModel {
     /// Build the input tensor from audio samples.
     ///
     /// Pads or truncates audio to match expected input length.
-    /// For fully-dynamic shapes (V3.0 preview), defaults to 144 000 samples (32 kHz × 4.5 s).
+    /// For fully-dynamic shapes, uses `self.dynamic_window_samples` (96 000 =
+    /// 3.0 s @ 32 kHz for BirdNET+ V3.0.1; 144 000 = 4.5 s @ 32 kHz for legacy
+    /// V3.0-preview3).
     fn build_input_tensor(&self, audio: &[f32]) -> Result<Tensor<f32>, InferenceError> {
-        let expected_len = expected_input_length(&self.input_shape).ok_or_else(|| {
+        let expected_len = expected_input_length_with_dynamic_window(
+            &self.input_shape,
+            self.dynamic_window_samples,
+        )
+        .ok_or_else(|| {
             InferenceError::Shape(format!(
                 "unsupported input shape: {:?}, expected [1, N] or [1, 1, N]",
                 self.input_shape
             ))
         })?;
 
-        // Padding is for a ragged edge — the last chunk of a recording that
-        // ran out of audio — and that is a few per cent at most. A slice less
-        // than half the expected width is not a short chunk; it is different
-        // data, and filling the rest with silence turns a category error into
-        // a confident wrong answer.
-        //
-        // This is exactly how the V2.4 mel misrouting stayed invisible: a
-        // 36 096-value mel spectrogram was padded to 144 000 and inferred on,
-        // with no error, no warning, and three-quarters of the tensor zero.
-        if audio.len() * 2 < expected_len {
-            return Err(InferenceError::Shape(format!(
-                "input is {} values but this model takes {expected_len} ({:?}); \
-                 that is too far short to be a partial window, so it is most likely \
-                 the wrong kind of data — check whether the pipeline is sending a \
-                 mel spectrogram to a waveform model",
-                audio.len(),
-                self.input_shape
-            )));
-        }
+        self.check_window_len(audio.len(), expected_len)?;
 
         let mut padded = vec![0.0_f32; expected_len];
         let copy_len = audio.len().min(expected_len);
@@ -1086,20 +885,18 @@ impl BirdNetModel {
     /// feed this model.
     ///
     /// * Fixed-shape models report their own training length directly.
-    /// * **Dynamic-shape models** (BirdNET+ V3.0 preview, `[1, 1]`) accept any
-    ///   length, but they were trained on longer windows than the V2.4
-    ///   default of 3.0 s. Empirically, the preview3 model peaks at
-    ///   ~4.5 s of audio: on the bundled `Pica_pica_30s.wav` fixture the
-    ///   best-chunk Eurasian Magpie confidence climbs from 0.52 at
-    ///   3.0 s × 32 kHz (96 000 samples) to 0.72 at 4.5 s × 32 kHz
-    ///   (144 000 samples). We therefore default the dynamic case to
-    ///   144 000 samples — the same numeric chunk size V2.4 used, just
-    ///   at the lower sample rate.
-    /// * The chunk-length sweep that justifies the default lives in
-    ///   `docs/architecture/15-model-chunking.md`.
+    /// * **Dynamic-shape BirdNET+ V3.0.1** (`birdnet_id`-keyed 12K labels) uses
+    ///   96 000 samples (3.0 s × 32 kHz), matching upstream BirdNET-Analyzer v3.0.0.
+    /// * **Legacy dynamic-shape BirdNET+ V3.0 preview** (11K labels without
+    ///   `birdnet_id`) keeps 144 000 samples (4.5 s × 32 kHz): empirically,
+    ///   preview3 peaks at ~4.5 s (`Pica_pica_30s.wav` climbs from 0.52 at
+    ///   3.0 s to 0.72 at 4.5 s; see `docs/architecture/15-model-chunking.md`).
     #[must_use]
     pub fn recommended_chunk_samples(&self) -> usize {
-        recommended_chunk_samples_from_shape(&self.input_shape)
+        recommended_chunk_samples_from_shape_with_dynamic_window(
+            &self.input_shape,
+            self.dynamic_window_samples,
+        )
     }
 
     /// Recommended chunk length, in seconds, derived from the model's
@@ -1118,34 +915,30 @@ impl BirdNetModel {
 
     /// What this model needs fed to it (`G-10` Stage 1).
     ///
-    /// Derived from the ONNX input shape, so sample rate, window length and
-    /// input format are three separate declared facts rather than one guess
-    /// standing in for the other two.
+    /// Derived from the ONNX input shape (and label family for dynamic-shape
+    /// models), so sample rate, window length and input format are three
+    /// separate declared facts rather than one guess standing in for the other
+    /// two.
     #[must_use]
     pub fn input_spec(&self) -> InputSpec {
-        input_spec_from_shape(&self.input_shape)
+        input_spec_from_shape_with_dynamic_window(&self.input_shape, self.dynamic_window_samples)
     }
 
-    /// Returns `true` if this model is fed the waveform directly.
+    /// Returns `true` because every loaded [`BirdNetModel`] consumes raw mono
+    /// audio waveforms directly (`refuse_mel_spectrogram_input` rejects 2D
+    /// mel-spectrogram graphs at load time).
     ///
-    /// # What this used to be, and why it was wrong
+    /// # Historical context
     ///
-    /// This was `infer_sample_rate() == 32_000`: V3.0 is 32 kHz and takes the
-    /// waveform, so 32 kHz was read as meaning "waveform". The two are
-    /// unrelated, and the consequence was not academic. BirdNET V2.4 declares
-    /// `[1, 144_000]` — exactly 48 kHz × 3 s, a **sample count** — so it is a
-    /// waveform model too, but being 48 kHz it was routed down the mel branch:
-    /// the pipeline computed a 128 × 282 = 36 096-value mel spectrogram and
-    /// `BirdNetModel::build_input_tensor` zero-filled the remaining 107 904
-    /// slots of a 144 000-wide tensor. Three-quarters of every V2.4 inference
-    /// was zeros, and nothing reported it.
-    ///
-    /// The format now comes from the shape's rank and middle dimension, which
-    /// is a property of the model file rather than a coincidence between the
-    /// two models that happened to ship first.
+    /// This used to be `infer_sample_rate() == 32_000`: V3.0 is 32 kHz and
+    /// takes the waveform, so 32 kHz was read as meaning "waveform", which
+    /// misrouted BirdNET V2.4 (`[1, 144_000]`, 48 kHz × 3 s) down a mel branch.
+    /// Input format is now derived from the tensor shape in
+    /// [`input_spec_from_shape`], and mel-spectrogram classifiers are rejected
+    /// before a [`BirdNetModel`] can be constructed.
     #[must_use]
-    pub fn expects_raw_audio(&self) -> bool {
-        self.input_spec().is_waveform()
+    pub const fn expects_raw_audio(&self) -> bool {
+        true
     }
 
     /// Get the label set.
@@ -1153,12 +946,6 @@ impl BirdNetModel {
         &self.labels
     }
 
-    /// The width of this classifier's embedding output, or `None` when it
-    /// exposes none.
-    ///
-    /// A chained head declares the width it consumes — `BattyBirdNET` wants
-    /// 1024, which is BirdNET **v2.4**'s. BirdNET+ V3.0 emits 1280 and Perch
-    /// v2 emits 1536, so the widths are how a mispaired chain is caught before
     /// Whether this ONNX model accepts a dynamic batch axis (`dim[0] < 0`).
     #[must_use]
     pub const fn has_dynamic_batch(&self) -> bool {
@@ -1172,7 +959,13 @@ impl BirdNetModel {
     }
 
     /// The width of this classifier's embedding vector (e.g. `1280` on
-    /// BirdNET+ V3.0.1, `1536` on Perch v2), cached at load time.
+    /// BirdNET+ V3.0.1, `1536` on Perch v2), or `None` when the model exposes
+    /// no embedding output.
+    ///
+    /// A chained head declares the width it consumes — `BattyBirdNET` wants
+    /// 1024, which is BirdNET **v2.4**'s. BirdNET+ V3.0 emits 1280 and Perch
+    /// v2 emits 1536, so the widths are how a mispaired chain is caught before
+    /// inference.
     #[must_use]
     pub const fn embedding_width(&self) -> Option<usize> {
         self.embedding_dim
@@ -1332,6 +1125,177 @@ impl BirdNetModel {
     /// confidence threshold alone with `None`. See [`SpeciesBars`].
     pub fn set_storable_bars(&mut self, bars: Option<SpeciesBars>) {
         self.storable = bars;
+    }
+}
+
+/// Disjoint borrow of [`BirdNetModel`]'s scoring state (everything except
+/// `session`) so `predict_chunk` and `predict_chunks_batch` can score directly
+/// against zero-copy ONNX output slices and extract embeddings only for chunks
+/// that actually produced detections.
+struct RowScorer<'a> {
+    labels: &'a LabelSet,
+    config: &'a ModelConfig,
+    output_scale: OutputScale,
+    human_indices: &'a [usize],
+    noise_indices: &'a [usize],
+    storable: Option<&'a SpeciesBars>,
+    last_scores: &'a mut Vec<f32>,
+    last_non_finite: &'a mut usize,
+    warned_label_count_mismatch: &'a mut bool,
+    warned_non_finite: &'a mut bool,
+}
+
+impl RowScorer<'_> {
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "internal row scorer shared by single-chunk and batched inference"
+    )]
+    fn score_row(
+        &mut self,
+        flat_logits: &[f32],
+        date: &str,
+        time: &str,
+        start_secs: f32,
+        end_secs: f32,
+        week: u32,
+    ) -> ChunkPrediction {
+        let model_output_count = flat_logits.len();
+
+        // A detection's timestamp is the moment the *chunk* was heard, not the
+        // moment its recording began (BirdNET-Pi `Detection.__init__` adds
+        // `start_secs` to the file's start timestamp).
+        let (date, time) = crate::civil::shift_datetime(date, time, f64::from(start_secs))
+            .unwrap_or_else(|| (date.to_string(), time.to_string()));
+
+        let mut detections = Vec::new();
+
+        // Every conversion of a raw output to a confidence below goes through
+        // this one object, so the detections, the kept scores, the privacy gate
+        // and the noise filter cannot disagree about what a number means.
+        let scoring = Scoring::new(self.output_scale, self.config.sensitivity, flat_logits);
+        self.last_scores.clear();
+        self.last_scores.reserve(flat_logits.len());
+        for (i, &raw) in flat_logits.iter().enumerate() {
+            let confidence = scoring.confidence(raw);
+            // Kept for every class, before either cut below: a species this
+            // window did not report is still a species the window scored.
+            self.last_scores.push(if raw.is_finite() {
+                confidence
+            } else {
+                f32::NAN
+            });
+
+            // Held to its species' storable bar as well as the floor, before
+            // the top-N cut below (ACC-04): a class the station would drop
+            // must not take a slot from one it would store. Non-animal sound
+            // classes (Engine, Wind, Vehicle, Speech, ...) are likewise
+            // excluded before top-N — privacy and noise rules read them
+            // directly from `flat_logits` via `human_indices`/`noise_indices`.
+            if confidence >= self.config.confidence_threshold
+                && let Some(label) = self.labels.get(i)
+                && !crate::detection::sound_class::is_sound_label(label)
+                && self
+                    .storable
+                    .is_none_or(|bars| bars.admits(&label.scientific_name, confidence))
+            {
+                detections.push(Detection {
+                    date: date.clone(),
+                    time: time.clone(),
+                    scientific_name: label.scientific_name.clone(),
+                    common_name: label.common_name.clone(),
+                    confidence,
+                    start: start_secs,
+                    stop: end_secs,
+                    week,
+                    file_name_extr: None,
+                    model_id: None,
+                    agreeing_models: None,
+                    model_scores: Vec::new(),
+                });
+            }
+        }
+
+        if BirdNetModel::should_warn_label_count_mismatch(
+            model_output_count,
+            self.labels.len(),
+            *self.warned_label_count_mismatch,
+        ) {
+            *self.warned_label_count_mismatch = true;
+            tracing::warn!(
+                model_outputs = model_output_count,
+                labels = self.labels.len(),
+                "model output dimension does not match the loaded label count; species are \
+                 mapped positionally and may be wrong or truncated — verify the model and \
+                 labels file are a matched pair"
+            );
+        }
+
+        let non_finite_scores = flat_logits.iter().filter(|v| !v.is_finite()).count();
+        *self.last_non_finite = non_finite_scores;
+        if let Some(non_finite) =
+            BirdNetModel::non_finite_to_warn(flat_logits, *self.warned_non_finite)
+        {
+            *self.warned_non_finite = true;
+            tracing::warn!(
+                non_finite,
+                outputs = flat_logits.len(),
+                "the model produced non-finite scores (NaN or infinity); they are never \
+                 reported as detections, and a human-class score that is not finite \
+                 masks the clip. A model that does this is damaged or mis-quantised; \
+                 replace the model file with a fresh download"
+            );
+        }
+
+        // Sort by confidence descending with a total order (NaN-safe).
+        detections.sort_by(|a, b| b.confidence.total_cmp(&a.confidence));
+
+        // Take top-N, of the candidates the station could store.
+        detections.truncate(self.config.top_n);
+
+        // The human score comes from the same output, before either cut above.
+        let human_score = self
+            .human_indices
+            .iter()
+            .filter_map(|&i| flat_logits.get(i))
+            .map(|&raw| scoring.human_confidence(raw))
+            .fold(0.0_f32, f32::max);
+
+        // The watched noise classes, likewise before either cut.
+        let loudest_noise = self
+            .noise_indices
+            .iter()
+            .filter_map(|&i| Some((i, *flat_logits.get(i)?)))
+            .map(|(i, raw)| (i, scoring.confidence(raw)))
+            .max_by(|a, b| a.1.total_cmp(&b.1))
+            .and_then(|(i, confidence)| {
+                let label = self.labels.get(i)?;
+                Some(Detection {
+                    date: date.clone(),
+                    time: time.clone(),
+                    scientific_name: label.scientific_name.clone(),
+                    common_name: label.common_name.clone(),
+                    confidence,
+                    start: start_secs,
+                    stop: end_secs,
+                    week,
+                    file_name_extr: None,
+                    model_id: None,
+                    agreeing_models: None,
+                    model_scores: Vec::new(),
+                })
+            });
+
+        let human_rank = human_rank(flat_logits, self.human_indices);
+
+        ChunkPrediction {
+            detections,
+            human_score,
+            human_rank,
+            loudest_noise,
+            embedding: None,
+            embeddings_by_model: Vec::new(),
+            non_finite_scores,
+        }
     }
 }
 

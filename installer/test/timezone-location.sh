@@ -104,7 +104,7 @@ quiet 40.0 banana +0000 UTC "an unreadable longitude is not judged"
 echo
 echo "=== 3. the prompt calls it, and it cannot stop the installer ==="
 body="$(sed -n '/^prompt_station_settings()/,/^}/p' "${LIB}")"
-if grep -A3 'success "Location:' <<<"${body}" | grep -q 'warn_if_timezone_mismatches_location'; then
+if grep -q 'warn_if_timezone_mismatches_location' < <(grep -A3 'success "Location:' <<<"${body}"); then
     pass "prompt_station_settings checks the zone right after the coordinates are accepted"
 else
     fail "prompt_station_settings never calls warn_if_timezone_mismatches_location"

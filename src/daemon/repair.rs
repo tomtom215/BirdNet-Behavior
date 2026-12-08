@@ -455,16 +455,7 @@ impl<S: Station> Repair<S> {
             // loaded this file (not when the file was deliberately skipped for
             // `DoesNotFit`, `MemoryUnknown`, `NoCoordinates`, or `NotConfigured`).
             let models = self.station.models();
-            let active_reader = match w.file.reader {
-                Reader::Primary => models.detector == DetectorState::Running,
-                Reader::Extra => models.classifiers.iter().any(|c| {
-                    !c.primary
-                        && (c.model_path == w.file.path
-                            || c.labels_path.as_deref() == Some(w.file.path.as_path()))
-                        && matches!(c.status, ClassifierStatus::Judging { .. })
-                }),
-                Reader::Filter => matches!(models.occurrence_filter, FilterState::Active { .. }),
-            };
+            let active_reader = is_active_reader(w.file.reader, &w.file.path, &models);
             t.loaded_damaged = state == Some(FileState::Damaged) && active_reader;
         }
         if state == Some(FileState::Verified) {
@@ -585,6 +576,23 @@ impl<S: Station> Repair<S> {
                 Look::Nothing
             }
         }
+    }
+}
+
+/// Whether `reader` actually loaded `path` into the running station.
+///
+/// Extracted so every boolean and equality boundary of the extra-classifier
+/// matcher is directly unit-testable (and cannot silently lose restart
+/// detection on a damaged extra model or its labels).
+fn is_active_reader(reader: Reader, path: &Path, models: &ModelsState) -> bool {
+    match reader {
+        Reader::Primary => models.detector == DetectorState::Running,
+        Reader::Extra => models.classifiers.iter().any(|c| {
+            !c.primary
+                && (c.model_path == path || c.labels_path.as_deref() == Some(path))
+                && matches!(c.status, ClassifierStatus::Judging { .. })
+        }),
+        Reader::Filter => matches!(models.occurrence_filter, FilterState::Active { .. }),
     }
 }
 
@@ -1310,5 +1318,95 @@ mod tests {
             reverify(dir.path(), &named_by(&labels))
         });
         assert!(!said.contains(WARNING), "named by its labels: {said}");
+    }
+
+    #[test]
+    fn is_active_reader_matches_only_judging_extra_classifiers_by_model_or_labels_path() {
+        let primary_model = PathBuf::from("/models/birdnet-v3.onnx");
+        let primary_labels = PathBuf::from("/models/birdnet-v3_labels.csv");
+        let extra_model = PathBuf::from("/models/perch-v2.onnx");
+        let extra_labels = PathBuf::from("/models/perch-v2_labels.csv");
+        let other_model = PathBuf::from("/models/other.onnx");
+        let other_labels = PathBuf::from("/models/other_labels.csv");
+
+        let judging_extra = ModelsState {
+            detector: DetectorState::Running,
+            classifiers: vec![
+                ClassifierState {
+                    id: "birdnet-v3".into(),
+                    primary: true,
+                    model_path: primary_model.clone(),
+                    labels_path: Some(primary_labels.clone()),
+                    status: ClassifierStatus::Judging {
+                        sources: Vec::new(),
+                        unrouted_sources: false,
+                    },
+                },
+                ClassifierState {
+                    id: "perch-v2".into(),
+                    primary: false,
+                    model_path: extra_model.clone(),
+                    labels_path: Some(extra_labels.clone()),
+                    status: ClassifierStatus::Judging {
+                        sources: Vec::new(),
+                        unrouted_sources: false,
+                    },
+                },
+                ClassifierState {
+                    id: "other".into(),
+                    primary: false,
+                    model_path: other_model.clone(),
+                    labels_path: Some(other_labels.clone()),
+                    status: ClassifierStatus::left_out(
+                        ClassifierFault::DoesNotFit,
+                        "not enough RAM",
+                    ),
+                },
+            ],
+            occurrence_filter: FilterState::off(
+                birdnet_core::inference::model_state::FilterOff::NotConfigured,
+                "off",
+            ),
+        };
+
+        // Matches judging extra by model path OR by labels path.
+        assert!(is_active_reader(
+            Reader::Extra,
+            &extra_model,
+            &judging_extra
+        ));
+        assert!(is_active_reader(
+            Reader::Extra,
+            &extra_labels,
+            &judging_extra
+        ));
+        // Primary paths are NOT matched by Reader::Extra (kills delete `!`).
+        assert!(!is_active_reader(
+            Reader::Extra,
+            &primary_model,
+            &judging_extra
+        ));
+        assert!(!is_active_reader(
+            Reader::Extra,
+            &primary_labels,
+            &judging_extra
+        ));
+        // A LeftOut extra classifier is NOT active even though its path matches.
+        assert!(!is_active_reader(
+            Reader::Extra,
+            &other_model,
+            &judging_extra
+        ));
+        assert!(!is_active_reader(
+            Reader::Extra,
+            &other_labels,
+            &judging_extra
+        ));
+        // An unrelated path is NOT active even though an extra classifier is judging.
+        assert!(!is_active_reader(
+            Reader::Extra,
+            Path::new("/models/unrelated.onnx"),
+            &judging_extra
+        ));
     }
 }

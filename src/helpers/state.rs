@@ -390,49 +390,70 @@ pub fn info_site(cli: &Cli, config: Option<&birdnet_core::config::Config>) -> St
 }
 
 /// Load the eBird species codes for the species page's "View on eBird" link
-/// (NP-1), from the metadata model's label file when one is configured.
+/// (NP-1), from both the classifier's label file (`--labels` / `LABELS_PATH`,
+/// where BirdNET+ V3.0.1 CSV stores its `ebird_code` column) and the metadata
+/// model's label file (`--metadata-labels` / `METADATA_LABELS_PATH`, where
+/// BirdNET V2.4 / legacy V3.0-preview3 geomodels store eBird codes).
 ///
-/// The path is resolved exactly as the daemon resolves it
-/// (`--metadata-labels`, else `METADATA_LABELS_PATH`). A file that does not
-/// parse is reported and skipped here: the daemon refuses to start on it with
-/// its own message, and the web layer's only stake is the link.
+/// A file that does not parse is reported and skipped here: the daemon refuses
+/// to start on it with its own message, and the web layer's only stake is the
+/// link.
 pub fn init_species_codes(
     state: birdnet_web::state::AppState,
     cli: &Cli,
     config: Option<&birdnet_core::config::Config>,
 ) -> birdnet_web::state::AppState {
-    let path = cli
+    let classifier_path = classifier_label_path(cli, config);
+    let metadata_path = cli
         .metadata_labels
         .clone()
         .or_else(|| config?.get("METADATA_LABELS_PATH").map(PathBuf::from));
-    let Some(path) = path else {
-        tracing::info!(
-            "no metadata label file configured: species pages will not link to eBird (the geomodel's label file supplies the species codes)"
-        );
+
+    let mut sources: Vec<PathBuf> = Vec::with_capacity(2);
+    if let Some(p) = classifier_path {
+        sources.push(p);
+    }
+    if let Some(p) = metadata_path
+        && !sources.contains(&p)
+    {
+        sources.push(p);
+    }
+
+    if sources.is_empty() {
+        tracing::info!("no label files configured: species pages will not link to eBird");
         return state;
-    };
-    match birdnet_core::inference::labels::LabelSet::load(&path) {
-        Ok(labels) => {
-            let codes: Vec<(String, String)> = labels
-                .species_codes()
-                .map(|(sci, code)| (sci.to_string(), code.to_string()))
-                .collect();
-            tracing::info!(
-                path = %path.display(),
-                species_with_code = codes.len(),
-                "eBird species codes loaded for the species page link"
-            );
-            state.with_species_codes(codes)
-        }
-        Err(e) => {
-            tracing::warn!(
-                path = %path.display(),
-                error = %e,
-                "metadata label file could not be read: species pages will not link to eBird"
-            );
-            state
+    }
+
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut codes: Vec<(String, String)> = Vec::new();
+    for path in &sources {
+        match birdnet_core::inference::labels::LabelSet::load(path) {
+            Ok(labels) => {
+                let mut added = 0_usize;
+                for (sci, code) in labels.species_codes() {
+                    if seen.insert(sci.to_ascii_lowercase()) {
+                        codes.push((sci.to_owned(), code.to_owned()));
+                        added += 1;
+                    }
+                }
+                if added > 0 {
+                    tracing::info!(
+                        path = %path.display(),
+                        species_with_code = added,
+                        "eBird species codes loaded for the species page link"
+                    );
+                }
+            }
+            Err(e) => {
+                tracing::warn!(
+                    path = %path.display(),
+                    error = %e,
+                    "label file could not be read: skipping it for eBird species links"
+                );
+            }
         }
     }
+    state.with_species_codes(codes)
 }
 
 /// Load the taxonomy the species pages browse by (`G-15`), from the
@@ -736,6 +757,34 @@ mod tests {
         cli.metadata_labels = Some(dir.path().join("missing.txt"));
         let state = init_species_codes(test_state(), &cli, None);
         assert_eq!(state.ebird_species_code("Buteo albonotatus"), None);
+    }
+
+    #[test]
+    fn species_codes_load_from_v301_classifier_csv_even_when_geomodel_v4_tsv_uses_birdnet_ids() {
+        let dir = tempfile::tempdir().unwrap();
+        let v301_csv = dir.path().join("birdnet-v3_labels.csv");
+        let geomodel_tsv = dir.path().join("birdnet-v3-geomodel_labels.tsv");
+        std::fs::write(
+            &v301_csv,
+            "idx;birdnet_id;ebird_code;class;order;sci_name;com_name\n\
+             0;BN00001;eurbla;Aves;Passeriformes;Turdus merula;Eurasian Blackbird\n\
+             1;BN00002;tawowl1;Aves;Strigiformes;Strix aluco;Tawny Owl\n",
+        )
+        .unwrap();
+        std::fs::write(
+            &geomodel_tsv,
+            "BN00001\tTurdus merula\tEurasian Blackbird\n\
+             BN00002\tStrix aluco\tTawny Owl\n",
+        )
+        .unwrap();
+
+        let cfg = config_with(&[
+            ("LABELS_PATH", v301_csv.to_str().unwrap()),
+            ("METADATA_LABELS_PATH", geomodel_tsv.to_str().unwrap()),
+        ]);
+        let state = init_species_codes(test_state(), &default_cli(), Some(&cfg));
+        assert_eq!(state.ebird_species_code("Turdus merula"), Some("eurbla"));
+        assert_eq!(state.ebird_species_code("Strix aluco"), Some("tawowl1"));
     }
 
     // ── init_site_name ─────────────────────────────────────────────────

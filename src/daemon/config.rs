@@ -292,6 +292,28 @@ pub(super) fn parse_flag(raw: &str) -> Option<bool> {
     }
 }
 
+/// Resolve `BIRDNET_CAPTURE_EMBEDDINGS` from an optional raw string value,
+/// returning `(enabled, optional_warning)` so typos like `"treu"` surface a
+/// warning instead of silently turning off embedding capture.
+#[must_use]
+pub(super) fn resolve_capture_embeddings_flag(raw: Option<&str>) -> (bool, Option<String>) {
+    let Some(raw) = raw else {
+        return (false, None);
+    };
+    parse_flag(raw).map_or_else(
+        || {
+            (
+                false,
+                Some(format!(
+                    "BIRDNET_CAPTURE_EMBEDDINGS={raw:?} is not a recognised yes/no value; \
+                     embedding capture stays off (use true/false, yes/no, on/off, or 1/0)"
+                )),
+            )
+        },
+        |v| (v, None),
+    )
+}
+
 /// Resolve the dynamic-threshold configuration from the environment.
 ///
 /// Every key is optional and off is the default. A malformed value falls back
@@ -1180,6 +1202,30 @@ mod tests {
         let cfg = build_model_config(0.5, 0.9);
         assert!((cfg.sensitivity - 0.5).abs() < f32::EPSILON);
         assert!((cfg.confidence_threshold - 0.9).abs() < f32::EPSILON);
+
+        // Explicitly exercise both values of `sensitivity_explicit` so a
+        // delete-field mutant cannot hide behind `ModelConfig::default()`.
+        let implicit = build_model_config_with_explicit(1.25, false, 0.7);
+        assert!(!implicit.sensitivity_explicit);
+        let explicit = build_model_config_with_explicit(1.25, true, 0.7);
+        assert!(explicit.sensitivity_explicit);
+    }
+
+    #[test]
+    fn resolve_capture_embeddings_flag_warns_on_typos_and_honours_both_states() {
+        assert_eq!(resolve_capture_embeddings_flag(None), (false, None));
+        assert_eq!(resolve_capture_embeddings_flag(Some("true")), (true, None));
+        assert_eq!(
+            resolve_capture_embeddings_flag(Some("false")),
+            (false, None)
+        );
+        let (enabled, warn) = resolve_capture_embeddings_flag(Some("treu"));
+        assert!(!enabled);
+        assert!(
+            warn.as_deref()
+                .is_some_and(|w| w.contains("BIRDNET_CAPTURE_EMBEDDINGS")),
+            "{warn:?}"
+        );
     }
 
     // ── build_species_filter_config ─────────────────────────────────────

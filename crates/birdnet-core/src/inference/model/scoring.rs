@@ -250,10 +250,17 @@ pub fn compute_confidence(raw: f32, sensitivity: f32, is_probability: bool) -> f
 /// The sigmoid slope a logit-output (V2.4) model's `SENSITIVITY` setting
 /// stands for: `clamp(2 − sensitivity, 0.5, 1.5)`, BirdNET-Pi's mapping.
 ///
+/// Non-finite inputs (`NaN`, `±Inf`) return the neutral slope `1.0` so a
+/// corrupted sensitivity setting can never turn every logit confidence into
+/// `NaN` (`f32::clamp` preserves `NaN`).
+///
 /// Public so the settings form and the documentation can state the same
 /// arithmetic the model applies.
 #[must_use]
 pub const fn logit_slope(sensitivity: f32) -> f32 {
+    if !sensitivity.is_finite() {
+        return 1.0;
+    }
     (2.0 - sensitivity).clamp(0.5, 1.5)
 }
 

@@ -32,7 +32,9 @@ use deliver::{
     post_soundscape_for_row, record_notification,
 };
 use thresholds::{DynamicThresholdState, ThresholdCache};
-pub(super) use thresholds::{PublishedFloor, db_model_scores, lowest_threshold};
+pub(super) use thresholds::{
+    PublishedFloor, db_model_scores, flatten_min_thresholds, lowest_threshold,
+};
 
 /// What the station and this run were when a row was written — the columns
 /// BirdNET-Pi has always filled and this daemon left NULL (R-2 / UP-1).
@@ -163,6 +165,16 @@ fn judged_by_an_accepting_classifier(
     else {
         return event;
     };
+    // If the detection switched to a different classifier, drop any captured
+    // embedding from the previous classifier so it can never be tagged with the
+    // accepting classifier's `model_sha256`.
+    if event
+        .embedding
+        .as_ref()
+        .is_some_and(|emb| emb.model_id.as_deref() != Some(model_id.as_str()))
+    {
+        event.embedding = None;
+    }
     event.detection.model_id = Some(model_id);
     event.detection.confidence = score;
     event.detection.start = start;
@@ -208,7 +220,9 @@ pub(super) fn event_processor(
     threshold_floor: Option<PublishedFloor>,
 ) {
     tracing::debug!("event processor started");
-    let mut threshold_cache = ThresholdCache::new(species_thresholds).publishing(threshold_floor);
+    let mut threshold_cache = ThresholdCache::new(species_thresholds)
+        .with_scoped_from(&state)
+        .publishing(threshold_floor);
     // Asked about every detection, so it must not wait on the client: a send
     // holds the client's lock for its whole round trip (see
     // `apprise::Client::gatekeeper`). Taken once, before the first event.
@@ -797,9 +811,10 @@ pub(super) fn event_processor(
                 );
             }
             if inserted.is_ok()
-                && let Some(raw_emb) = event.embedding.as_deref()
+                && let Some(captured) = event.embedding.as_ref()
+                && captured.model_id.as_deref() == detection.model_id.as_deref()
                 && let Some(model_sha) = provenance.sha256_for(detection.model_id.as_deref())
-                && let Some((unit, norm)) = birdnet_core::embeddings::l2_normalize(raw_emb)
+                && let Some((unit, norm)) = birdnet_core::embeddings::l2_normalize(&captured.vector)
             {
                 let vector_f16 = birdnet_core::embeddings::encode_f16_le(&unit);
                 let dim = i64::try_from(unit.len()).unwrap_or(0);
@@ -1453,10 +1468,7 @@ pub(super) fn event_processor(
                 common_name: detection.common_name.clone(),
                 confidence: detection.confidence,
                 confidence_pct: confidence_pct_round(detection.confidence),
-                file_name: detection
-                    .file_name_extr
-                    .clone()
-                    .or_else(|| (!file_str.is_empty()).then(|| file_str.clone())),
+                file_name: mqtt_payload_file_name(detection.file_name_extr.as_deref(), &file_str),
                 rtsp_id: event
                     .source_file
                     .file_name()
@@ -1507,4 +1519,13 @@ pub(super) fn event_processor(
             "event processed"
         );
     }
+}
+
+/// Choose the recording filename advertised in an MQTT detection payload: the
+/// extracted clip filename when present, else the stored `File_Name` when
+/// non-empty.
+fn mqtt_payload_file_name(file_name_extr: Option<&str>, file_str: &str) -> Option<String> {
+    file_name_extr
+        .map(str::to_owned)
+        .or_else(|| (!file_str.is_empty()).then(|| file_str.to_owned()))
 }

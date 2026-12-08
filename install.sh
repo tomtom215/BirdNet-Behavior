@@ -1940,7 +1940,9 @@ EOF
     # the names an earlier installer gave them; the binary adopted them, and
     # nothing names the old ones now.
     move_config_off_legacy_names
-    if [ "${GEOMODEL_INSTALLED:-0}" = "1" ] || [ "${RANGE_FILTER_INSTALLED:-0}" = "1" ]; then
+    if [ "${GEOMODEL_INSTALLED:-0}" = "1" ]; then
+        success "Species occurrence filtering is ON (threshold SF_THRESH, default 0.10)."
+    elif [ "${RANGE_FILTER_INSTALLED:-0}" = "1" ]; then
         success "Species occurrence filtering is ON (threshold SF_THRESH, default 0.03)."
     fi
 }

@@ -194,7 +194,7 @@ if [ -n "$BNB_DB" ]; then
     > "$CONFIG_DIR/birdnet.conf"
 
   before="$("$BIN" --config "$CONFIG_DIR/birdnet.conf" --migration-report 2>/dev/null || true)"
-  if printf '%s' "$before" | grep -q "Schema"; then
+  if grep -q "Schema" <<<"$before"; then
     note "ok" "--migration-report runs read-only under hardening"
   else
     note "FAIL" "--migration-report produced nothing"

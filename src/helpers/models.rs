@@ -564,7 +564,7 @@ pub fn switch_classifier(
     model_dir: &std::path::Path,
 ) -> i32 {
     use birdnet_integrations::model_catalog::{
-        CATALOG, Rehash, Use, find, installed_paths, installed_state, occurrence_filter_for,
+        CATALOG, Rehash, Use, find, installed_paths, installed_state,
     };
 
     let id = id.trim();
@@ -607,20 +607,7 @@ pub fn switch_classifier(
         return 1;
     };
 
-    let paired_filter = occurrence_filter_for(entry.id).and_then(|filter| {
-        let fstate = installed_state(filter, model_dir, Rehash::Always);
-        if fstate.is_verified() {
-            let (fm, fl) = installed_paths(filter, model_dir);
-            Some((filter.id, fm, fl))
-        } else {
-            eprintln!(
-                "Note: paired occurrence filter `{}` is not installed/verified yet; \
-                 install it with `birdnet-behavior --install-model {}` to enable range filtering.",
-                filter.id, filter.id
-            );
-            None
-        }
-    });
+    let paired_filter = resolve_paired_filter(entry.id, model_dir);
 
     let existing = if config_path.exists() {
         match std::fs::read_to_string(config_path) {
@@ -676,12 +663,69 @@ pub fn switch_classifier(
             println!("  METADATA_LABELS_PATH={}", fl.display());
         }
     }
+    for conflict_key in ["MODEL_OUTPUT_SCALE", "MODEL_SAMPLE_RATE"] {
+        let active = existing.lines().any(|line| {
+            let trimmed = line.trim();
+            !trimmed.starts_with('#')
+                && trimmed
+                    .split_once('=')
+                    .is_some_and(|(k, _)| k.trim() == conflict_key)
+        });
+        if active {
+            eprintln!(
+                "Warning: {conflict_key} is explicitly set in {}; verify it matches `{id}` \
+                 or comment it out to let the station auto-detect from the ONNX graph.",
+                config_path.display()
+            );
+        }
+    }
+
     println!(
         "\nExisting CONFIDENCE, SENSITIVITY, and SF_THRESH values were left untouched.\n\
          Restart the station to apply the switch; the daemon will record a new\n\
          `analysis_runs` provenance boundary automatically."
     );
     0
+}
+
+/// Resolve the verified occurrence filter to pair with `classifier_id`.
+///
+/// Prefers the catalogue's direct pairing (`occurrence_filter_for`), and falls
+/// back between the FP16 and INT8 BirdNET+ Geomodel V4.0 variants — both share
+/// the exact same 17,612-species `birdnet_id` vocabulary, so switching between
+/// `birdnet-v3` and `birdnet-v3-pruned` keeps an already-verified Geomodel V4.0
+/// active instead of disabling occurrence filtering.
+fn resolve_paired_filter(
+    classifier_id: &str,
+    model_dir: &std::path::Path,
+) -> Option<(&'static str, std::path::PathBuf, Option<std::path::PathBuf>)> {
+    use birdnet_integrations::model_catalog::{
+        Rehash, find, installed_paths, installed_state, occurrence_filter_for,
+    };
+
+    let primary = occurrence_filter_for(classifier_id)?;
+    if installed_state(primary, model_dir, Rehash::Always).is_verified() {
+        let (fm, fl) = installed_paths(primary, model_dir);
+        return Some((primary.id, fm, fl));
+    }
+    let fallback_id = match classifier_id {
+        "birdnet-v3-pruned" => Some("birdnet-v3-geomodel"),
+        "birdnet-v3" => Some("birdnet-v3-geomodel-int8"),
+        _ => None,
+    };
+    if let Some(alt_id) = fallback_id
+        && let Some(alt) = find(alt_id)
+        && installed_state(alt, model_dir, Rehash::Always).is_verified()
+    {
+        let (fm, fl) = installed_paths(alt, model_dir);
+        return Some((alt.id, fm, fl));
+    }
+    eprintln!(
+        "Note: paired occurrence filter `{}` is not installed/verified yet; \
+         install it with `birdnet-behavior --install-model {}` to enable range filtering.",
+        primary.id, primary.id
+    );
+    None
 }
 
 /// Atomically write `bytes` to `path` via sibling `.part`, `fsync`, rename,

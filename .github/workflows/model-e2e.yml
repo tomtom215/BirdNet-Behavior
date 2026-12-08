@@ -103,17 +103,19 @@ jobs:
             bash installer/test/model-e2e.sh
 
       - name: The repair tests against a loopback mirror, with the real V2.4 files
-        # The files the e2e just installed, each verified against the pins.
+        # Default installs now pull BirdNET+ V3.0.1 + Geomodel V4.0, so install
+        # the pinned V2.4 files into a scratch directory with the installed
+        # binary before running the V2.4 mirror-repair integration tests.
         shell: bash
         run: |
           set -eu
-          models="$(getent passwd bnbmodels | cut -d: -f6)/BirdNet-Behavior/models"
-          sudo cp "$models/birdnet-v24.onnx" "$models/birdnet-v24-range-v2.onnx" \
-            "$models/birdnet-v24_labels.txt" "$RUNNER_TEMP/"
-          sudo chmod a+r "$RUNNER_TEMP"/birdnet-v24*
-          BIRDNET_TEST_V24_MODEL="$RUNNER_TEMP/birdnet-v24.onnx" \
-          BIRDNET_TEST_V24_LABELS="$RUNNER_TEMP/birdnet-v24_labels.txt" \
-          BIRDNET_TEST_V24_MDATA="$RUNNER_TEMP/birdnet-v24-range-v2.onnx" \
+          v24_dir="$RUNNER_TEMP/v24-models"
+          mkdir -p "$v24_dir"
+          BIRDNET_MODEL_DIR="$v24_dir" /usr/local/bin/birdnet-behavior --config /dev/null --install-model birdnet-v24
+          BIRDNET_MODEL_DIR="$v24_dir" /usr/local/bin/birdnet-behavior --config /dev/null --install-model birdnet-v24-range-v2
+          BIRDNET_TEST_V24_MODEL="$v24_dir/birdnet-v24.onnx" \
+          BIRDNET_TEST_V24_LABELS="$v24_dir/birdnet-v24_labels.txt" \
+          BIRDNET_TEST_V24_MDATA="$v24_dir/birdnet-v24-range-v2.onnx" \
           BIRDNET_REQUIRE_V24_MODEL=1 \
             cargo test --release --locked --test a_station_fetches_its_damaged_models_again \
               --test a_stop_keeps_the_detections_it_has_not_processed -- --nocapture

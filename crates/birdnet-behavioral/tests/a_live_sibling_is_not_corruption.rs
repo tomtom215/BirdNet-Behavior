@@ -1,5 +1,3 @@
-#![cfg(feature = "analytics")]
-
 //! A lock held by a live sibling is not corruption (DD-25).
 //!
 //! `server.log 01:12:03`: `ERROR analytics database is unusable; quarantining
@@ -11,6 +9,8 @@
 //! The lock is a file lock, so the holder has to be another process: this
 //! test re-runs its own binary as a worker that opens the store and keeps it
 //! open, and asks `open_or_quarantine_with_grace` for the same file.
+
+#![cfg(feature = "analytics")]
 
 use std::path::Path;
 use std::time::Duration;

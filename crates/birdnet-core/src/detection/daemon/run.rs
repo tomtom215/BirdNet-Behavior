@@ -595,6 +595,7 @@ impl DaemonLoop {
         let running = Arc::new(AtomicBool::new(true));
         let running_guard = super::RunningGuard(Arc::clone(&running));
         let heartbeat = Arc::clone(&self.heartbeat);
+        let primary_sensitivity = self.registry.primary().model.config().sensitivity;
         // The `RecommendedWatcher` MUST live for the lifetime of the spawned
         // thread: dropping it stops delivery and closes the channel, and
         // `file_rx` then reports `Disconnected` — silently breaking the watch
@@ -613,6 +614,7 @@ impl DaemonLoop {
             stop_tx,
             heartbeat,
             running,
+            primary_sensitivity,
         })
     }
 

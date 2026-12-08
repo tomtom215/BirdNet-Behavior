@@ -112,49 +112,63 @@ impl AnalyticsDb {
 
         let mut synced = 0_usize;
         let mut array_lit = String::with_capacity(EMBEDDING_ARRAY_DIM * 12);
-        let mut delete_stmt = self.conn.prepare(
-            "DELETE FROM detection_embeddings
-              WHERE file_name = ?1 AND sci_name = ?2 AND model_sha256 = ?3",
-        )?;
-        let mut insert_stmt = self.conn.prepare(
-            "INSERT INTO detection_embeddings
-                (file_name, sci_name, run_id, model_id, model_sha256, vec, l2_norm, created_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, CAST(?6 AS FLOAT[1280]), ?7, ?8)",
-        )?;
 
-        for row_res in rows {
-            let (
-                file_name,
-                sci_name,
-                run_id,
-                model_id,
-                model_sha256,
-                dim,
-                blob,
-                l2_norm,
-                created_at,
-            ) = row_res.map_err(|e| AnalyticsError::InvalidData(format!("sqlite row: {e}")))?;
-            if dim != 1280 || blob.len() != EMBEDDING_ARRAY_DIM * 2 {
-                continue;
-            }
-            if !format_f16_blob_as_duckdb_array(&blob, &mut array_lit) {
-                continue;
-            }
+        // Replace the DuckDB mirror atomically inside one transaction so
+        // inserts run at bulk speed, partial syncs never become visible on
+        // error, and rows pruned/deleted in SQLite are removed from DuckDB.
+        self.conn.execute_batch("BEGIN TRANSACTION;")?;
+        let sync_res: Result<usize, AnalyticsError> = (|| {
+            self.conn.execute("DELETE FROM detection_embeddings", [])?;
+            let mut insert_stmt = self.conn.prepare(
+                "INSERT INTO detection_embeddings
+                    (file_name, sci_name, run_id, model_id, model_sha256, vec, l2_norm, created_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, CAST(?6 AS FLOAT[1280]), ?7, ?8)",
+            )?;
 
-            delete_stmt.execute(params![&file_name, &sci_name, &model_sha256])?;
-            insert_stmt.execute(params![
-                &file_name,
-                &sci_name,
-                run_id,
-                &model_id,
-                &model_sha256,
-                &array_lit,
-                l2_norm,
-                &created_at
-            ])?;
-            synced += 1;
+            for row_res in rows {
+                let (
+                    file_name,
+                    sci_name,
+                    run_id,
+                    model_id,
+                    model_sha256,
+                    dim,
+                    blob,
+                    l2_norm,
+                    created_at,
+                ) = row_res.map_err(|e| AnalyticsError::InvalidData(format!("sqlite row: {e}")))?;
+                if dim != 1280 || blob.len() != EMBEDDING_ARRAY_DIM * 2 {
+                    continue;
+                }
+                if !l2_norm.is_finite() || !format_f16_blob_as_duckdb_array(&blob, &mut array_lit) {
+                    continue;
+                }
+
+                insert_stmt.execute(params![
+                    &file_name,
+                    &sci_name,
+                    run_id,
+                    &model_id,
+                    &model_sha256,
+                    &array_lit,
+                    l2_norm,
+                    &created_at
+                ])?;
+                synced += 1;
+            }
+            Ok(synced)
+        })();
+
+        match sync_res {
+            Ok(count) => {
+                self.conn.execute_batch("COMMIT;")?;
+                Ok(count)
+            }
+            Err(err) => {
+                let _ = self.conn.execute_batch("ROLLBACK;");
+                Err(err)
+            }
         }
-        Ok(synced)
     }
 
     /// Find the top `limit` acoustically similar detections for
@@ -350,5 +364,21 @@ mod tests {
         assert!(hits[0].cosine_similarity > 0.99);
         assert_eq!(hits[1].file_name, "far.wav");
         assert!(hits[1].cosine_similarity.abs() < 0.01);
+
+        // Deleting a row from SQLite (e.g. retention pruning or deletion) must
+        // remove it from DuckDB on the next sync.
+        sqlite
+            .execute(
+                "DELETE FROM detection_embeddings WHERE file_name = 'far.wav'",
+                [],
+            )
+            .unwrap();
+        let synced_after = analytics.sync_embeddings_from_sqlite(&sqlite).unwrap();
+        assert_eq!(synced_after, 3);
+        let hits_after = analytics
+            .similar_embeddings("q.wav", "Pica pica", "sha_v301", 10)
+            .unwrap();
+        assert_eq!(hits_after.len(), 1);
+        assert_eq!(hits_after[0].file_name, "close.wav");
     }
 }

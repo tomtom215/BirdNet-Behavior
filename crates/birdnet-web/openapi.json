@@ -2876,6 +2876,13 @@
                             "type": "string",
                             "example": "Strix aluco"
                           },
+                          "model_id": {
+                            "type": [
+                              "string",
+                              "null"
+                            ],
+                            "description": "Classifier identifier this learned level belongs to (`null` for legacy/unscoped rows)."
+                          },
                           "display_name": {
                             "type": "string",
                             "description": "The species' name in the station's language."
@@ -3084,6 +3091,15 @@
             "schema": {
               "type": "string"
             }
+          },
+          {
+            "name": "model_id",
+            "in": "query",
+            "required": false,
+            "description": "Optional classifier identifier (e.g. `birdnet-v3`, `perch-v2`) to disambiguate per-model learned levels.",
+            "schema": {
+              "type": "string"
+            }
           }
         ],
         "responses": {
@@ -3110,6 +3126,13 @@
                     "scientific_name": {
                       "type": "string",
                       "example": "Strix aluco"
+                    },
+                    "model_id": {
+                      "type": [
+                        "string",
+                        "null"
+                      ],
+                      "description": "Classifier identifier this learned level belongs to (`null` for legacy/unscoped rows)."
                     },
                     "display_name": {
                       "type": "string",

@@ -2895,6 +2895,14 @@ pub const MIGRATIONS: &[Migration] = &[
         // column lets operator overrides and dynamic-threshold learning stay
         // strictly isolated per classifier, while preserving every existing
         // row with `model_id = NULL` (station-wide / legacy).
+        //
+        // ## Downgrade
+        //
+        // An older binary (< 0.19.0) continues reading `species_thresholds` and
+        // `dynamic_thresholds` and writing `dynamic_thresholds` (which uses
+        // DELETE + INSERT with no `ON CONFLICT`), while writing a new manual
+        // per-species override from a rolled-back binary requires the pre-68
+        // `UNIQUE(sci_name)` constraint (existing overrides remain enforced).
         up_sql: "CREATE TABLE species_thresholds_new (
             id                   INTEGER PRIMARY KEY AUTOINCREMENT,
             sci_name             TEXT    NOT NULL,
@@ -2985,6 +2993,47 @@ pub const MIGRATIONS: &[Migration] = &[
         );
         CREATE INDEX IF NOT EXISTS idx_acoustic_cluster_audit_time
             ON acoustic_cluster_audit(recorded_at);
+
+        CREATE TRIGGER IF NOT EXISTS acoustic_cluster_audit_no_update
+            BEFORE UPDATE ON acoustic_cluster_audit
+        BEGIN
+            SELECT RAISE(ABORT, 'acoustic_cluster_audit is append-only: audit rows cannot be updated');
+        END;
+
+        CREATE TRIGGER IF NOT EXISTS acoustic_cluster_audit_no_delete
+            BEFORE DELETE ON acoustic_cluster_audit
+        BEGIN
+            SELECT RAISE(ABORT, 'acoustic_cluster_audit is append-only: audit rows cannot be deleted');
+        END;
+
+        CREATE TRIGGER IF NOT EXISTS detections_delete_cleans_embeddings
+            AFTER DELETE ON detections
+        WHEN OLD.File_Name IS NOT NULL
+         AND NOT EXISTS (
+             SELECT 1 FROM detections
+              WHERE File_Name = OLD.File_Name AND Sci_Name = OLD.Sci_Name
+         )
+        BEGIN
+            DELETE FROM detection_embeddings
+             WHERE file_name = OLD.File_Name AND sci_name = OLD.Sci_Name;
+            DELETE FROM acoustic_cluster_members
+             WHERE file_name = OLD.File_Name AND sci_name = OLD.Sci_Name;
+        END;
+
+        CREATE TRIGGER IF NOT EXISTS detections_relabel_cleans_embeddings
+            AFTER UPDATE OF Sci_Name ON detections
+        WHEN OLD.Sci_Name IS NOT NEW.Sci_Name
+         AND OLD.File_Name IS NOT NULL
+         AND NOT EXISTS (
+             SELECT 1 FROM detections
+              WHERE File_Name = OLD.File_Name AND Sci_Name = OLD.Sci_Name
+         )
+        BEGIN
+            DELETE FROM detection_embeddings
+             WHERE file_name = OLD.File_Name AND sci_name = OLD.Sci_Name;
+            DELETE FROM acoustic_cluster_members
+             WHERE file_name = OLD.File_Name AND sci_name = OLD.Sci_Name;
+        END;
 
         CREATE TABLE IF NOT EXISTS embedding_probes (
             name             TEXT    PRIMARY KEY,

@@ -308,7 +308,20 @@ impl ChunkLayout {
     clippy::cast_sign_loss
 )]
 pub fn chunk_layout(config: &PipelineConfig, len: usize) -> ChunkLayout {
-    let chunk_samples = (config.chunk_duration_secs * config.target_sample_rate as f32) as usize;
+    if !config.chunk_duration_secs.is_finite()
+        || config.chunk_duration_secs <= 0.0
+        || config.target_sample_rate == 0
+    {
+        return ChunkLayout {
+            len,
+            chunk_samples: 0,
+            step: 0,
+            min_tail: 0,
+            starts: Vec::new(),
+        };
+    }
+    let chunk_samples =
+        ((config.chunk_duration_secs * config.target_sample_rate as f32) as usize).max(1);
     let step = chunk_step_samples(config);
     let min_tail = min_tail_samples(chunk_samples, config.target_sample_rate);
     ChunkLayout {
@@ -526,12 +539,23 @@ fn cut_at_rate(samples: &[f32], pos: usize, len: usize, from: u32, to: u32) -> V
 pub fn chunk_step_samples(config: &PipelineConfig) -> usize {
     let rate = config.target_sample_rate as f32;
     if let Some(step_secs) = config.chunk_step_secs
+        && step_secs.is_finite()
         && step_secs > 0.0
     {
         return ((step_secs * rate) as usize).max(1);
     }
-    let chunk_samples = (config.chunk_duration_secs * rate) as usize;
-    let overlap_samples = (config.chunk_overlap_secs * rate) as usize;
+    let chunk_secs = if config.chunk_duration_secs.is_finite() && config.chunk_duration_secs > 0.0 {
+        config.chunk_duration_secs
+    } else {
+        0.0
+    };
+    let overlap_secs = if config.chunk_overlap_secs.is_finite() && config.chunk_overlap_secs > 0.0 {
+        config.chunk_overlap_secs
+    } else {
+        0.0
+    };
+    let chunk_samples = (chunk_secs * rate) as usize;
+    let overlap_samples = (overlap_secs * rate) as usize;
     chunk_samples.saturating_sub(overlap_samples).max(1)
 }
 
@@ -1024,5 +1048,28 @@ mod chunk_step_tests {
             ..PipelineConfig::default()
         };
         assert!(chunk_step_samples(&config) >= 1);
+    }
+
+    #[test]
+    fn non_positive_or_non_finite_chunk_duration_produces_empty_layout() {
+        for bad in [0.0_f32, -3.0, f32::NAN, f32::INFINITY] {
+            let config = PipelineConfig {
+                target_sample_rate: 32_000,
+                chunk_duration_secs: bad,
+                ..PipelineConfig::default()
+            };
+            let layout = super::chunk_layout(&config, 96_000);
+            assert!(
+                layout.starts.is_empty(),
+                "chunk_duration_secs={bad} must not create chunks"
+            );
+            assert_eq!(layout.chunk_samples, 0);
+        }
+        let zero_rate = PipelineConfig {
+            target_sample_rate: 0,
+            chunk_duration_secs: 3.0,
+            ..PipelineConfig::default()
+        };
+        assert!(super::chunk_layout(&zero_rate, 96_000).starts.is_empty());
     }
 }

@@ -214,6 +214,9 @@ pub(super) fn decide_disposition_for_model(
     dynamic: Option<&DynamicThresholds>,
     now_ms: i64,
 ) -> DispositionDecision {
+    if !confidence.is_finite() {
+        return DispositionDecision::DropBelowGlobal;
+    }
     let adjustment = dynamic.and_then(|d| d.adjustment_for_model(sci_name, model_id, now_ms));
     let adjust = |base: f64| -> f64 { adjustment.map_or(base, |a| a.apply(base)) };
 
@@ -270,30 +273,19 @@ pub(super) fn decide_disposition(
     dynamic: Option<&DynamicThresholds>,
     now_ms: i64,
 ) -> DispositionDecision {
-    // The adjustment is applied in `f64` and to the *stored* value, not to an
-    // `f32` round-trip of it. Taking the threshold through `f32` and back turns
-    // a stored 0.8 into 0.800000011920929, which then appears on the quarantine
-    // row an operator reads — the same single-precision rounding this
-    // function's `f64` comparison exists to avoid.
-    let adjustment = dynamic.and_then(|d| d.adjustment(sci_name, now_ms));
-    let adjust = |base: f64| -> f64 { adjustment.map_or(base, |a| a.apply(base)) };
-
-    if let Some(&threshold) = per_species_thresholds.get(sci_name) {
-        let effective = adjust(threshold);
-        if f64::from(confidence) < effective {
-            return DispositionDecision::Quarantine {
-                threshold: effective,
-            };
-        }
-        return DispositionDecision::Accept {
-            threshold: effective,
-        };
-    }
-    let floor = adjust(f64::from(global_confidence));
-    if f64::from(confidence) < floor {
-        return DispositionDecision::DropBelowGlobal;
-    }
-    DispositionDecision::Accept { threshold: floor }
+    let scoped: HashMap<(String, Option<String>), f64> = per_species_thresholds
+        .iter()
+        .map(|(k, &v)| ((k.clone(), None), v))
+        .collect();
+    decide_disposition_for_model(
+        confidence,
+        sci_name,
+        None,
+        &scoped,
+        global_confidence,
+        dynamic,
+        now_ms,
+    )
 }
 
 /// The confidence bar in force for a detection, whatever else is decided
@@ -309,18 +301,19 @@ pub(super) fn applicable_threshold(
     dynamic: Option<&DynamicThresholds>,
     now_ms: i64,
 ) -> Option<f64> {
-    match decide_disposition(
+    let scoped: HashMap<(String, Option<String>), f64> = per_species_thresholds
+        .iter()
+        .map(|(k, &v)| ((k.clone(), None), v))
+        .collect();
+    applicable_threshold_for_model(
         confidence,
         sci_name,
-        per_species_thresholds,
+        None,
+        &scoped,
         global_confidence,
         dynamic,
         now_ms,
-    ) {
-        DispositionDecision::Accept { threshold }
-        | DispositionDecision::Quarantine { threshold } => Some(threshold),
-        DispositionDecision::DropBelowGlobal => None,
-    }
+    )
 }
 
 /// Wall-clock milliseconds since the Unix epoch.
@@ -924,5 +917,25 @@ mod tests {
             ),
             DispositionDecision::Quarantine { threshold } if (threshold - 0.80).abs() < 1e-9
         ));
+    }
+
+    #[test]
+    fn non_finite_confidence_is_always_dropped() {
+        let mut scoped: HashMap<(String, Option<String>), f64> = HashMap::new();
+        scoped.insert(("Turdus merula".to_owned(), None), 0.70);
+        for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            assert_eq!(
+                decide_disposition_for_model(bad, "Turdus merula", None, &scoped, 0.50, None, 0),
+                DispositionDecision::DropBelowGlobal
+            );
+            assert_eq!(
+                decide_disposition_for_model(bad, "Pica pica", None, &scoped, 0.50, None, 0),
+                DispositionDecision::DropBelowGlobal
+            );
+            assert_eq!(
+                applicable_threshold_for_model(bad, "Turdus merula", None, &scoped, 0.50, None, 0),
+                None
+            );
+        }
     }
 }

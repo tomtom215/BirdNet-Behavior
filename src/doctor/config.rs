@@ -280,7 +280,14 @@ pub(super) fn check_occurrence_filter(cli: &Cli, config: Option<&Config>) -> Che
 
     let how = labels.map_or_else(
         || " (indexed against the classifier's labels)".to_owned(),
-        |l| format!(" (matched by name through {})", l.display()),
+        |l| {
+            let mode = if alignment.as_ref().is_some_and(|s| s.by_birdnet_id > 0) {
+                "matched by BirdNET ID"
+            } else {
+                "matched by name"
+            };
+            format!(" ({mode} through {})", l.display())
+        },
     );
     let loaded = if classifier_labels.is_some() {
         "; loads, and its width matches the vocabulary"
@@ -436,18 +443,25 @@ fn language_from_settings(config: Option<&Config>) -> Option<String> {
 /// is one this station cannot report at all while the filter runs, and there
 /// is nothing else that would ever say so.
 fn describe_alignment(stats: &birdnet_core::inference::vocabulary::AlignmentStats) -> String {
-    let recovered = if stats.by_common_name == 0 && stats.by_alias == 0 {
-        String::new()
-    } else {
-        format!(
-            " ({} by common name + epithet, {} by an operator alias, e.g. {})",
+    let mut parts: Vec<String> = Vec::new();
+    if stats.by_birdnet_id > 0 {
+        parts.push(format!("{} by BirdNET ID", stats.by_birdnet_id));
+    }
+    if stats.by_common_name > 0 || stats.by_alias > 0 {
+        parts.push(format!(
+            "{} by common name + epithet, {} by an operator alias, e.g. {}",
             stats.by_common_name,
             stats.by_alias,
             stats
                 .recovered_sample
                 .first()
                 .map_or("—", std::string::String::as_str)
-        )
+        ));
+    }
+    let recovered = if parts.is_empty() {
+        String::new()
+    } else {
+        format!(" ({})", parts.join("; "))
     };
     format!(
         "; {} of the metadata model's {} species map onto the classifier{recovered}, {} do not, \
@@ -1955,6 +1969,27 @@ mod occurrence_filter_gates {
                 .iter()
                 .all(|c| c.name != "Config: fallback"),
             "a good file needs no fallback line"
+        );
+    }
+
+    #[test]
+    fn describe_alignment_reports_birdnet_id_matches_when_present() {
+        let stats = birdnet_core::inference::vocabulary::AlignmentStats {
+            metadata_species: 17_612,
+            classifier_species: 11_725,
+            by_birdnet_id: 11_655,
+            by_scientific_name: 0,
+            by_common_name: 0,
+            by_alias: 0,
+            unmatched: 5_957,
+            classifier_unreachable: 70,
+            recovered_sample: Vec::new(),
+        };
+        let summary = describe_alignment(&stats);
+        assert!(summary.contains("11655 by BirdNET ID"), "{summary}");
+        assert!(
+            summary.contains("11655 of the metadata model's 17612"),
+            "{summary}"
         );
     }
 }

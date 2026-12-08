@@ -83,7 +83,7 @@ on:
       - "crates/birdnet-core/src/civil.rs"
       - "crates/birdnet-core/tests/**"
       - "crates/birdnet-db/src/sqlite/queries/detections/**"
-      - "crates/birdnet-db/src/migration.rs"
+      - "crates/birdnet-db/src/migration/**"
       - "src/daemon/**"
       - "src/capture/**"
       # The config job checks every workflow (timeouts and their
@@ -102,7 +102,7 @@ on:
       - "crates/birdnet-core/src/civil.rs"
       - "crates/birdnet-core/tests/**"
       - "crates/birdnet-db/src/sqlite/queries/detections/**"
-      - "crates/birdnet-db/src/migration.rs"
+      - "crates/birdnet-db/src/migration/**"
       - "src/daemon/**"
       - "src/capture/**"
       # The config job checks every workflow (timeouts and their
@@ -296,37 +296,45 @@ jobs:
           # under 40% of the budget. The ±20% spread #240 measured across
           # equal-sized shards puts the bad end near 20m. The row is free to
           # grow by half again before it is back at this line.
-          - label: "inference/model.rs [1/3]"
-            slug: inference-model.rs-1
-            shard: "0/3"
-            file: crates/birdnet-core/src/inference/model.rs
-            # 2026-10-26: `main`'s last five runs put [2/3] at 36m and [3/3] at 38m
-            # of the 45m default, 79% and 84%, over the 75% line
-            # (`check_duration_headroom`); the "free to grow by half again"
-            # projection above did not hold. 60 puts 38m at 63%. All three
-            # shards, for the same spread between equal-sized shards.
-            # 2026-11-22: the window the schedule of 2026-11-16 read (run
-            # 43837159692) put [3/3] at 45m, 76% of 60. 70 puts 45m at 64%.
-            timeout_minutes: 70
-            # Wrapper-method mutants on `BirdNetModel` (`infer_sample_rate`,
-            # `recommended_chunk_samples`, `is_probability_output`,
-            # setters, `predict`) used to be uncatchable without a real
-            # 541 MB BirdNET+ model. Two tiny (~220-byte) embedded ONNX
-            # models — `tiny_v24_test.onnx` and `tiny_v30_test.onnx` —
-            # now let those methods run inside unit tests. Threshold set
-            # to 0 because every mutant has a covering test today, on all
-            # three shards.
-            max_missed: 0
-          - label: "inference/model.rs [2/3]"
-            slug: inference-model.rs-2
-            shard: "1/3"
-            file: crates/birdnet-core/src/inference/model.rs
+          # Split into a directory (`crates/birdnet-core/src/inference/model/*.rs`)
+          # as V3.0.1 batching, scoring, and spec helpers grew to ~356 mutants.
+          # Six shards of ~60 mutants each keep every shard near the ~57/shard
+          # sizing that fits comfortably inside the 70m budget.
+          # Guard: (n-1)*ceil(356/6) = 5*60 = 300 < 356.
+          - label: "inference/model/*.rs [1/6]"
+            slug: inference-model-1
+            shard: "0/6"
+            file: "crates/birdnet-core/src/inference/model/*.rs"
             timeout_minutes: 70
             max_missed: 0
-          - label: "inference/model.rs [3/3]"
-            slug: inference-model.rs-3
-            shard: "2/3"
-            file: crates/birdnet-core/src/inference/model.rs
+          - label: "inference/model/*.rs [2/6]"
+            slug: inference-model-2
+            shard: "1/6"
+            file: "crates/birdnet-core/src/inference/model/*.rs"
+            timeout_minutes: 70
+            max_missed: 0
+          - label: "inference/model/*.rs [3/6]"
+            slug: inference-model-3
+            shard: "2/6"
+            file: "crates/birdnet-core/src/inference/model/*.rs"
+            timeout_minutes: 70
+            max_missed: 0
+          - label: "inference/model/*.rs [4/6]"
+            slug: inference-model-4
+            shard: "3/6"
+            file: "crates/birdnet-core/src/inference/model/*.rs"
+            timeout_minutes: 70
+            max_missed: 0
+          - label: "inference/model/*.rs [5/6]"
+            slug: inference-model-5
+            shard: "4/6"
+            file: "crates/birdnet-core/src/inference/model/*.rs"
+            timeout_minutes: 70
+            max_missed: 0
+          - label: "inference/model/*.rs [6/6]"
+            slug: inference-model-6
+            shard: "5/6"
+            file: "crates/birdnet-core/src/inference/model/*.rs"
             timeout_minutes: 70
             max_missed: 0
           - label: audio/extraction/extractor.rs
@@ -513,8 +521,8 @@ jobs:
           # be undone, so the predicates deciding *which* rows move, and the
           # branch deciding whether a backup was taken at all, are the two
           # places where a survived mutant costs an operator their history.
-          - { label: "db/migration.rs [1/2]", slug: db-migration.rs-1, shard: "0/2", file: crates/birdnet-db/src/migration.rs, package: birdnet-db, max_missed: 0 }
-          - { label: "db/migration.rs [2/2]", slug: db-migration.rs-2, shard: "1/2", file: crates/birdnet-db/src/migration.rs, package: birdnet-db, max_missed: 0 }
+          - { label: "db/migration/*.rs [1/2]", slug: db-migration-1, shard: "0/2", file: "crates/birdnet-db/src/migration/*.rs", package: birdnet-db, max_missed: 0 }
+          - { label: "db/migration/*.rs [2/2]", slug: db-migration-2, shard: "1/2", file: "crates/birdnet-db/src/migration/*.rs", package: birdnet-db, max_missed: 0 }
           # ── Binary-crate shards (the birdnet-behavior binary) ───────────────
           # These mutate the binary's own modules, so every mutant relinks the
           # binary against the statically-bundled DuckDB. Three economics layers
@@ -599,18 +607,31 @@ jobs:
           # 15-minute build constant and scaling only the rest gives about 82m
           # (68%). The first run after a re-shard reads a foreign cache (see
           # civil.rs), so expect one slow window.
-          - { label: "src/daemon/*.rs [1/12]", slug: src-daemon-1, shard: "0/12", file: "src/daemon/*.rs", package: birdnet-behavior, timeout_minutes: 120, max_missed: 0 }
-          - { label: "src/daemon/*.rs [2/12]", slug: src-daemon-2, shard: "1/12", file: "src/daemon/*.rs", package: birdnet-behavior, timeout_minutes: 120, max_missed: 0 }
-          - { label: "src/daemon/*.rs [3/12]", slug: src-daemon-3, shard: "2/12", file: "src/daemon/*.rs", package: birdnet-behavior, timeout_minutes: 120, max_missed: 0 }
-          - { label: "src/daemon/*.rs [4/12]", slug: src-daemon-4, shard: "3/12", file: "src/daemon/*.rs", package: birdnet-behavior, timeout_minutes: 120, max_missed: 0 }
-          - { label: "src/daemon/*.rs [5/12]", slug: src-daemon-5, shard: "4/12", file: "src/daemon/*.rs", package: birdnet-behavior, timeout_minutes: 120, max_missed: 0 }
-          - { label: "src/daemon/*.rs [6/12]", slug: src-daemon-6, shard: "5/12", file: "src/daemon/*.rs", package: birdnet-behavior, timeout_minutes: 120, max_missed: 0 }
-          - { label: "src/daemon/*.rs [7/12]", slug: src-daemon-7, shard: "6/12", file: "src/daemon/*.rs", package: birdnet-behavior, timeout_minutes: 120, max_missed: 0 }
-          - { label: "src/daemon/*.rs [8/12]", slug: src-daemon-8, shard: "7/12", file: "src/daemon/*.rs", package: birdnet-behavior, timeout_minutes: 120, max_missed: 0 }
-          - { label: "src/daemon/*.rs [9/12]", slug: src-daemon-9, shard: "8/12", file: "src/daemon/*.rs", package: birdnet-behavior, timeout_minutes: 120, max_missed: 0 }
-          - { label: "src/daemon/*.rs [10/12]", slug: src-daemon-10, shard: "9/12", file: "src/daemon/*.rs", package: birdnet-behavior, timeout_minutes: 120, max_missed: 0 }
-          - { label: "src/daemon/*.rs [11/12]", slug: src-daemon-11, shard: "10/12", file: "src/daemon/*.rs", package: birdnet-behavior, timeout_minutes: 120, max_missed: 0 }
-          - { label: "src/daemon/*.rs [12/12]", slug: src-daemon-12, shard: "11/12", file: "src/daemon/*.rs", package: birdnet-behavior, timeout_minutes: 120, max_missed: 0 }
+          # 2026-12-07: sixteen shards for `src/daemon/*.rs` (~509 mutants,
+          # ~32/shard; guard (16-1)*32 = 480 < 509), plus four dedicated shards
+          # for `src/daemon/processor/*.rs` (~112 mutants, 28/shard; guard
+          # (4-1)*28 = 84 < 112) so splitting `processor.rs` into a directory
+          # keeps every processor function under 0-missed mutation coverage.
+          - { label: "src/daemon/*.rs [1/16]", slug: src-daemon-1, shard: "0/16", file: "src/daemon/*.rs", package: birdnet-behavior, timeout_minutes: 120, max_missed: 0 }
+          - { label: "src/daemon/*.rs [2/16]", slug: src-daemon-2, shard: "1/16", file: "src/daemon/*.rs", package: birdnet-behavior, timeout_minutes: 120, max_missed: 0 }
+          - { label: "src/daemon/*.rs [3/16]", slug: src-daemon-3, shard: "2/16", file: "src/daemon/*.rs", package: birdnet-behavior, timeout_minutes: 120, max_missed: 0 }
+          - { label: "src/daemon/*.rs [4/16]", slug: src-daemon-4, shard: "3/16", file: "src/daemon/*.rs", package: birdnet-behavior, timeout_minutes: 120, max_missed: 0 }
+          - { label: "src/daemon/*.rs [5/16]", slug: src-daemon-5, shard: "4/16", file: "src/daemon/*.rs", package: birdnet-behavior, timeout_minutes: 120, max_missed: 0 }
+          - { label: "src/daemon/*.rs [6/16]", slug: src-daemon-6, shard: "5/16", file: "src/daemon/*.rs", package: birdnet-behavior, timeout_minutes: 120, max_missed: 0 }
+          - { label: "src/daemon/*.rs [7/16]", slug: src-daemon-7, shard: "6/16", file: "src/daemon/*.rs", package: birdnet-behavior, timeout_minutes: 120, max_missed: 0 }
+          - { label: "src/daemon/*.rs [8/16]", slug: src-daemon-8, shard: "7/16", file: "src/daemon/*.rs", package: birdnet-behavior, timeout_minutes: 120, max_missed: 0 }
+          - { label: "src/daemon/*.rs [9/16]", slug: src-daemon-9, shard: "8/16", file: "src/daemon/*.rs", package: birdnet-behavior, timeout_minutes: 120, max_missed: 0 }
+          - { label: "src/daemon/*.rs [10/16]", slug: src-daemon-10, shard: "9/16", file: "src/daemon/*.rs", package: birdnet-behavior, timeout_minutes: 120, max_missed: 0 }
+          - { label: "src/daemon/*.rs [11/16]", slug: src-daemon-11, shard: "10/16", file: "src/daemon/*.rs", package: birdnet-behavior, timeout_minutes: 120, max_missed: 0 }
+          - { label: "src/daemon/*.rs [12/16]", slug: src-daemon-12, shard: "11/16", file: "src/daemon/*.rs", package: birdnet-behavior, timeout_minutes: 120, max_missed: 0 }
+          - { label: "src/daemon/*.rs [13/16]", slug: src-daemon-13, shard: "12/16", file: "src/daemon/*.rs", package: birdnet-behavior, timeout_minutes: 120, max_missed: 0 }
+          - { label: "src/daemon/*.rs [14/16]", slug: src-daemon-14, shard: "13/16", file: "src/daemon/*.rs", package: birdnet-behavior, timeout_minutes: 120, max_missed: 0 }
+          - { label: "src/daemon/*.rs [15/16]", slug: src-daemon-15, shard: "14/16", file: "src/daemon/*.rs", package: birdnet-behavior, timeout_minutes: 120, max_missed: 0 }
+          - { label: "src/daemon/*.rs [16/16]", slug: src-daemon-16, shard: "15/16", file: "src/daemon/*.rs", package: birdnet-behavior, timeout_minutes: 120, max_missed: 0 }
+          - { label: "src/daemon/processor/*.rs [1/4]", slug: src-daemon-processor-1, shard: "0/4", file: "src/daemon/processor/*.rs", package: birdnet-behavior, timeout_minutes: 120, max_missed: 0 }
+          - { label: "src/daemon/processor/*.rs [2/4]", slug: src-daemon-processor-2, shard: "1/4", file: "src/daemon/processor/*.rs", package: birdnet-behavior, timeout_minutes: 120, max_missed: 0 }
+          - { label: "src/daemon/processor/*.rs [3/4]", slug: src-daemon-processor-3, shard: "2/4", file: "src/daemon/processor/*.rs", package: birdnet-behavior, timeout_minutes: 120, max_missed: 0 }
+          - { label: "src/daemon/processor/*.rs [4/4]", slug: src-daemon-processor-4, shard: "3/4", file: "src/daemon/processor/*.rs", package: birdnet-behavior, timeout_minutes: 120, max_missed: 0 }
 
           # src/capture/supervisor.rs — 50 mutants. The field-survival core: a
           # dead arecord/ffmpeg subprocess is restarted with capped exponential

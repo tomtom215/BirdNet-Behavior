@@ -216,6 +216,30 @@ pub fn latest_cohort_for_species(
     .optional()
 }
 
+/// Find the most recent `embedding_dim` captured for a specific
+/// `(sci_name, model_sha256)` pair, or `None` if that model has no stored
+/// embeddings for that species.
+///
+/// # Errors
+///
+/// Returns `rusqlite::Error` on SQLite failure.
+pub fn latest_dim_for_species_and_model(
+    conn: &Connection,
+    sci_name: &str,
+    model_sha256: &str,
+) -> Result<Option<i64>, rusqlite::Error> {
+    conn.query_row(
+        "SELECT embedding_dim
+           FROM detection_embeddings
+          WHERE sci_name = ?1 AND model_sha256 = ?2
+          ORDER BY id DESC
+          LIMIT 1",
+        params![sci_name, model_sha256],
+        |r| r.get(0),
+    )
+    .optional()
+}
+
 /// Delete oldest embeddings beyond `max_rows` (retention cap for constrained SD
 /// cards). Returns the number of rows deleted.
 ///
@@ -423,6 +447,15 @@ mod tests {
             list_embeddings_for_cohort(&conn, "Pica pica", "sha_model_b", 2, 100).unwrap();
         assert_eq!(cohort_b.len(), 1);
         assert_eq!(cohort_b[0].file_name, "clip2.wav");
+
+        assert_eq!(
+            latest_dim_for_species_and_model(&conn, "Pica pica", "sha_model_a").unwrap(),
+            Some(2)
+        );
+        assert_eq!(
+            latest_dim_for_species_and_model(&conn, "Pica pica", "sha_missing").unwrap(),
+            None
+        );
 
         let pruned = prune_embeddings_over_limit(&conn, 1).unwrap();
         assert_eq!(pruned, 1);

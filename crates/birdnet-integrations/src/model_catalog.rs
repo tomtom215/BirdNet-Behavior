@@ -433,7 +433,7 @@ pub const CATALOG: &[CatalogEntry] = &[
         usage: Use::Classifier,
         pairs_with: None,
         notes: "Materially better than BirdNET in the tropics. Wants 5 s windows \
-                at 32 kHz where BirdNET wants 4.5 s; the two run together, the chunk \
+                at 32 kHz where BirdNET wants 3 s; the two run together, the chunk \
                 cut to the longer window and stepped by the shorter. Beside the \
                 48 kHz BirdNET V2.4 each recording is also resampled to 32 kHz for \
                 it, which costs one more resample per recording. Set \

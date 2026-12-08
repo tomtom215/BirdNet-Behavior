@@ -388,7 +388,7 @@ phase_env() {
   fi
 
   # A capture device must exist, or every audio phase below is meaningless.
-  if arecord -l 2>/dev/null | grep -q '^card'; then
+  if grep -q '^card' < <(arecord -l 2>/dev/null); then
     local cards; cards="$(arecord -l | grep '^card' | sed 's/,.*//' | paste -sd'; ')"
     record PASS env.mic "capture device present" "$cards"
     state_set HAS_MIC 1
@@ -410,7 +410,7 @@ phase_env() {
   fi
 
   # Clock sync — detection timestamps come from filenames in OS-local time.
-  if timedatectl show -p NTPSynchronized --value 2>/dev/null | grep -q yes; then
+  if grep -q yes < <(timedatectl show -p NTPSynchronized --value 2>/dev/null); then
     record PASS env.clock "system clock is NTP-synchronised"
   else
     record WARN env.clock "clock not NTP-synchronised" \
@@ -722,7 +722,7 @@ phase_detect() {
       after="$(stats_total)"; after="${after:-0}"
       # Newest first (ORDER BY Date DESC, Time DESC), so the rows that could
       # correspond to the injection are at the head of the list.
-      if curl -sf "${BASE}/api/v2/detections?limit=5" 2>/dev/null | grep -q 'Pica pica'; then
+      if grep -q 'Pica pica' < <(curl -sf "${BASE}/api/v2/detections?limit=5" 2>/dev/null); then
         record PASS detect.inference \
           "Eurasian Magpie (Pica pica) stored from the injected recording (${before} → ${after})" \
           "Real inference ran on this board against the 11k-species model, and the row reached SQLite."
@@ -1109,8 +1109,8 @@ phase_watchdog() {
     # "watchdog: ...", or just the SIGABRT it sends), and the unit may have been
     # cycling for longer than the SIGSTOP wait, so search a wider window and a
     # wider vocabulary before concluding the restart had another cause.
-    if journalctl -u "$SERVICE" --since '-10 min' --no-pager 2>/dev/null \
-        | grep -qiE 'watchdog|timeout \(limit|SIGABRT|Killing process'; then
+    if grep -qiE 'watchdog|timeout \(limit|SIGABRT|Killing process' \
+        < <(journalctl -u "$SERVICE" --since '-10 min' --no-pager 2>/dev/null); then
       record PASS watchdog.journal "journal records the watchdog timeout / forced kill" \
         "$(journalctl -u "$SERVICE" --since '-10 min' --no-pager | grep -iE 'watchdog|timeout \(limit|SIGABRT|Killing process' | tail -2 | tr '\n' ' ')"
     else
@@ -1171,7 +1171,7 @@ phase_unplug() {
     record FAIL unplug.survives "service died when the microphone was removed"
   fi
 
-  if journalctl -u "$SERVICE" --since '-3 min' --no-pager 2>/dev/null | grep -qiE 'audio source (down|DOWN)|still trying'; then
+  if grep -qiE 'audio source (down|DOWN)|still trying' < <(journalctl -u "$SERVICE" --since '-3 min' --no-pager 2>/dev/null); then
     record PASS unplug.journal "journal shows the source marked down with retries continuing"
   else
     record WARN unplug.journal "no 'source down / still trying' line found in the journal"
@@ -1267,7 +1267,7 @@ phase_netloss() {
   fi
 
   # Nothing should have panicked — a stack trace here is a real bug.
-  if journalctl -u "$SERVICE" --since '-4 min' --no-pager 2>/dev/null | grep -qiE 'panicked at|thread .* panicked'; then
+  if grep -qiE 'panicked at|thread .* panicked' < <(journalctl -u "$SERVICE" --since '-4 min' --no-pager 2>/dev/null); then
     record FAIL netloss.panic "the daemon PANICKED during the network outage"
     snapshot_journal netloss-panic
   else
@@ -1359,8 +1359,8 @@ phase_diskfull() {
     record FAIL diskfull.restart "station did not serve within 120s of restarting on a nearly full disk"
     snapshot_journal diskfull-restart
     if systemctl is-failed --quiet "$SERVICE" 2>/dev/null \
-       || journalctl -u "$SERVICE" --since '-6 min' --no-pager 2>/dev/null \
-          | grep -qi 'start request repeated too quickly'; then
+       || grep -qi 'start request repeated too quickly' \
+          < <(journalctl -u "$SERVICE" --since '-6 min' --no-pager 2>/dev/null); then
       record FAIL diskfull.startlimit \
         "the unit burned StartLimitBurst and is parked in 'failed'" \
         "An unattended station stays dead until someone runs 'systemctl reset-failed' on site — for the one failure mode a 24/7 recorder is guaranteed to reach."
@@ -1370,8 +1370,8 @@ phase_diskfull() {
   info "waiting up to 5 minutes for the disk manager to notice and purge…"
   local deadline=$(( SECONDS + 300 )) purged=0
   while [ $SECONDS -lt $deadline ]; do
-    if journalctl -u "$SERVICE" --since '-6 min' --no-pager 2>/dev/null \
-        | grep -qiE 'purg|disk (full|pressure)|reclaim'; then purged=1; break; fi
+    if grep -qiE 'purg|disk (full|pressure)|reclaim' \
+        < <(journalctl -u "$SERVICE" --since '-6 min' --no-pager 2>/dev/null); then purged=1; break; fi
     sleep 10
   done
 
@@ -1389,7 +1389,7 @@ phase_diskfull() {
     record FAIL diskfull.survives "service died under disk pressure"
   fi
 
-  if journalctl -u "$SERVICE" --since '-6 min' --no-pager 2>/dev/null | grep -qiE 'panicked at'; then
+  if grep -qiE 'panicked at' < <(journalctl -u "$SERVICE" --since '-6 min' --no-pager 2>/dev/null); then
     record FAIL diskfull.panic "the daemon PANICKED under disk pressure"
   else
     record PASS diskfull.panic "no panic under disk pressure"
@@ -1494,15 +1494,15 @@ phase_dbcorrupt() {
     # worked once the cause was fixed. Naming it matters: an unattended station
     # stays dead until someone runs `reset-failed` on site.
     if systemctl is-failed --quiet "$SERVICE" 2>/dev/null \
-       || journalctl -u "$SERVICE" --since '-6 min' --no-pager 2>/dev/null | grep -qi 'start request repeated too quickly'; then
+       || grep -qi 'start request repeated too quickly' < <(journalctl -u "$SERVICE" --since '-6 min' --no-pager 2>/dev/null); then
       record FAIL dbcorrupt.startlimit \
         "the unit burned StartLimitBurst=5 and is parked in 'failed'" \
         "Even after the database is repaired, systemd refuses to start it until 'systemctl reset-failed' is run by hand."
     fi
   fi
 
-  if journalctl -u "$SERVICE" --since '-5 min' --no-pager 2>/dev/null \
-      | grep -qiE 'quarantin|corrupt|restore|restoring|recover'; then
+  if grep -qiE 'quarantin|corrupt|restore|restoring|recover' \
+      < <(journalctl -u "$SERVICE" --since '-5 min' --no-pager 2>/dev/null); then
     record PASS dbcorrupt.journal "journal shows the quarantine/restore path running" \
       "$(journalctl -u "$SERVICE" --since '-5 min' --no-pager | grep -iE 'quarantin|corrupt|restore|restoring' | tail -2 | tr '\n' ' ')"
   else
@@ -1587,8 +1587,8 @@ phase_duckdb() {
     *)   record WARN duckdb.analytics "analytics endpoint returned ${code} after the rebuild" ;;
   esac
 
-  if journalctl -u "$SERVICE" --since '-5 min' --no-pager 2>/dev/null \
-      | grep -qiE 'rebuild(ing)? (the )?analytics|analytics .*(rebuilt|recreated|quarantin)|discarding .*analytics'; then
+  if grep -qiE 'rebuild(ing)? (the )?analytics|analytics .*(rebuilt|recreated|quarantin)|discarding .*analytics' \
+      < <(journalctl -u "$SERVICE" --since '-5 min' --no-pager 2>/dev/null); then
     record PASS duckdb.journal "journal shows the analytics store actually being rebuilt"
   else
     record WARN duckdb.journal "no analytics-rebuild wording in the journal" \

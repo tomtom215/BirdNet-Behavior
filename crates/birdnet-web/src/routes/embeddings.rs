@@ -164,7 +164,9 @@ async fn similar_clips(
     };
 
     let (target, cohort) = loaded;
-    let Some(target_vec) = decode_f16_le(&target.vector_f16) else {
+    let Some(target_vec) =
+        decode_f16_le(&target.vector_f16).filter(|v| v.iter().all(|x| x.is_finite()))
+    else {
         return (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(json!({ "error": "stored embedding vector is malformed" })),
@@ -181,10 +183,13 @@ async fn similar_clips(
         let Some(cand_vec) = decode_f16_le(&candidate.vector_f16) else {
             continue;
         };
-        if cand_vec.len() != target_vec.len() {
+        if cand_vec.len() != target_vec.len() || !cand_vec.iter().all(|x| x.is_finite()) {
             continue;
         }
         let cos = dot_unit(&target_vec, &cand_vec);
+        if !cos.is_finite() {
+            continue;
+        }
         bg_scores.push(cos);
         scored.push((cos, candidate));
     }
@@ -259,12 +264,10 @@ async fn cluster_species(
         .run_blocking(move |s| {
             s.with_read_db(|conn| {
                 let cohort_id = match requested_sha {
-                    Some(sha) => {
-                        let latest =
-                            birdnet_db::embeddings::latest_cohort_for_species(conn, &sci_name)?;
-                        let dim = latest.map_or(1280, |(_, d)| d);
-                        Some((sha, dim))
-                    }
+                    Some(sha) => birdnet_db::embeddings::latest_dim_for_species_and_model(
+                        conn, &sci_name, &sha,
+                    )?
+                    .map(|dim| (sha, dim)),
                     None => birdnet_db::embeddings::latest_cohort_for_species(conn, &sci_name)?,
                 };
                 let Some((sha, dim)) = cohort_id else {
@@ -306,6 +309,7 @@ async fn cluster_species(
     for row in rows {
         if let Some(vec) = decode_f16_le(&row.vector_f16)
             && i64::try_from(vec.len()).ok() == Some(dim)
+            && vec.iter().all(|x| x.is_finite())
         {
             valid_rows.push(row);
             vectors.push(vec);
@@ -457,6 +461,7 @@ mod tests {
 
         // 2. /embeddings/clusters
         let resp = app
+            .clone()
             .oneshot(
                 Request::builder()
                     .uri("/embeddings/clusters?sci_name=Pica%20pica&model_sha256=sha_v301&min_cosine=0.80")
@@ -472,5 +477,78 @@ mod tests {
         let c: serde_json::Value = serde_json::from_slice(&body).unwrap();
         assert_eq!(c["cluster_count"], 2);
         assert!(c["mean_silhouette"].as_f64().unwrap() > 0.90);
+
+        // 3. Explicit unknown model_sha256 must 404 rather than return 200 empty.
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .uri("/embeddings/clusters?sci_name=Pica%20pica&model_sha256=sha_missing")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn clusters_with_explicit_model_sha256_uses_that_models_dim_not_latest_model() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state = AppState::new(tmp.path().join("birds.db")).unwrap();
+
+        let (u4, n4) = l2_normalize(&[1.0, 0.0, 0.0, 0.0]).unwrap();
+        let (u2, n2) = l2_normalize(&[1.0, 0.0]).unwrap();
+        let b4 = encode_f16_le(&u4);
+        let b2 = encode_f16_le(&u2);
+
+        state.with_db(|conn| {
+            // Older model has dim=4; newer model has dim=2.
+            birdnet_db::embeddings::upsert_detection_embedding(
+                conn,
+                &birdnet_db::embeddings::NewEmbedding {
+                    file_name: "old_a.wav",
+                    sci_name: "Strix aluco",
+                    run_id: Some(1),
+                    model_id: Some("model-4d"),
+                    model_sha256: "sha_4d",
+                    embedding_dim: 4,
+                    vector_f16: &b4,
+                    l2_norm: f64::from(n4),
+                },
+            )
+            .unwrap();
+            birdnet_db::embeddings::upsert_detection_embedding(
+                conn,
+                &birdnet_db::embeddings::NewEmbedding {
+                    file_name: "new_a.wav",
+                    sci_name: "Strix aluco",
+                    run_id: Some(2),
+                    model_id: Some("model-2d"),
+                    model_sha256: "sha_2d",
+                    embedding_dim: 2,
+                    vector_f16: &b2,
+                    l2_norm: f64::from(n2),
+                },
+            )
+            .unwrap();
+        });
+
+        let app = router().with_state(state);
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .uri("/embeddings/clusters?sci_name=Strix%20aluco&model_sha256=sha_4d")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(resp.into_body(), 1_000_000)
+            .await
+            .unwrap();
+        let c: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(c["embedding_dim"], 4);
+        assert_eq!(c["items_clustered"], 1);
     }
 }

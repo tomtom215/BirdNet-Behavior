@@ -326,7 +326,11 @@ impl DynamicThresholds {
         confidence: f32,
         now_ms: i64,
     ) -> bool {
-        if !self.config.enabled || confidence < self.config.trigger || sci_name.is_empty() {
+        if !self.config.enabled
+            || !confidence.is_finite()
+            || confidence < self.config.trigger
+            || sci_name.is_empty()
+        {
             return false;
         }
         let valid_ms = i64::from(self.config.valid_hours) * 3_600_000;

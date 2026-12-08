@@ -1201,6 +1201,182 @@ mod unit_tests {
         assert_eq!(expected_input_length(&[8, 1, 96_000]), Some(96_000));
     }
 
+    #[test]
+    fn dynamic_window_distinguishes_v301_from_legacy_v3_preview() {
+        assert_eq!(
+            dynamic_window_samples_for_labels(true),
+            DYNAMIC_WINDOW_SAMPLES
+        );
+        assert_eq!(dynamic_window_samples_for_labels(true), 96_000);
+        assert_eq!(
+            dynamic_window_samples_for_labels(false),
+            LEGACY_V3_DYNAMIC_WINDOW_SAMPLES
+        );
+        assert_eq!(dynamic_window_samples_for_labels(false), 144_000);
+
+        // Fixed shapes ignore the dynamic window fallback; dynamic shapes use it.
+        assert_eq!(
+            recommended_chunk_samples_from_shape_with_dynamic_window(
+                &[1, 96_000],
+                LEGACY_V3_DYNAMIC_WINDOW_SAMPLES
+            ),
+            96_000
+        );
+        assert_eq!(
+            recommended_chunk_samples_from_shape_with_dynamic_window(
+                &[1, 1],
+                LEGACY_V3_DYNAMIC_WINDOW_SAMPLES
+            ),
+            144_000
+        );
+        assert_eq!(
+            recommended_chunk_samples_from_shape_with_dynamic_window(
+                &[1, 1],
+                DYNAMIC_WINDOW_SAMPLES
+            ),
+            96_000
+        );
+        assert_eq!(
+            input_spec_from_shape_with_dynamic_window(&[1, 1], LEGACY_V3_DYNAMIC_WINDOW_SAMPLES)
+                .window_samples,
+            144_000
+        );
+        assert_eq!(
+            input_spec_from_shape_with_dynamic_window(&[1, 1], DYNAMIC_WINDOW_SAMPLES)
+                .window_samples,
+            96_000
+        );
+        assert_eq!(
+            input_spec_from_shape_with_dynamic_window(
+                &[1, 128, 282],
+                LEGACY_V3_DYNAMIC_WINDOW_SAMPLES
+            )
+            .window_samples,
+            144_000
+        );
+        assert_eq!(
+            expected_input_length_with_dynamic_window(&[1, 1], LEGACY_V3_DYNAMIC_WINDOW_SAMPLES),
+            Some(144_000)
+        );
+        assert_eq!(
+            expected_input_length_with_dynamic_window(&[1, 1], DYNAMIC_WINDOW_SAMPLES),
+            Some(96_000)
+        );
+        assert_eq!(
+            expected_input_length_with_dynamic_window(&[1, 144_000], DYNAMIC_WINDOW_SAMPLES),
+            Some(144_000)
+        );
+        assert_eq!(
+            expected_input_length_with_dynamic_window(&[], LEGACY_V3_DYNAMIC_WINDOW_SAMPLES),
+            None
+        );
+    }
+
+    /// Regression test for the v0.17.1 upgrade failure: legacy BirdNET+
+    /// V3.0-preview3 models (dynamic `[1, 1]` shape, CSV labels without
+    /// `birdnet_id`) must retain the 4.5 s (144 000-sample) window across both
+    /// `load` and `load_from_bytes`, while BirdNET+ V3.0.1 (`birdnet_id`-keyed
+    /// labels) uses 3.0 s (96 000 samples).
+    #[test]
+    fn loaded_dynamic_model_window_tracks_label_family_for_load_and_load_from_bytes() {
+        let v301_csv = "ix,birdnet_id,scientific_name,common_name\n\
+                        0,BN00001,Pica pica,Eurasian Magpie\n\
+                        1,BN00002,Turdus merula,Eurasian Blackbird\n";
+        let v301_labels = LabelSet::load_from_str(v301_csv).expect("v301 csv parses");
+        assert!(v301_labels.has_birdnet_ids());
+
+        let legacy_csv = "scientific_name,common_name,class,order\n\
+                          Pica pica,Eurasian Magpie,Aves,Passeriformes\n\
+                          Turdus merula,Eurasian Blackbird,Aves,Passeriformes\n";
+        let legacy_labels = LabelSet::load_from_str(legacy_csv).expect("legacy csv parses");
+        assert!(!legacy_labels.has_birdnet_ids());
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let model_path = dir.path().join("tiny_v30.onnx");
+        std::fs::write(&model_path, TINY_V30_MODEL).expect("write model");
+
+        for (mut model, expected_samples, expected_secs) in [
+            (
+                BirdNetModel::load_from_bytes(
+                    TINY_V30_MODEL,
+                    v301_labels.clone(),
+                    ModelConfig::default(),
+                )
+                .expect("load_from_bytes v301"),
+                96_000_usize,
+                3.0_f32,
+            ),
+            (
+                BirdNetModel::load_from_bytes(
+                    TINY_V30_MODEL,
+                    legacy_labels.clone(),
+                    ModelConfig::default(),
+                )
+                .expect("load_from_bytes legacy"),
+                144_000_usize,
+                4.5_f32,
+            ),
+            (
+                BirdNetModel::load(&model_path, v301_labels, ModelConfig::default())
+                    .expect("load v301"),
+                96_000_usize,
+                3.0_f32,
+            ),
+            (
+                BirdNetModel::load(&model_path, legacy_labels, ModelConfig::default())
+                    .expect("load legacy"),
+                144_000_usize,
+                4.5_f32,
+            ),
+        ] {
+            // Simulate a fully-dynamic `[batch, samples]` ONNX input (`[-1, -1]` -> `[1, 1]`).
+            model.input_shape = vec![1, 1];
+            assert_eq!(model.recommended_chunk_samples(), expected_samples);
+            assert!((model.recommended_chunk_secs() - expected_secs).abs() < 1e-6);
+            assert_eq!(model.input_spec().window_samples, expected_samples);
+            assert!((model.input_spec().window_secs() - expected_secs).abs() < 1e-6);
+
+            let full = vec![0.0_f32; expected_samples];
+            let tensor = model
+                .build_input_tensor(&full)
+                .expect("build_input_tensor accepts expected length");
+            let expected_i64 = i64::try_from(expected_samples).unwrap();
+            assert_eq!(tensor.shape().as_ref(), &[1_i64, expected_i64]);
+
+            // 70 000 samples: >= half of 96 000 (accepted for V3.0.1), < half
+            // of 144 000 (rejected for legacy V3.0-preview3).
+            let mid = vec![0.0_f32; 70_000];
+            assert_eq!(
+                model.build_input_tensor(&mid).is_ok(),
+                expected_samples == 96_000
+            );
+
+            let windows = [
+                BatchWindow {
+                    audio: &full,
+                    date: "2026-05-01",
+                    time: "08:00:00",
+                    start_secs: 0.0,
+                    end_secs: expected_secs,
+                    week: 18,
+                },
+                BatchWindow {
+                    audio: &full,
+                    date: "2026-05-01",
+                    time: "08:00:00",
+                    start_secs: expected_secs,
+                    end_secs: expected_secs * 2.0,
+                    week: 18,
+                },
+            ];
+            let batch = model
+                .build_batch_input_tensor(&windows)
+                .expect("build_batch_input_tensor succeeds");
+            let expected_i64 = i64::try_from(expected_samples).unwrap();
+            assert_eq!(batch.shape().as_ref(), &[2_i64, expected_i64]);
+        }
+    }
+
     // ─── compute_confidence: the is_probability_output branch ───────────
     //
     // This is the function that lost half the Pica pica confidence signal
@@ -1239,6 +1415,590 @@ mod unit_tests {
         let one_lo = compute_confidence(1.0, 0.75, true);
         assert!(zero_hi.is_finite() && zero_hi < 1e-5, "got {zero_hi}");
         assert!(one_lo.is_finite() && one_lo > 0.99999, "got {one_lo}");
+    }
+
+    #[test]
+    fn non_finite_sensitivity_never_produces_nan_confidence() {
+        for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            assert_eq!(logit_slope(bad).to_bits(), 1.0_f32.to_bits());
+            let logit_conf = compute_confidence(1.5, bad, false);
+            assert!(
+                logit_conf.is_finite() && (0.0..=1.0).contains(&logit_conf),
+                "logit confidence for {bad} must stay finite in [0, 1], got {logit_conf}"
+            );
+            let prob_conf = compute_confidence(0.73, bad, true);
+            assert_eq!(
+                prob_conf.to_bits(),
+                0.73_f32.to_bits(),
+                "probability confidence for {bad} must pass through unchanged"
+            );
+        }
+    }
+
+    #[test]
+    fn predict_chunks_batch_honours_max_batch_size_one() {
+        let mut model = BirdNetModel::load_from_bytes(
+            TINY_V30_MODEL,
+            LabelSet::from_entries(vec![
+                ("Pica pica".into(), "Eurasian Magpie".into()),
+                ("Turdus merula".into(), "Eurasian Blackbird".into()),
+                ("Parus major".into(), "Great Tit".into()),
+                ("Homo sapiens".into(), "Human".into()),
+            ]),
+            ModelConfig {
+                confidence_threshold: 0.0,
+                max_batch_size: 1,
+                ..ModelConfig::default()
+            },
+        )
+        .expect("load tiny v30");
+        // Even if dynamic batching is reported by the session, max_batch_size=1
+        // must execute the single-chunk path without forcing batch_size=2 (the
+        // tiny fixture has a fixed batch=1 shape, so trying batch_size=2 fails
+        // with an ONNX Runtime shape error — proving the single-chunk fallback
+        // actually ran).
+        model.has_dynamic_batch = true;
+        let len = model.recommended_chunk_samples();
+        let a = vec![0.1_f32; len];
+        let b = vec![0.2_f32; len];
+        let single_a = model
+            .predict_chunk(&a, "2026-05-01", "08:00:00", 0.0, 3.0, 18)
+            .expect("single a");
+        let single_b = model
+            .predict_chunk(&b, "2026-05-01", "08:00:00", 3.0, 6.0, 18)
+            .expect("single b");
+        let batched = model
+            .predict_chunks_batch(&[
+                BatchWindow {
+                    audio: &a,
+                    date: "2026-05-01",
+                    time: "08:00:00",
+                    start_secs: 0.0,
+                    end_secs: 3.0,
+                    week: 18,
+                },
+                BatchWindow {
+                    audio: &b,
+                    date: "2026-05-01",
+                    time: "08:00:00",
+                    start_secs: 3.0,
+                    end_secs: 6.0,
+                    week: 18,
+                },
+            ])
+            .expect("batch with max_batch_size=1 falls back to single-chunk");
+        assert_eq!(batched.len(), 2);
+        assert_eq!(batched[0].detections.len(), single_a.detections.len());
+        assert_eq!(batched[1].detections.len(), single_b.detections.len());
+        assert_eq!(batched[0].non_finite_scores, 0);
+        assert_eq!(batched[1].non_finite_scores, 0);
+
+        // `max_batch_size == 0` must also take the single-chunk fallback rather
+        // than clamping up to batch_size=2 on a fixed-batch fixture.
+        model.config.max_batch_size = 0;
+        let zero_batched = model
+            .predict_chunks_batch(&[
+                BatchWindow {
+                    audio: &a,
+                    date: "2026-05-01",
+                    time: "08:00:00",
+                    start_secs: 0.0,
+                    end_secs: 3.0,
+                    week: 18,
+                },
+                BatchWindow {
+                    audio: &b,
+                    date: "2026-05-01",
+                    time: "08:00:00",
+                    start_secs: 3.0,
+                    end_secs: 6.0,
+                    week: 18,
+                },
+            ])
+            .expect("batch with max_batch_size=0 falls back to single-chunk");
+        assert_eq!(zero_batched.len(), 2);
+    }
+
+    #[test]
+    fn compute_confidence_applies_shift_at_exact_epsilon_from_one() {
+        // Guard is `(sensitivity - 1.0).abs() < f32::EPSILON` (strict `<`), so
+        // `1.0 ± EPSILON` must enter the logit-shift branch rather than
+        // returning `p` unchanged.
+        let shifted_up = compute_confidence(0.5, 1.0 + f32::EPSILON, true);
+        let shifted_down = compute_confidence(0.5, 1.0 - f32::EPSILON, true);
+        assert!(
+            shifted_up > 0.5,
+            "sensitivity = 1.0 + EPSILON must shift probability upward, got {shifted_up}"
+        );
+        assert!(
+            shifted_down < 0.5,
+            "sensitivity = 1.0 - EPSILON must shift probability downward, got {shifted_down}"
+        );
+    }
+
+    #[test]
+    fn is_dynamic_dim_and_session_dynamic_batch_detection() {
+        assert!(is_dynamic_dim(-1));
+        assert!(!is_dynamic_dim(0));
+        assert!(!is_dynamic_dim(1));
+
+        assert!(!load_tiny_v24().has_dynamic_batch());
+        assert!(!load_tiny_v30().has_dynamic_batch());
+
+        let dyn_model = BirdNetModel::load_from_bytes(
+            TINY_DYNAMIC_MODEL,
+            tiny_labels(),
+            ModelConfig {
+                output_scale: Some(OutputScale::Probability),
+                ..ModelConfig::default()
+            },
+        )
+        .expect("dynamic model loads");
+        assert!(dyn_model.has_dynamic_batch());
+    }
+
+    #[test]
+    fn sensitivity_normalisation_respects_explicit_flag_and_scale_for_file_and_bytes() {
+        // Probability model with non-explicit sensitivity normalises to 1.0.
+        let prob_default = BirdNetModel::load_from_bytes(
+            TINY_V30_MODEL,
+            tiny_labels(),
+            ModelConfig {
+                sensitivity: 1.25,
+                sensitivity_explicit: false,
+                ..ModelConfig::default()
+            },
+        )
+        .expect("v30 bytes load");
+        assert!(
+            (prob_default.config().sensitivity - crate::config::DEFAULT_V3_SENSITIVITY).abs()
+                < f32::EPSILON,
+            "unset sensitivity on probability model must normalise to 1.0, got {}",
+            prob_default.config().sensitivity
+        );
+
+        // Same normalisation via `BirdNetModel::load` from a real file on disk.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("tiny_v30.onnx");
+        std::fs::write(&path, TINY_V30_MODEL).expect("write fixture");
+        let prob_file = BirdNetModel::load(
+            &path,
+            tiny_labels(),
+            ModelConfig {
+                sensitivity: 1.25,
+                sensitivity_explicit: false,
+                ..ModelConfig::default()
+            },
+        )
+        .expect("v30 file load");
+        assert!(
+            (prob_file.config().sensitivity - crate::config::DEFAULT_V3_SENSITIVITY).abs()
+                < f32::EPSILON
+        );
+
+        // Probability model with explicit sensitivity preserves the operator value.
+        let prob_explicit = BirdNetModel::load_from_bytes(
+            TINY_V30_MODEL,
+            tiny_labels(),
+            ModelConfig {
+                sensitivity: 1.25,
+                sensitivity_explicit: true,
+                ..ModelConfig::default()
+            },
+        )
+        .expect("v30 explicit load");
+        assert!(
+            (prob_explicit.config().sensitivity - 1.25).abs() < f32::EPSILON,
+            "explicit sensitivity on probability model must be preserved"
+        );
+
+        // Logit model with non-explicit sensitivity preserves BirdNET-Pi's 1.25.
+        let logit_default = BirdNetModel::load_from_bytes(
+            TINY_V24_MODEL,
+            tiny_labels(),
+            ModelConfig {
+                sensitivity: 1.25,
+                sensitivity_explicit: false,
+                ..ModelConfig::default()
+            },
+        )
+        .expect("v24 load");
+        assert!(
+            (logit_default.config().sensitivity - 1.25).abs() < f32::EPSILON,
+            "non-explicit sensitivity on logit model must not be overwritten"
+        );
+    }
+
+    #[test]
+    fn species_bars_and_model_accessors_report_exact_values() {
+        let mut overrides = HashMap::new();
+        overrides.insert("Species_1".to_owned(), f64::from(0.42_f32));
+        let bars = SpeciesBars::new(0.75, overrides);
+
+        assert!((bars.bar_for("Species_1") - f64::from(0.42_f32)).abs() < 1e-12);
+        assert!((bars.bar_for("Unknown") - 0.75).abs() < 1e-12);
+        assert!(bars.admits("Species_1", 0.42_f32));
+        assert!(!bars.admits("Species_1", 0.41_f32));
+        assert!(!bars.admits("Species_1", f32::NAN));
+        assert!(bars.admits("Unknown", 0.75_f32));
+        assert!(!bars.admits("Unknown", 0.74_f32));
+
+        let v24 = load_tiny_v24();
+        assert_eq!(v24.label_count(), 11);
+        assert_eq!(v24.embedding_output_idx(), None);
+        assert_eq!(v24.last_non_finite_scores(), 0);
+
+        let mut v30 = BirdNetModel::load_from_bytes(
+            TINY_V30_MODEL,
+            tiny_labels(),
+            ModelConfig {
+                confidence_threshold: 0.20,
+                ..ModelConfig::default()
+            },
+        )
+        .expect("v30 loads");
+        assert_eq!(v30.label_count(), 11);
+        assert_eq!(v30.embedding_output_idx(), Some(0));
+        assert_eq!(v30.last_non_finite_scores(), 0);
+
+        // Clean window keeps last_non_finite_scores at 0; two non-finite scores report 2.
+        let before = run_window(&mut v30, &[0.60, 0.50]);
+        assert_eq!(v30.last_non_finite_scores(), 0);
+        assert_eq!(before.detections.len(), 2);
+
+        // `set_storable_bars` filters out Species_0 (0.60 < default 0.70) while
+        // keeping Species_1 (0.50 >= override 0.40).
+        let mut per_species = HashMap::new();
+        per_species.insert("Species_1".to_owned(), 0.40);
+        v30.set_storable_bars(Some(SpeciesBars::new(0.70, per_species)));
+        let filtered = run_window(&mut v30, &[0.60, 0.50]);
+        assert_eq!(filtered.detections.len(), 1);
+        assert_eq!(filtered.detections[0].scientific_name, "Species_1");
+
+        v30.set_storable_bars(None);
+        let restored = run_window(&mut v30, &[f32::NAN, f32::INFINITY, 0.50]);
+        assert_eq!(v30.last_non_finite_scores(), 2);
+        assert_eq!(restored.detections.len(), 1);
+        assert_eq!(restored.detections[0].scientific_name, "Species_2");
+    }
+
+    #[test]
+    fn predict_chunk_captures_embedding_only_when_enabled_and_detected() {
+        let mut capturing = BirdNetModel::load_from_bytes(
+            TINY_V30_MODEL,
+            tiny_labels(),
+            ModelConfig {
+                confidence_threshold: 0.50,
+                capture_embeddings: true,
+                ..ModelConfig::default()
+            },
+        )
+        .expect("v30 capturing loads");
+
+        let quiet = run_window(&mut capturing, &[0.10; 11]);
+        assert!(quiet.detections.is_empty());
+        assert!(
+            quiet.embedding.is_none(),
+            "quiet windows must not allocate or capture an embedding"
+        );
+
+        let active = run_window(&mut capturing, &[0.90]);
+        assert_eq!(active.detections.len(), 1);
+        assert_eq!(
+            active.embedding.as_ref().map(Vec::len),
+            Some(1280),
+            "detecting window must capture the 1280-dim embedding"
+        );
+
+        let mut disabled = BirdNetModel::load_from_bytes(
+            TINY_V30_MODEL,
+            tiny_labels(),
+            ModelConfig {
+                confidence_threshold: 0.50,
+                capture_embeddings: false,
+                ..ModelConfig::default()
+            },
+        )
+        .expect("v30 non-capturing loads");
+        let no_emb = run_window(&mut disabled, &[0.90]);
+        assert_eq!(no_emb.detections.len(), 1);
+        assert!(no_emb.embedding.is_none());
+    }
+
+    #[test]
+    fn batch_stride_validates_divisibility_and_non_empty() {
+        assert_eq!(batch_stride(33, 3, "class").expect("33 / 3 = 11"), 11);
+        assert!(batch_stride(23, 2, "class").is_err());
+        assert!(batch_stride(0, 2, "class").is_err());
+        assert!(batch_stride(10, 0, "class").is_err());
+        assert!(batch_stride(0, 0, "class").is_err());
+    }
+
+    /// Encode a minimal valid ONNX `ModelProto` (opset 13, IR 8) with dynamic
+    /// batch axis `input: [batch, 11]` and two outputs:
+    /// * output 0 `embeddings: [batch, 22]` via `Concat(axis=1, [input, input])`
+    /// * output 1 `predictions: [batch, 11]` via `Identity(input)`
+    fn build_dynamic_two_output_onnx() -> Vec<u8> {
+        fn push_varint(buf: &mut Vec<u8>, mut v: u64) {
+            loop {
+                let byte = (v & 0x7f) as u8;
+                v >>= 7;
+                if v == 0 {
+                    buf.push(byte);
+                    break;
+                }
+                buf.push(byte | 0x80);
+            }
+        }
+        fn push_field_varint(buf: &mut Vec<u8>, field: u32, v: u64) {
+            push_varint(buf, u64::from(field << 3));
+            push_varint(buf, v);
+        }
+        fn push_field_bytes(buf: &mut Vec<u8>, field: u32, data: &[u8]) {
+            push_varint(buf, u64::from((field << 3) | 2));
+            push_varint(buf, data.len() as u64);
+            buf.extend_from_slice(data);
+        }
+        fn make_value_info(name: &str, cols: u64) -> Vec<u8> {
+            let mut dim_batch = Vec::new();
+            push_field_bytes(&mut dim_batch, 2, b"batch");
+            let mut dim_cols = Vec::new();
+            push_field_varint(&mut dim_cols, 1, cols);
+            let mut shape = Vec::new();
+            push_field_bytes(&mut shape, 1, &dim_batch);
+            push_field_bytes(&mut shape, 1, &dim_cols);
+            let mut tensor_type = Vec::new();
+            push_field_varint(&mut tensor_type, 1, 1); // FLOAT
+            push_field_bytes(&mut tensor_type, 2, &shape);
+            let mut type_proto = Vec::new();
+            push_field_bytes(&mut type_proto, 1, &tensor_type);
+            let mut vi = Vec::new();
+            push_field_bytes(&mut vi, 1, name.as_bytes());
+            push_field_bytes(&mut vi, 2, &type_proto);
+            vi
+        }
+
+        // Node 0: Concat(axis=1, ["input", "input"]) -> ["embeddings"]
+        let mut attr_axis = Vec::new();
+        push_field_bytes(&mut attr_axis, 1, b"axis");
+        push_field_varint(&mut attr_axis, 3, 1); // i = 1
+        push_field_varint(&mut attr_axis, 20, 2); // type = INT
+        let mut concat_node = Vec::new();
+        push_field_bytes(&mut concat_node, 1, b"input");
+        push_field_bytes(&mut concat_node, 1, b"input");
+        push_field_bytes(&mut concat_node, 2, b"embeddings");
+        push_field_bytes(&mut concat_node, 4, b"Concat");
+        push_field_bytes(&mut concat_node, 5, &attr_axis);
+
+        // Node 1: Identity(["input"]) -> ["predictions"]
+        let mut id_node = Vec::new();
+        push_field_bytes(&mut id_node, 1, b"input");
+        push_field_bytes(&mut id_node, 2, b"predictions");
+        push_field_bytes(&mut id_node, 4, b"Identity");
+
+        let mut graph = Vec::new();
+        push_field_bytes(&mut graph, 1, &concat_node);
+        push_field_bytes(&mut graph, 1, &id_node);
+        push_field_bytes(&mut graph, 2, b"tiny_dynamic_two_output");
+        push_field_bytes(&mut graph, 11, &make_value_info("input", 11));
+        push_field_bytes(&mut graph, 12, &make_value_info("embeddings", 22));
+        push_field_bytes(&mut graph, 12, &make_value_info("predictions", 11));
+
+        let mut opset = Vec::new();
+        push_field_varint(&mut opset, 2, 13);
+
+        let mut model = Vec::new();
+        push_field_varint(&mut model, 1, 8); // ir_version = 8
+        push_field_bytes(&mut model, 2, b"birdnet-test");
+        push_field_bytes(&mut model, 7, &graph);
+        push_field_bytes(&mut model, 8, &opset);
+        model
+    }
+
+    #[test]
+    fn predict_chunks_batch_executes_dynamic_batches_and_embeddings() {
+        let onnx_bytes = build_dynamic_two_output_onnx();
+        let mut model = BirdNetModel::load_from_bytes(
+            &onnx_bytes,
+            tiny_labels(),
+            ModelConfig {
+                output_scale: Some(OutputScale::Probability),
+                confidence_threshold: 0.50,
+                capture_embeddings: true,
+                max_batch_size: 2,
+                ..ModelConfig::default()
+            },
+        )
+        .expect("dynamic two-output fixture loads");
+        assert!(model.has_dynamic_batch());
+        assert_eq!(model.embedding_output_idx(), Some(0));
+        assert_eq!(model.embedding_width(), Some(22));
+
+        // Empty input returns empty output without touching the session.
+        assert!(model.predict_chunks_batch(&[]).expect("empty").is_empty());
+
+        let mut w0 = [0.05_f32; 11];
+        w0[0] = 0.90;
+        let mut w1 = [0.05_f32; 11];
+        w1[1] = 0.85;
+        let mut w2 = [0.05_f32; 11];
+        w2[2] = 0.80;
+        let w3 = [0.10_f32; 11]; // quiet
+        let w4 = [0.02_f32; 11]; // quiet tail group of size 1
+
+        let windows = [
+            BatchWindow {
+                audio: &w0,
+                date: "2026-05-01",
+                time: "08:00:00",
+                start_secs: 0.0,
+                end_secs: 3.0,
+                week: 18,
+            },
+            BatchWindow {
+                audio: &w1,
+                date: "2026-05-01",
+                time: "08:00:00",
+                start_secs: 3.0,
+                end_secs: 6.0,
+                week: 18,
+            },
+            BatchWindow {
+                audio: &w2,
+                date: "2026-05-01",
+                time: "08:00:00",
+                start_secs: 6.0,
+                end_secs: 9.0,
+                week: 18,
+            },
+            BatchWindow {
+                audio: &w3,
+                date: "2026-05-01",
+                time: "08:00:00",
+                start_secs: 9.0,
+                end_secs: 12.0,
+                week: 18,
+            },
+            BatchWindow {
+                audio: &w4,
+                date: "2026-05-01",
+                time: "08:00:00",
+                start_secs: 12.0,
+                end_secs: 15.0,
+                week: 18,
+            },
+        ];
+
+        let preds = model
+            .predict_chunks_batch(&windows)
+            .expect("batched inference succeeds");
+        assert_eq!(preds.len(), 5);
+
+        // Group 1 (both detecting): each gets its own concatenated embedding.
+        assert_eq!(preds[0].detections[0].scientific_name, "Species_0");
+        assert_eq!(preds[1].detections[0].scientific_name, "Species_1");
+        let mut expected_e0 = w0.to_vec();
+        expected_e0.extend_from_slice(&w0);
+        let mut expected_e1 = w1.to_vec();
+        expected_e1.extend_from_slice(&w1);
+        assert_eq!(preds[0].embedding.as_deref(), Some(expected_e0.as_slice()));
+        assert_eq!(preds[1].embedding.as_deref(), Some(expected_e1.as_slice()));
+
+        // Group 2 (mixed): only the detecting window receives an embedding.
+        assert_eq!(preds[2].detections[0].scientific_name, "Species_2");
+        let mut expected_e2 = w2.to_vec();
+        expected_e2.extend_from_slice(&w2);
+        assert_eq!(preds[2].embedding.as_deref(), Some(expected_e2.as_slice()));
+        assert!(preds[3].detections.is_empty());
+        assert!(preds[3].embedding.is_none());
+
+        // Group 3 (tail batch of 1, quiet): no detection and no embedding.
+        assert!(preds[4].detections.is_empty());
+        assert!(preds[4].embedding.is_none());
+
+        // A slice shorter than half the expected window length is rejected.
+        let short = [0.0_f32; 4];
+        assert!(
+            model
+                .predict_chunks_batch(&[
+                    BatchWindow {
+                        audio: &w0,
+                        date: "2026-05-01",
+                        time: "08:00:00",
+                        start_secs: 0.0,
+                        end_secs: 3.0,
+                        week: 18,
+                    },
+                    BatchWindow {
+                        audio: &short,
+                        date: "2026-05-01",
+                        time: "08:00:00",
+                        start_secs: 3.0,
+                        end_secs: 6.0,
+                        week: 18,
+                    },
+                ])
+                .is_err()
+        );
+
+        // Rank-3 dynamic-batch fixture `[batch, 1, 11]` exercises the `[_, 1, _]`
+        // tensor-shape branch of `build_batch_input_tensor`.
+        let mut rank3 = BirdNetModel::load_from_bytes(
+            TINY_DYNAMIC_MODEL,
+            tiny_labels(),
+            ModelConfig {
+                output_scale: Some(OutputScale::Probability),
+                confidence_threshold: 0.50,
+                max_batch_size: 2,
+                ..ModelConfig::default()
+            },
+        )
+        .expect("rank-3 dynamic loads");
+        let r3_preds = rank3
+            .predict_chunks_batch(&windows[..2])
+            .expect("rank-3 batched inference succeeds");
+        assert_eq!(r3_preds.len(), 2);
+        assert_eq!(r3_preds[0].detections[0].scientific_name, "Species_0");
+        assert_eq!(r3_preds[1].detections[0].scientific_name, "Species_1");
+
+        // Fixed-batch model with `max_batch_size = 4` must fall back to
+        // single-chunk inference instead of passing `[2, 96_000]` to a `[1, 96_000]`
+        // session.
+        let mut fixed = BirdNetModel::load_from_bytes(
+            TINY_V30_MODEL,
+            tiny_labels(),
+            ModelConfig {
+                confidence_threshold: 0.50,
+                max_batch_size: 4,
+                ..ModelConfig::default()
+            },
+        )
+        .expect("fixed v30 loads");
+        assert!(!fixed.has_dynamic_batch());
+        let fw0 = window_with(&[0.90]);
+        let fw1 = window_with(&[0.0, 0.85]);
+        let fixed_preds = fixed
+            .predict_chunks_batch(&[
+                BatchWindow {
+                    audio: &fw0,
+                    date: "2026-05-01",
+                    time: "08:00:00",
+                    start_secs: 0.0,
+                    end_secs: 3.0,
+                    week: 18,
+                },
+                BatchWindow {
+                    audio: &fw1,
+                    date: "2026-05-01",
+                    time: "08:00:00",
+                    start_secs: 3.0,
+                    end_secs: 6.0,
+                    week: 18,
+                },
+            ])
+            .expect("fixed-batch model falls back to single-chunk");
+        assert_eq!(fixed_preds[0].detections[0].scientific_name, "Species_0");
+        assert_eq!(fixed_preds[1].detections[0].scientific_name, "Species_1");
     }
 
     #[test]

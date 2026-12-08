@@ -2055,4 +2055,86 @@ mod unit_tests {
             .is_err()
         );
     }
+
+    #[test]
+    fn migration_69_enforces_append_only_audit_and_cleans_orphaned_embeddings() {
+        let conn = memory_db_at_version(69);
+
+        // Append-only audit log rejects both UPDATE and DELETE.
+        conn.execute(
+            "INSERT INTO acoustic_cluster_audit (cluster_id, action, actor, detail_json)
+             VALUES (NULL, 'create', 'ada', '{}')",
+            [],
+        )
+        .unwrap();
+        assert!(
+            conn.execute("UPDATE acoustic_cluster_audit SET action = 'merge'", [])
+                .is_err(),
+            "acoustic_cluster_audit must reject UPDATE"
+        );
+        assert!(
+            conn.execute("DELETE FROM acoustic_cluster_audit", [])
+                .is_err(),
+            "acoustic_cluster_audit must reject DELETE"
+        );
+
+        // Deleting or relabelling the last matching detection cleans up
+        // orphaned embeddings and cluster memberships so stale vectors never
+        // pollute the old species' empirical null distribution.
+        conn.execute_batch(
+            "INSERT INTO detections (Date, Time, Sci_Name, Com_Name, Confidence, File_Name)
+                  VALUES ('2026-05-01', '06:00:00', 'Strix aluco', 'Tawny Owl', 0.9, 'a.wav');
+             INSERT INTO detection_embeddings
+                 (file_name, sci_name, model_sha256, embedding_dim, vector_f16, l2_norm)
+                  VALUES ('a.wav', 'Strix aluco', 'sha1', 2, X'003C0000', 1.0);
+             INSERT INTO acoustic_clusters (sci_name, model_sha256, label)
+                  VALUES ('Strix aluco', 'sha1', 'Cluster 1');
+             INSERT INTO acoustic_cluster_members (cluster_id, file_name, sci_name)
+                  VALUES (1, 'a.wav', 'Strix aluco');",
+        )
+        .unwrap();
+
+        conn.execute(
+            "UPDATE detections SET Sci_Name = 'Asio otus', Com_Name = 'Long-eared Owl'
+              WHERE File_Name = 'a.wav'",
+            [],
+        )
+        .unwrap();
+        let emb_after_relabel: i64 = conn
+            .query_row("SELECT COUNT(*) FROM detection_embeddings", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        let mem_after_relabel: i64 = conn
+            .query_row("SELECT COUNT(*) FROM acoustic_cluster_members", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(emb_after_relabel, 0);
+        assert_eq!(mem_after_relabel, 0);
+
+        // Re-insert under Asio otus and verify DELETE cleans both tables too.
+        conn.execute_batch(
+            "INSERT INTO detection_embeddings
+                 (file_name, sci_name, model_sha256, embedding_dim, vector_f16, l2_norm)
+                  VALUES ('a.wav', 'Asio otus', 'sha1', 2, X'003C0000', 1.0);
+             INSERT INTO acoustic_cluster_members (cluster_id, file_name, sci_name)
+                  VALUES (1, 'a.wav', 'Asio otus');",
+        )
+        .unwrap();
+        conn.execute("DELETE FROM detections WHERE File_Name = 'a.wav'", [])
+            .unwrap();
+        let emb_after_delete: i64 = conn
+            .query_row("SELECT COUNT(*) FROM detection_embeddings", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        let mem_after_delete: i64 = conn
+            .query_row("SELECT COUNT(*) FROM acoustic_cluster_members", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(emb_after_delete, 0);
+        assert_eq!(mem_after_delete, 0);
+    }
 }

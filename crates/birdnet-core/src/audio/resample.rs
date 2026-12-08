@@ -48,6 +48,12 @@ use std::fmt;
 use audioadapter_buffers::direct::InterleavedSlice;
 use rubato::{Async, FixedAsync, Resampler, SincInterpolationParameters, WindowFunction};
 
+/// Maximum number of `(from_rate, to_rate)` windowed-sinc filter banks cached
+/// per thread. A station uses 1–3 pairs in steady state; capping at 16 keeps
+/// memory strictly bounded over year-long runs if arbitrary uploaded WAV sample
+/// rates are decoded.
+const MAX_CACHED_RESAMPLERS: usize = 16;
+
 thread_local! {
     /// Cached windowed-sinc resamplers per `(from_rate, to_rate)` on the
     /// calling thread. Building a 256-tap Blackman-Harris sinc table is
@@ -96,6 +102,10 @@ pub fn resample(samples: &[f32], from_rate: u32, to_rate: u32) -> Result<Vec<f32
         ));
     }
 
+    if samples.is_empty() {
+        return Ok(Vec::new());
+    }
+
     if from_rate == to_rate {
         return Ok(samples.to_vec());
     }
@@ -108,6 +118,9 @@ pub fn resample(samples: &[f32], from_rate: u32, to_rate: u32) -> Result<Vec<f32
 
     RESAMPLERS.with(|cache| {
         let mut cache = cache.borrow_mut();
+        if !cache.contains_key(&(from_rate, to_rate)) && cache.len() >= MAX_CACHED_RESAMPLERS {
+            cache.clear();
+        }
         let resampler = match cache.entry((from_rate, to_rate)) {
             std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
             std::collections::hash_map::Entry::Vacant(entry) => {
@@ -374,5 +387,22 @@ mod tests {
         let result = resample(&samples, 48000, 16000).unwrap();
         assert!(!result.is_empty());
         assert!(result.len() < samples.len());
+    }
+
+    #[test]
+    fn resampler_cache_stays_bounded_across_many_sample_rates() {
+        let tone = vec![0.1_f32; 64];
+        for i in 0..24_u32 {
+            let from = 16_000 + i * 500;
+            let out = resample(&tone, from, 32_000).unwrap();
+            assert!(!out.is_empty());
+        }
+        RESAMPLERS.with(|cache| {
+            assert!(
+                cache.borrow().len() <= MAX_CACHED_RESAMPLERS,
+                "cache exceeded bound: {}",
+                cache.borrow().len()
+            );
+        });
     }
 }

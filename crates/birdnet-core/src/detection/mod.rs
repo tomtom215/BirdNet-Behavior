@@ -195,9 +195,7 @@ mod chunk_filter_tests {
         ChunkPrediction {
             detections,
             human_score: 0.0,
-            human_rank: None,
-            loudest_noise: None,
-            embedding: None,
+            ..ChunkPrediction::default()
         }
     }
 
@@ -206,9 +204,7 @@ mod chunk_filter_tests {
         ChunkPrediction {
             detections,
             human_score: 0.8,
-            human_rank: None,
-            loudest_noise: None,
-            embedding: None,
+            ..ChunkPrediction::default()
         }
     }
 

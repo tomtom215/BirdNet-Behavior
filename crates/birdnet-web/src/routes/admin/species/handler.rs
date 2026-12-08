@@ -309,8 +309,12 @@ fn load_thresholds_and_suggestions(
 > {
     state.with_read_db(|conn| {
         let thresholds = birdnet_db::sqlite::get_species_thresholds(conn)?;
+        // Only station-wide (unscoped) overrides represent the station-wide
+        // configured threshold shown beside review-derived suggestions; never
+        // let a classifier-scoped row (e.g. Perch softmax) overwrite it.
         let configured: std::collections::HashMap<&str, f64> = thresholds
             .iter()
+            .filter(|t| t.model_id.is_none())
             .map(|t| (t.sci_name.as_str(), t.confidence_threshold))
             .collect();
         let reviewed = birdnet_db::sqlite::reviewed_detections_by_species(conn)
@@ -480,12 +484,13 @@ pub async fn delete_threshold(
             form.sci_name
         )));
     }
+    let meta = model_id.map(|m| format!("model_id={m}"));
     crate::audit::audit(
         state,
         Some(&request_user),
         "species.threshold.delete",
         Some(&form.sci_name),
-        None,
+        meta.as_deref(),
     );
     thresholds_response(state)
 })

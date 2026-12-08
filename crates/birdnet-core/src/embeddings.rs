@@ -115,13 +115,24 @@ pub fn cosine_similarity(a: &[f32], b: &[f32]) -> Option<f32> {
 }
 
 /// Dot product of two already L2-normalized vectors, clamped to `[-1.0, 1.0]`.
+///
+/// Returns `0.0` if either slice is empty, lengths differ, or any component is
+/// non-finite.
 #[must_use]
 pub fn dot_unit(a: &[f32], b: &[f32]) -> f32 {
-    let sum: f64 = a
-        .iter()
-        .zip(b)
-        .map(|(&x, &y)| f64::from(x) * f64::from(y))
-        .sum();
+    if a.is_empty() || a.len() != b.len() {
+        return 0.0;
+    }
+    let mut sum = 0.0_f64;
+    for (&x, &y) in a.iter().zip(b) {
+        if !x.is_finite() || !y.is_finite() {
+            return 0.0;
+        }
+        sum += f64::from(x) * f64::from(y);
+    }
+    if !sum.is_finite() {
+        return 0.0;
+    }
     #[allow(
         clippy::cast_possible_truncation,
         reason = "clamped unit dot product in [-1, 1] fits cleanly in f32"
@@ -340,6 +351,8 @@ impl EmpiricalNullCalibration {
     /// Returns `None` if fewer than 2 finite background samples exist.
     #[must_use]
     pub fn from_background(background: &[f32]) -> Option<Self> {
+        // Exact Gaussian-consistency scale factor: 1 / Phi^-1(3/4).
+        const MAD_TO_SIGMA: f64 = 1.482_602_218_505_602;
         let mut sorted: Vec<f32> = background
             .iter()
             .copied()
@@ -350,22 +363,14 @@ impl EmpiricalNullCalibration {
         }
         sorted.sort_by(f32::total_cmp);
         let median = quantile_sorted(&sorted, 0.5);
-        let mut abs_devs: Vec<f32> = sorted
+        let mut abs_devs: Vec<f64> = sorted
             .iter()
-            .map(|&v| {
-                #[allow(
-                    clippy::cast_possible_truncation,
-                    reason = "cosine deviations are bounded in [0, 2]"
-                )]
-                {
-                    (f64::from(v) - median).abs() as f32
-                }
-            })
+            .map(|&v| (f64::from(v) - median).abs())
             .collect();
-        abs_devs.sort_by(f32::total_cmp);
-        let mad = quantile_sorted(&abs_devs, 0.5);
+        abs_devs.sort_by(f64::total_cmp);
+        let mad = quantile_sorted_f64(&abs_devs, 0.5);
         let robust_sigma = if mad > 1e-6 {
-            Some(1.4826 * mad)
+            Some(MAD_TO_SIGMA * mad)
         } else {
             let std = sample_std(&sorted);
             (std > 1e-6).then_some(std)
@@ -382,7 +387,9 @@ impl EmpiricalNullCalibration {
     /// banded/marked individuals of the same species and model).
     #[must_use]
     pub fn with_ground_truth_llr(mut self, params: GaussianLlrParams) -> Self {
-        if params.std_same > 1e-6
+        if params.std_same.is_finite()
+            && params.std_diff.is_finite()
+            && params.std_same > 1e-6
             && params.std_diff > 1e-6
             && params.mean_same.is_finite()
             && params.mean_diff.is_finite()
@@ -405,9 +412,24 @@ impl EmpiricalNullCalibration {
     }
 
     /// Evaluate a candidate cosine similarity against this empirical null.
+    ///
+    /// Non-finite inputs are rejected conservatively (`empirical_percentile = 0.0`,
+    /// `empirical_p_value = 1.0`, `robust_z = None`, `llr = None`, `bayes_factor = None`,
+    /// `raw_cosine = 0.0`) so serialized outputs never contain `NaN` or `±Inf`.
     #[must_use]
     pub fn score(&self, raw_cosine: f32) -> CalibratedSimilarity {
         let n = self.sorted_background.len();
+        if !raw_cosine.is_finite() {
+            return CalibratedSimilarity {
+                raw_cosine: 0.0,
+                empirical_percentile: 0.0,
+                empirical_p_value: 1.0,
+                robust_z: None,
+                background_pairs: n,
+                log_likelihood_ratio: None,
+                bayes_factor: None,
+            };
+        }
         let strictly_below = self
             .sorted_background
             .partition_point(|&bg| bg < raw_cosine);
@@ -426,13 +448,18 @@ impl EmpiricalNullCalibration {
 
         let robust_z = self
             .robust_sigma
-            .map(|sigma| (f64::from(raw_cosine) - self.median) / sigma);
+            .map(|sigma| (f64::from(raw_cosine) - self.median) / sigma)
+            .filter(|z| z.is_finite());
 
         let (log_likelihood_ratio, bayes_factor) = self.llr_params.map_or((None, None), |p| {
             let s = f64::from(raw_cosine);
             let ll_same = -0.5 * ((s - p.mean_same) / p.std_same).powi(2) - p.std_same.ln();
             let ll_diff = -0.5 * ((s - p.mean_diff) / p.std_diff).powi(2) - p.std_diff.ln();
-            let llr = (ll_same - ll_diff).clamp(-30.0, 30.0);
+            let diff = ll_same - ll_diff;
+            if !diff.is_finite() {
+                return (None, None);
+            }
+            let llr = diff.clamp(-30.0, 30.0);
             (Some(llr), Some(llr.exp()))
         });
 
@@ -543,6 +570,33 @@ fn quantile_sorted(sorted: &[f32], q: f64) -> f64 {
     f64::from(sorted[lo]) * (1.0 - frac) + f64::from(sorted[hi]) * frac
 }
 
+fn quantile_sorted_f64(sorted: &[f64], q: f64) -> f64 {
+    if sorted.is_empty() {
+        return 0.0;
+    }
+    if sorted.len() == 1 {
+        return sorted[0];
+    }
+    #[allow(
+        clippy::cast_precision_loss,
+        reason = "slice lengths fit cleanly in f64 mantissa"
+    )]
+    let pos = q.clamp(0.0, 1.0) * (sorted.len() - 1) as f64;
+    #[allow(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "pos is clamped within 0..=sorted.len()-1"
+    )]
+    let lo = pos.floor() as usize;
+    let hi = (lo + 1).min(sorted.len() - 1);
+    #[allow(
+        clippy::cast_precision_loss,
+        reason = "index fits cleanly in f64 mantissa"
+    )]
+    let frac = pos - lo as f64;
+    sorted[lo] * (1.0 - frac) + sorted[hi] * frac
+}
+
 fn sample_std(values: &[f32]) -> f64 {
     if values.len() < 2 {
         return 0.0;
@@ -620,22 +674,39 @@ pub fn agglomerative_cluster(
         };
     }
 
-    // Precompute symmetric cosine similarity matrix (flat row-major).
+    // Precompute symmetric cosine similarity matrix (flat row-major). Any
+    // empty, non-finite, or length-mismatched embedding gets maximally
+    // dissimilar `-1.0` so corrupt vectors never merge into real clusters.
+    let valid: Vec<bool> = unit_embeddings
+        .iter()
+        .map(|v| !v.is_empty() && v.iter().all(|x| x.is_finite()))
+        .collect();
     let mut sim = vec![1.0_f32; n * n];
     for i in 0..n {
         for j in (i + 1)..n {
-            let s = dot_unit(&unit_embeddings[i], &unit_embeddings[j]);
+            let s = if valid[i] && valid[j] && unit_embeddings[i].len() == unit_embeddings[j].len()
+            {
+                dot_unit(&unit_embeddings[i], &unit_embeddings[j])
+            } else {
+                -1.0
+            };
             sim[i * n + j] = s;
             sim[j * n + i] = s;
         }
     }
 
     // Active clusters: each stores its member indices and average similarity to
-    // every other cluster (indexed by cluster slot).
+    // every other cluster (indexed by cluster slot). Non-finite thresholds fail
+    // closed (never merge) instead of letting `best_sim < NaN` collapse all
+    // items into one cluster.
     let mut members: Vec<Vec<usize>> = (0..n).map(|i| vec![i]).collect();
     let mut active: Vec<bool> = vec![true; n];
     let mut csim: Vec<f64> = sim.iter().map(|&v| f64::from(v)).collect();
-    let threshold = f64::from(min_merge_cosine);
+    let threshold = if min_merge_cosine.is_finite() {
+        f64::from(min_merge_cosine)
+    } else {
+        f64::INFINITY
+    };
 
     loop {
         let mut best_pair: Option<(usize, usize)> = None;
@@ -944,10 +1015,13 @@ impl LinearProbe {
             || config.l2_lambda < 0.0
             || !config.learning_rate.is_finite()
             || config.learning_rate <= 0.0
+            || !config.tol.is_finite()
+            || config.tol < 0.0
             || config.max_epochs == 0
         {
             return Err(ProbeError::InvalidConfig(
-                "l2_lambda must be >= 0, learning_rate > 0, and max_epochs >= 1".to_owned(),
+                "l2_lambda must be >= 0, learning_rate > 0, tol >= 0 (all finite), and max_epochs >= 1"
+                    .to_owned(),
             ));
         }
 
@@ -1014,17 +1088,24 @@ impl LinearProbe {
             .map(|&cnt| (num_samples as f64) / (num_classes as f64 * cnt.max(1) as f64))
             .collect();
 
+        // True Nesterov Accelerated Gradient (NAG) with O'Donoghue & Candès
+        // (2015) adaptive gradient restart: evaluate the objective and gradient
+        // at the extrapolated lookahead iterate `look`, step from `look`, and
+        // reset momentum whenever the momentum direction opposes the negative
+        // gradient.
         let mut weights = vec![0.0_f64; num_classes * dim];
         let mut biases = vec![0.0_f64; num_classes];
-        let mut vel_w = vec![0.0_f64; num_classes * dim];
-        let mut vel_b = vec![0.0_f64; num_classes];
+        let mut look_w = vec![0.0_f64; num_classes * dim];
+        let mut look_b = vec![0.0_f64; num_classes];
+        let mut next_w = vec![0.0_f64; num_classes * dim];
+        let mut next_b = vec![0.0_f64; num_classes];
         let mut grad_w = vec![0.0_f64; num_classes * dim];
         let mut grad_b = vec![0.0_f64; num_classes];
         let mut logits = vec![0.0_f64; num_classes];
         let momentum = 0.85_f64;
         let mut prev_loss = f64::INFINITY;
 
-        for _epoch in 0..config.max_epochs {
+        for epoch in 0..config.max_epochs {
             grad_w.fill(0.0);
             grad_b.fill(0.0);
             let mut loss = 0.0_f64;
@@ -1032,25 +1113,27 @@ impl LinearProbe {
             for (sample, &target_cls) in xs.iter().zip(&ys) {
                 let mut max_logit = f64::NEG_INFINITY;
                 for cls in 0..num_classes {
-                    let row = &weights[cls * dim..(cls + 1) * dim];
-                    let mut score = biases[cls];
+                    let row = &look_w[cls * dim..(cls + 1) * dim];
+                    let mut score = look_b[cls];
                     for (wi, &xi) in row.iter().zip(sample) {
                         score += wi * f64::from(xi);
                     }
                     logits[cls] = score;
                     max_logit = max_logit.max(score);
                 }
+                let target_logit = logits[target_cls];
                 let mut sum_exp = 0.0_f64;
                 for logit in &mut logits {
                     *logit = (*logit - max_logit).exp();
                     sum_exp += *logit;
                 }
                 let sw = class_weight[target_cls] * inv_n;
+                // Exact log-sum-exp cross-entropy (no underflow or arbitrary clamp).
+                let log_sum_exp = max_logit + sum_exp.ln();
+                loss += sw * (log_sum_exp - target_logit);
+
                 for cls in 0..num_classes {
                     let prob = logits[cls] / sum_exp;
-                    if cls == target_cls {
-                        loss -= sw * prob.max(1e-15).ln();
-                    }
                     let diff = sw * (prob - if cls == target_cls { 1.0 } else { 0.0 });
                     grad_b[cls] += diff;
                     let grow = &mut grad_w[cls * dim..(cls + 1) * dim];
@@ -1062,25 +1145,62 @@ impl LinearProbe {
 
             // L2 penalty on weights (not biases).
             let mut l2_term = 0.0_f64;
-            for (g, &wi) in grad_w.iter_mut().zip(&weights) {
+            for (g, &wi) in grad_w.iter_mut().zip(&look_w) {
                 *g += config.l2_lambda * wi;
                 l2_term += wi * wi;
             }
             loss += 0.5 * config.l2_lambda * l2_term;
 
-            for i in 0..weights.len() {
-                vel_w[i] = momentum * vel_w[i] + config.learning_rate * grad_w[i];
-                weights[i] -= vel_w[i];
-            }
-            for cls in 0..num_classes {
-                vel_b[cls] = momentum * vel_b[cls] + config.learning_rate * grad_b[cls];
-                biases[cls] -= vel_b[cls];
+            if !loss.is_finite()
+                || grad_w.iter().any(|g| !g.is_finite())
+                || grad_b.iter().any(|g| !g.is_finite())
+            {
+                return Err(ProbeError::InvalidConfig(
+                    "training diverged (non-finite loss or gradient); reduce learning_rate"
+                        .to_owned(),
+                ));
             }
 
-            if (prev_loss - loss).abs() < config.tol * prev_loss.abs().max(1.0) {
+            let mut restart_dot = 0.0_f64;
+            for i in 0..weights.len() {
+                let nw = look_w[i] - config.learning_rate * grad_w[i];
+                restart_dot += grad_w[i] * (nw - weights[i]);
+                next_w[i] = nw;
+            }
+            for cls in 0..num_classes {
+                let nb = look_b[cls] - config.learning_rate * grad_b[cls];
+                restart_dot += grad_b[cls] * (nb - biases[cls]);
+                next_b[cls] = nb;
+            }
+
+            if restart_dot > 0.0 {
+                // O'Donoghue & Candès adaptive restart: drop momentum carry.
+                look_w.copy_from_slice(&next_w);
+                look_b.copy_from_slice(&next_b);
+            } else {
+                for i in 0..weights.len() {
+                    look_w[i] = next_w[i] + momentum * (next_w[i] - weights[i]);
+                }
+                for cls in 0..num_classes {
+                    look_b[cls] = next_b[cls] + momentum * (next_b[cls] - biases[cls]);
+                }
+            }
+            weights.copy_from_slice(&next_w);
+            biases.copy_from_slice(&next_b);
+
+            if epoch > 0
+                && restart_dot <= 0.0
+                && (prev_loss - loss).abs() < config.tol * prev_loss.abs().max(1.0)
+            {
                 break;
             }
             prev_loss = loss;
+        }
+
+        if weights.iter().any(|w| !w.is_finite()) || biases.iter().any(|b| !b.is_finite()) {
+            return Err(ProbeError::InvalidConfig(
+                "training produced non-finite parameters; reduce learning_rate".to_owned(),
+            ));
         }
 
         #[allow(
@@ -1136,6 +1256,14 @@ impl LinearProbe {
         })?;
 
         let k = self.classes.len();
+        if k < 2
+            || self.weights.len() != k.saturating_mul(self.embedding_dim)
+            || self.biases.len() != k
+        {
+            return Err(ProbeError::InvalidConfig(
+                "corrupted linear probe parameter shapes".to_owned(),
+            ));
+        }
         let mut logits = Vec::with_capacity(k);
         let mut max_logit = f64::NEG_INFINITY;
         for c in 0..k {
@@ -1243,18 +1371,25 @@ pub fn evaluate_verification(pairs: &[(f32, bool)]) -> Option<VerificationMetric
     let mut fp = 0.0_f64;
     let mut prev_true_pos = 0.0_f64;
     let mut prev_false_pos = 0.0_f64;
+    let mut prev_fnr = 1.0_f64;
     let mut auc = 0.0_f64;
-    let mut best_eer_gap = f64::INFINITY;
     let mut eer = 0.5_f64;
     let mut eer_threshold = 0.0_f32;
+    let mut eer_found = false;
     let mut tpr_at_fpr_1pct = 0.0_f64;
     let mut tpr_at_fpr_5pct = 0.0_f64;
 
-    // Group tied scores so ties trace diagonal ROC segments (exact trapezoidal AUC).
+    // Group tied scores so ties trace diagonal ROC segments (exact trapezoidal
+    // AUC) and intersect the `FPR == FNR` diagonal piecewise-linearly for exact
+    // EER (avoiding discrete vertex quantization bias).
     let mut idx = 0;
     while idx < all.len() {
         let score = all[idx].0;
-        while idx < all.len() && (all[idx].0 - score).abs() == 0.0 {
+        #[allow(
+            clippy::float_cmp,
+            reason = "exact tie grouping of identical finite sorted ROC scores"
+        )]
+        while idx < all.len() && all[idx].0 == score {
             if all[idx].1 {
                 tp += 1.0;
             } else {
@@ -1264,17 +1399,25 @@ pub fn evaluate_verification(pairs: &[(f32, bool)]) -> Option<VerificationMetric
         }
         let tpr = tp / total_pos;
         let fpr = fp / total_neg;
+        let fnr = 1.0 - tpr;
         auc += (fpr - prev_false_pos) * f64::midpoint(tpr, prev_true_pos);
+
+        // `d = fpr - fnr` increases strictly from -1.0 to +1.0 across the ROC
+        // sweep, so there is a unique segment crossing `d = 0`.
+        let d0 = prev_false_pos - prev_fnr;
+        let d1 = fpr - fnr;
+        if !eer_found && d0 <= 0.0 && d1 >= 0.0 {
+            let span = d1 - d0;
+            let t = if span > 0.0 { (-d0) / span } else { 0.0 };
+            eer = (prev_false_pos + t * (fpr - prev_false_pos)).clamp(0.0, 1.0);
+            eer_threshold = score;
+            eer_found = true;
+        }
+
         prev_true_pos = tpr;
         prev_false_pos = fpr;
+        prev_fnr = fnr;
 
-        let fnr = 1.0 - tpr;
-        let gap = (fpr - fnr).abs();
-        if gap < best_eer_gap {
-            best_eer_gap = gap;
-            eer = f64::midpoint(fpr, fnr);
-            eer_threshold = score;
-        }
         if fpr <= 0.01 {
             tpr_at_fpr_1pct = tpr_at_fpr_1pct.max(tpr);
         }
@@ -1446,5 +1589,106 @@ mod tests {
         assert!((m.roc_auc - 1.0).abs() < 1e-9);
         assert!(m.eer < 1e-9);
         assert!((m.tpr_at_fpr_1pct - 1.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn verification_eer_interpolates_roc_diagonal_crossing_exactly() {
+        // 2 positives and 1 negative with AUC = 0.5 (chance): the ROC curve
+        // travels (0, 0) -> (0, 0.5) -> (1, 0.5) -> (1, 1), so FNR = 0.5 along
+        // the horizontal segment crossing FPR == FNR at exactly 0.50 (a naive
+        // vertex-nearest rule misreports 0.25).
+        let chance = vec![(0.9, true), (0.5, false), (0.2, true)];
+        let m = evaluate_verification(&chance).expect("evaluates");
+        assert!((m.roc_auc - 0.5).abs() < 1e-9, "auc={}", m.roc_auc);
+        assert!((m.eer - 0.5).abs() < 1e-9, "eer={}", m.eer);
+
+        // All-tied scores also have exact chance AUC = 0.5 and EER = 0.5.
+        let tied = vec![(0.5, true), (0.5, false)];
+        let mt = evaluate_verification(&tied).expect("evaluates");
+        assert!((mt.roc_auc - 0.5).abs() < 1e-9);
+        assert!((mt.eer - 0.5).abs() < 1e-9);
+
+        // Perfectly inverted scores have AUC = 0.0 and EER = 1.0.
+        let inverted = vec![(0.9, false), (0.1, true)];
+        let mi = evaluate_verification(&inverted).expect("evaluates");
+        assert!(mi.roc_auc.abs() < 1e-9);
+        assert!((mi.eer - 1.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn non_finite_inputs_are_rejected_conservatively_across_embedding_math() {
+        // dot_unit guards length mismatch and non-finite inputs.
+        assert_eq!(dot_unit(&[1.0, 0.0], &[1.0]), 0.0);
+        assert_eq!(dot_unit(&[], &[]), 0.0);
+        assert_eq!(dot_unit(&[f32::NAN, 0.0], &[1.0, 0.0]), 0.0);
+        assert_eq!(dot_unit(&[f32::INFINITY, 0.0], &[1.0, 0.0]), 0.0);
+
+        // Calibration guards non-finite query score and non-finite LLR stds.
+        let cal = EmpiricalNullCalibration::from_background(&[0.2, 0.4, 0.6, 0.8])
+            .expect("fits")
+            .with_ground_truth_llr(GaussianLlrParams {
+                mean_same: 0.85,
+                std_same: f64::NAN,
+                mean_diff: 0.45,
+                std_diff: 0.1,
+            });
+        let scored_valid = cal.score(0.8);
+        assert!(
+            scored_valid.log_likelihood_ratio.is_none(),
+            "NaN std_same must not attach LLR"
+        );
+        let scored_nan = cal.score(f32::NAN);
+        assert!(scored_nan.raw_cosine.is_finite());
+        assert!((scored_nan.empirical_p_value - 1.0).abs() < 1e-9);
+        assert!(scored_nan.robust_z.is_none());
+        assert!(scored_nan.log_likelihood_ratio.is_none());
+
+        // Clustering never collapses on NaN threshold or corrupt vectors.
+        let make = |a: f32, b: f32| l2_normalize(&[a, b]).unwrap().0;
+        let vecs = vec![make(1.0, 0.0), make(0.99, 0.01)];
+        let nan_thresh = agglomerative_cluster(&vecs, f32::NAN);
+        assert_eq!(
+            nan_thresh.clusters.len(),
+            2,
+            "NaN threshold must never force merges"
+        );
+        let with_corrupt = vec![make(1.0, 0.0), vec![f32::NAN, 0.0]];
+        let corrupt_res = agglomerative_cluster(&with_corrupt, 0.0);
+        assert_eq!(
+            corrupt_res.clusters.len(),
+            2,
+            "non-finite vector must stay isolated"
+        );
+
+        // LinearProbe rejects NaN/negative tol and huge divergent learning rate.
+        let samples = vec![
+            ("a", [1.0_f32, 0.0].as_slice()),
+            ("b", [0.0_f32, 1.0].as_slice()),
+        ];
+        assert!(matches!(
+            LinearProbe::train(
+                "bad-tol",
+                "sha",
+                &samples,
+                ProbeTrainConfig {
+                    tol: f64::NAN,
+                    ..ProbeTrainConfig::default()
+                }
+            ),
+            Err(ProbeError::InvalidConfig(_))
+        ));
+        assert!(matches!(
+            LinearProbe::train(
+                "diverge",
+                "sha",
+                &samples,
+                ProbeTrainConfig {
+                    learning_rate: 1e300,
+                    max_epochs: 20,
+                    ..ProbeTrainConfig::default()
+                }
+            ),
+            Err(ProbeError::InvalidConfig(_))
+        ));
     }
 }

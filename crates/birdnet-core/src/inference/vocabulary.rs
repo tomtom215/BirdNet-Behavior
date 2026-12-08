@@ -157,7 +157,13 @@ impl Alignment {
     ) -> Self {
         let by_birdnet_id: HashMap<&str, usize> = classifier
             .iter()
-            .filter_map(|l| l.birdnet_id.as_deref().map(|id| (id.trim(), l.index)))
+            .filter_map(|l| {
+                l.birdnet_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|id| !id.is_empty())
+                    .map(|id| (id, l.index))
+            })
             .collect();
 
         let by_scientific: HashMap<String, usize> = classifier
