@@ -53,8 +53,10 @@ CONFIG="/etc/birdnet/birdnet.conf"
 STATION_LAT="52.5200"
 STATION_LON="13.4050"
 # How often the running station looks at its model files again, set for this
-# test with a drop-in (the default is an hour).
-REPAIR_INTERVAL=5
+# test with a drop-in (the default is an hour). Ten seconds leaves ample margin
+# to observe `state="repaired"` before the next periodic check transitions it
+# back to `verified`.
+REPAIR_INTERVAL=10
 
 : "${CANDIDATE_TARBALL:?set CANDIDATE_TARBALL to the candidate release tarball}"
 SERVICE_USER="${SERVICE_USER:-bnbmodels}"
@@ -262,15 +264,14 @@ for f in "${FILES[@]}"; do
     since="$(date '+%Y-%m-%d %H:%M:%S')"
     damage "${path}"
     [ "$(sha256sum "${path}" | cut -d' ' -f1)" != "${before_sum}" ] || die "the damage did not change ${f}"
-    for _ in $(seq 1 360); do
-        [ "$(sha256sum "${path}" | cut -d' ' -f1)" = "${before_sum}" ] && break
-        sleep 1
-    done
+    # Poll the lightweight metrics endpoint first (avoids hashing 174 MB every
+    # second during download and observes `state="repaired"` within 1 s of the
+    # repair completing, well before the next REPAIR_INTERVAL tick).
+    state_within "birdnet_model_file_state{file=\"${f}\",state=\"repaired\"}" 600 \
+        || die "the station did not report ${f} as repaired within 600 s"
     [ "$(sha256sum "${path}" | cut -d' ' -f1)" = "${before_sum}" ] \
-        || die "${f} was not fetched again within 360 s"
+        || die "${f} was reported repaired, but its sha256 does not match the pinned file"
     journal_has "${since}" "missing or damaged" || die "the station did not say ${f} was damaged"
-    state_within "birdnet_model_file_state{file=\"${f}\",state=\"repaired\"}" 30 \
-        || die "the station does not report ${f} as repaired"
     [ "$(main_pid)" = "${pid}" ] || die "the station restarted for a file it had loaded (pid ${pid} → $(main_pid))"
     healthy
     pass "${f}: said, fetched again, verified, and the running station was not restarted"
@@ -290,12 +291,12 @@ for f in "${FILES[@]}"; do
     since="$(date '+%Y-%m-%d %H:%M:%S')"
     systemctl start "${SERVICE}"
     up_within 180 || die "the service did not come up"
-    for _ in $(seq 1 360); do
+    for _ in $(seq 1 120); do
         [ "$(sha256sum "${path}" | cut -d' ' -f1)" = "${before_sum}" ] && break
-        sleep 1
+        sleep 5
     done
     [ "$(sha256sum "${path}" | cut -d' ' -f1)" = "${before_sum}" ] \
-        || die "${f} was not fetched again within 360 s of the start"
+        || die "${f} was not fetched again within 600 s of the start"
     journal_has "${since}" "missing or damaged" || die "the station did not say ${f} was damaged"
     up_within 180 || die "the service is not up after the repair"
     healthy

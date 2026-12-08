@@ -447,7 +447,6 @@ impl<S: Station> Repair<S> {
         let t = &mut self.tracked[i];
         let first = t.first.take();
         let rehash = first.unwrap_or(Rehash::IfChanged);
-        t.next = Instant::now() + self.policy.repair_interval;
         let w = &t.watched;
         let state = catalog::part_state(w.entry, &w.dir, w.part, rehash);
         if first.is_some() {
@@ -458,16 +457,26 @@ impl<S: Station> Repair<S> {
             let active_reader = is_active_reader(w.file.reader, &w.file.path, &models);
             t.loaded_damaged = state == Some(FileState::Damaged) && active_reader;
         }
-        if state == Some(FileState::Verified) {
-            return self.verified(i);
-        }
-        t.broken = true;
-        let embedded = w.part == Part::Labels && w.entry.labels_embedded.is_some();
-        if !self.policy.can_fetch() && !embedded {
-            self.not_fetched(i, state);
-            return Look::Nothing;
-        }
-        self.fetch(i, state)
+        let outcome = if state == Some(FileState::Verified) {
+            self.verified(i)
+        } else {
+            t.broken = true;
+            let embedded = w.part == Part::Labels && w.entry.labels_embedded.is_some();
+            if !self.policy.can_fetch() && !embedded {
+                self.not_fetched(i, state);
+                Look::Nothing
+            } else {
+                self.fetch(i, state)
+            }
+        };
+        // Schedule the next look AFTER hashing and any download finish: setting
+        // `next` beforehand left it in the past whenever a download took longer
+        // than `repair_interval` (e.g. a 174 MB V3.0.1 model over a slow link),
+        // causing `run()` to wake immediately with 0 s sleep, overwrite
+        // `RepairState::Repaired` with `Verified` in <1 ms, or hammer an
+        // unreachable origin without waiting `repair_interval`.
+        self.tracked[i].next = Instant::now() + self.policy.repair_interval;
+        outcome
     }
 
     /// The file verifies. Said once when it was broken; otherwise published as
@@ -1408,5 +1417,77 @@ mod tests {
             Path::new("/models/unrelated.onnx"),
             &judging_extra
         ));
+    }
+
+    /// A download that takes longer than `repair_interval` must still leave the
+    /// next scheduled look a full `repair_interval` in the future once it
+    /// returns, rather than scheduling from before the download started (which
+    /// left `next` in the past and immediately overwrote `Repaired` with
+    /// `Verified` on the next loop iteration).
+    #[test]
+    fn a_slow_fetch_schedules_the_next_look_after_it_finishes() {
+        let dir = tempfile::tempdir().unwrap();
+        let model = dir.path().join("birdnet-v24-range-v2.onnx");
+        std::fs::write(&model, "damaged").unwrap();
+
+        // Serve a delayed 404 from a local loopback socket so a single `fetch()`
+        // call takes longer than `repair_interval` without relying on retry
+        // heuristics. Non-blocking accept with a short deadline ensures the
+        // server thread always exits promptly even if a mutant skips `fetch()`.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        listener.set_nonblocking(true).unwrap();
+        let server = std::thread::spawn(move || {
+            let deadline = Instant::now() + Duration::from_millis(500);
+            while Instant::now() < deadline {
+                match listener.accept() {
+                    Ok((mut sock, _)) => {
+                        let _ = sock.set_nonblocking(false);
+                        let mut buf = [0_u8; 512];
+                        let _ = std::io::Read::read(&mut sock, &mut buf);
+                        std::thread::sleep(Duration::from_millis(60));
+                        let _ = std::io::Write::write_all(
+                            &mut sock,
+                            b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                        );
+                        return;
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => return,
+                }
+            }
+        });
+
+        let repair_interval = Duration::from_millis(20);
+        let policy = FetchPolicy {
+            mirror: Some(format!("http://127.0.0.1:{port}")),
+            mirror_only: true,
+            retry_waits: Vec::new(),
+            repair_interval,
+            ..FetchPolicy::default()
+        };
+        let station = Recorder::default();
+        *station.models.lock().unwrap() = running();
+        let w = watched(&[Configured {
+            path: model,
+            reader: Reader::Filter,
+        }]);
+        let mut repair = Repair::new(w, policy, station, &[]);
+
+        let before = Instant::now();
+        assert!(!repair.pass());
+        let after = Instant::now();
+        let _ = server.join();
+
+        assert!(
+            after.saturating_duration_since(before) >= Duration::from_millis(50),
+            "fixture fetch must outlast repair_interval"
+        );
+        assert!(
+            repair.tracked[0].next > before + repair_interval,
+            "next look must be scheduled after fetch finishes, not from before it started"
+        );
     }
 }
