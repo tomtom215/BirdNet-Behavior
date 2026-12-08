@@ -111,10 +111,15 @@ pub fn trend_chart(points: &[TrendPoint], o: &TrendOpts<'_>) -> String {
         .fold(0.0_f64, f64::max);
 
     let w = 640.0_f64;
-    let (pad_l, pad_r, pad_t, pad_b) = (kit::axis_margin(widest, w), 12.0, 14.0, 24.0);
-    let h = 200.0_f64;
+    // Reserve headroom above the plot top for the `"High ..."` note (`ck-note`,
+    // authored 13 px, baseline at `y.at(hi) - 8`) when `chart-text.js` enlarges
+    // it on a phone inside `div.viz-scroll`, while keeping the plot area height
+    // (`162` units) unchanged.
+    let pad_t = kit::top_headroom(8.0, 13.0, w, 300.0);
+    let (pad_l, pad_r, pad_b) = (kit::axis_margin(widest, w), 12.0, 24.0);
+    let plot_h = 162.0_f64;
+    let h = pad_t + plot_h + pad_b;
     let plot_w = w - pad_l - pad_r;
-    let plot_h = h - pad_t - pad_b;
     let slot = plot_w / n as f64;
     let x_at = |i: usize| pad_l + (i as f64 + 0.5) * slot;
     let y = Linear::new((0.0, top), (pad_t + plot_h, pad_t));
@@ -621,5 +626,30 @@ mod tests {
         assert!(!svg.contains("NaN") && !svg.contains("inf"), "{svg}");
         let tiny = trend_chart(&trend(&[0.0, 0.0, 1.0]), &opts(&[], true));
         assert!(tiny.contains(">1<") && tiny.contains(">0<"), "{tiny}");
+    }
+
+    /// When the busiest day hits the axis ceiling (e.g. 50 against ceiling 50),
+    /// the `"High ..."` note (`ck-note`, baseline `pad_t - 8`) must still leave
+    /// enough room above its baseline inside `viewBox="0 0 ..."` for
+    /// `chart-text.js` enlarging it to 9.5 CSS px on a ~300 px mobile card.
+    #[test]
+    fn high_label_at_ceiling_leaves_mobile_headroom() {
+        let svg = trend_chart(&trend(&[10.0, 50.0, 20.0, 30.0]), &opts(&[], true));
+        let label = svg
+            .split("<text ")
+            .find(|t| t.contains("High 50"))
+            .expect("High label");
+        let y: f64 = label
+            .split("y=\"")
+            .nth(1)
+            .and_then(|r| r.split('"').next())
+            .and_then(|v| v.parse().ok())
+            .expect("numeric y");
+        // At w = 640 on a 300 px phone, 9.5 CSS px is ~20.3 viewBox units,
+        // whose Chromium bbox ascent is ~24.4 units.
+        assert!(
+            y >= 26.0,
+            "High label baseline y = {y} leaves insufficient mobile headroom above y = 0"
+        );
     }
 }

@@ -168,6 +168,30 @@ pub fn axis_margin(widest: f64, drawing_width: f64) -> f64 {
     widest * growth + 8.0
 }
 
+/// Room above the plot top (`y = 0` or `y = pad_t`) for a label anchored `baseline_offset`
+/// viewBox units above the highest data point (e.g., a peak bar's count or a trend's `"High"`
+/// note).
+///
+/// Mirrors [`axis_margin`]: on a 390 px phone a card is ~300–326 px wide and `chart-text.js`
+/// enlarges any `<text>` whose on-screen size falls below `9.5` CSS px (up to `4x`), setting
+/// `svg.style.overflow = "visible"`. When the `<svg>` lives inside `div.viz-scroll`
+/// (`overflow-x: auto`), Chromium still clips anything above the top of the `viewBox`, so a
+/// peak near the axis ceiling gets sliced off unless the `viewBox` reserves room for the
+/// enlarged glyph ascent (~`1.20x` the enlarged font size in `getBBox()`, given `1.3x` here).
+///
+/// Pass `min_card_px = 300.0` for drawings shown on phones, or `600.0` for desktop-only
+/// drawings hidden below 640 px (`.viz-chart--wide`).
+pub fn top_headroom(
+    baseline_offset: f64,
+    authored_font: f64,
+    drawing_width: f64,
+    min_card_px: f64,
+) -> f64 {
+    let min_card = min_card_px.max(1.0);
+    let enlarged = (9.5 * drawing_width / min_card).clamp(authored_font, authored_font * 4.0);
+    (baseline_offset + 1.3 * enlarged).ceil()
+}
+
 /// Rough width of `s` set at `font` units: the label planner's measure. Wide on
 /// purpose (0.58 em per glyph); an over-estimate drops a label, an under-estimate
 /// lets two touch.
@@ -935,6 +959,28 @@ mod tests {
         assert!(
             (axis_margin(w, 5000.0) - (w * 3.2 + 8.0)).abs() < 1e-9,
             "and it stops at 3.2"
+        );
+    }
+
+    /// Top headroom scales with drawing width when a chart renders on a phone so `chart-text.js`
+    /// enlarging a peak annotation at the axis ceiling never pushes its glyph box above the
+    /// `viewBox` top (where `div.viz-scroll` clips it).
+    #[test]
+    fn top_headroom_allows_for_mobile_enlarged_peak_labels() {
+        // 560-unit weekly report chart on a phone: peak label at y = -5, authored 10px,
+        // enlarged to ~17.7 units -> ascent ~21.3 -> needs > 26.3 units above y = 0.
+        assert!(
+            top_headroom(5.0, 10.0, 560.0, 300.0) >= 28.0,
+            "weekly report daily chart needs >= 28 units of headroom"
+        );
+        // Wider drawings scale down more on mobile and need proportionally more headroom.
+        assert!(top_headroom(8.0, 13.0, 640.0, 300.0) > top_headroom(8.0, 13.0, 360.0, 300.0));
+        // Desktop-only wide drawings (>= 600 px) never experience mobile 300 px scaling.
+        assert!(top_headroom(5.0, 10.0, 700.0, 600.0) < top_headroom(5.0, 10.0, 700.0, 300.0));
+        // Caps at chart-text.js's MAX_GROW = 4x.
+        assert!(
+            (top_headroom(5.0, 10.0, 10_000.0, 300.0) - (5.0 + 1.3 * 40.0)).abs() < 1e-9,
+            "capped at 4x authored font"
         );
     }
 
