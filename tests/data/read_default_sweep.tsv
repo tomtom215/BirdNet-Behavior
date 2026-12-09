@@ -272,3 +272,6 @@ handled	src/integrations/effort.rs	flush_analysed	match-err	match state.with_db(
 handled	src/integrations/effort.rs	sample_once	match-err	match state.with_db(|conn| { use birdnet_db::audio_sources::AudioSourceStore; AudioSourceStore::list(conn) }) 
 task-panic	src/main.rs	main	unwrap_or	tokio::task::spawn_blocking(move || { helpers::models::install_from_catalogue(&id, &dest, from.as_deref()) }) 
 task-panic	src/main.rs	main	unwrap_or	tokio::task::spawn_blocking(move || { helpers::models::switch_classifier(&id, &conf_path, &dest) }) .await .un
+handled	crates/birdnet-web/src/routes/pages/acoustic_discovery.rs	load_similar_clips	match-err	match birdnet_db::embeddings::get_embedding_for_detection(conn, fname, sci_name, None) { Err .. }
+handled	crates/birdnet-web/src/routes/pages/acoustic_discovery.rs	load_similar_clips	match-err	match birdnet_db::embeddings::list_embeddings_for_cohort( conn, &target.sci_name, &target.model_sha256, target
+decoration	crates/birdnet-web/src/routes/pages/acoustic_discovery.rs	lookup_clip_meta	let-ok	let Ok(..) = conn.prepare( "SELECT Date, Time, Com_Name FROM detections \ WHERE File_Name = ?1 AND Sci_Name = 

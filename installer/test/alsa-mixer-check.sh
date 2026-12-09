@@ -40,13 +40,29 @@ Simple mixer control 'Mic',0
   Mono: Capture 0 [0%] [0.00dB] [on]
 EOF
 
-# Healthy unmuted 80% capture control.
+# Real MOVO X1 MINI USB mic out-of-the-box capture (0..16 steps, 0% = -31 dB).
+# Setting 80% on 0..16 quantizes to 13/16 = 81%, exceeding birdnet-core's
+# CAP_PERCENT = 75% guard rail in `--doctor`; 70% lands at 11/16 = 69%.
+mkfixture mixer_movo_zero <<'EOF'
+Simple mixer control 'PCM',0
+  Capabilities: pvolume pvolume-joined pswitch pswitch-joined
+  Playback channels: Mono
+  Limits: Playback 0 - 16
+  Mono: Playback 5 [31%] [-21.32dB] [on]
+Simple mixer control 'Mic',0
+  Capabilities: cvolume cvolume-joined cswitch cswitch-joined
+  Capture channels: Mono
+  Limits: Capture 0 - 16
+  Mono: Capture 0 [0%] [-31.00dB] [on]
+EOF
+
+# Healthy unmuted 70% capture control (at or below CAP_PERCENT=75%).
 mkfixture mixer_healthy <<'EOF'
 Simple mixer control 'Mic',0
   Capabilities: cvolume cvolume-joined cswitch cswitch-joined
   Capture channels: Mono
   Limits: Capture 0 - 35
-  Mono: Capture 28 [80%] [18.00dB] [on]
+  Mono: Capture 24 [69%] [14.00dB] [on]
 EOF
 
 # One muted capture control (Line) + one active capture control (Mic): healthy!
@@ -103,17 +119,30 @@ run_mixer() {
 echo "=== check_audio_mixer_capture ==="
 
 out_muted="$(run_mixer mixer_muted 'plughw:CARD=Device,DEV=0')"
-if grep -q "appears to be muted" <<<"${out_muted}" && grep -q "amixer -c Device sset 'Mic' cap 80%" <<<"${out_muted}"; then
-    pass "muted capture control warns with exact amixer recovery command"
+if grep -q "appears to be muted" <<<"${out_muted}" \
+    && grep -q "amixer -c Device -- sset 'Mic' cap 70%" <<<"${out_muted}" \
+    && grep -q "alsactl store" <<<"${out_muted}"; then
+    pass "muted capture control warns with CAP_PERCENT-safe 70% amixer + alsactl store command"
 else
     fail "muted capture control did not warn as expected: ${out_muted}"
 fi
 
 out_zero="$(run_mixer mixer_zero 'plughw:2,0')"
-if grep -q "0% capture volume" <<<"${out_zero}" && grep -q "amixer -c 2 sset 'Mic' cap 80%" <<<"${out_zero}"; then
-    pass "0% capture volume on positional index warns with card index"
+if grep -q "0% capture volume" <<<"${out_zero}" \
+    && grep -q "amixer -c 2 -- sset 'Mic' cap 70%" <<<"${out_zero}" \
+    && grep -q "alsactl store" <<<"${out_zero}"; then
+    pass "0% capture volume on positional index warns with card index and 70% cap"
 else
     fail "0% capture volume did not warn as expected: ${out_zero}"
+fi
+
+out_movo="$(run_mixer mixer_movo_zero 'plughw:CARD=MINI,DEV=0')"
+if grep -q "0% capture volume" <<<"${out_movo}" \
+    && grep -q "amixer -c MINI -- sset 'Mic' cap 70%" <<<"${out_movo}" \
+    && ! grep -q "80%" <<<"${out_movo}"; then
+    pass "MOVO X1 MINI (0..16) 0% default warns with 70% (avoids 81% AboveCap in --doctor)"
+else
+    fail "MOVO X1 MINI fixture failed: ${out_movo}"
 fi
 
 out_healthy="$(run_mixer mixer_healthy 'plughw:CARD=Device,DEV=0')"

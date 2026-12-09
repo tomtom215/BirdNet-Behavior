@@ -424,7 +424,10 @@ fn load_vocal_types(
     }))
 }
 
-#[allow(clippy::cast_precision_loss)]
+#[allow(
+    clippy::cast_precision_loss,
+    reason = "cluster counts are bounded by MAX_COHORT_LOAD (<= 500) and fit exactly in f64"
+)]
 fn render_vocal_types_card(data: &VocalTypesData) -> String {
     let cluster_count = data.clusters.len();
     let cluster_word = if cluster_count == 1 {
@@ -512,7 +515,10 @@ fn render_vocal_types_card(data: &VocalTypesData) -> String {
     )
 }
 
-#[allow(clippy::cast_precision_loss)]
+#[allow(
+    clippy::cast_precision_loss,
+    reason = "cluster sizes are bounded by MAX_COHORT_LOAD (<= 500) and fit exactly in f64"
+)]
 fn render_clusters_svg(clusters: &[VocalCluster], total_items: usize) -> String {
     let shown = clusters.len().min(MAX_SVG_CLUSTERS);
     if shown == 0 || total_items == 0 {

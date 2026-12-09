@@ -2510,8 +2510,8 @@ check_audio_mixer_capture() {
     local ctrl_name reason
     IFS=$'\t' read -r ctrl_name reason <<<"${bad_ctrl}"
     warn "ALSA capture control '${ctrl_name}' on card '${card}' appears to be ${reason}."
-    warn "  Recordings may be silent until you unmute / raise capture gain:"
-    warn "    amixer -c ${card} sset '${ctrl_name}' cap 80%   # or: alsamixer -c ${card} -V capture"
+    warn "  Recordings may be silent until you unmute / raise capture gain (kept ≤ 75% cap):"
+    warn "    amixer -c ${card} -- sset '${ctrl_name}' cap 70% && sudo alsactl store   # or: alsamixer -c ${card} -V capture"
 }
 
 # True (0) if v is a decimal number within [lo, hi]. Used to sanity-check

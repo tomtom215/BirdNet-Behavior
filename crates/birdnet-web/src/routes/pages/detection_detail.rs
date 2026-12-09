@@ -199,7 +199,10 @@ fn find_detection(
 // Rendering
 // ---------------------------------------------------------------------------
 
-#[allow(clippy::too_many_arguments)]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "detection detail assembles independent pre-loaded sections (verdict, corroboration, eBird, models, similar clips) in one pure render pass"
+)]
 fn render_detail_page(
     det: &birdnet_db::sqlite::DetectionRow,
     verdict: Option<&str>,

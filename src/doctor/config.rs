@@ -255,12 +255,13 @@ pub(super) fn check_occurrence_filter(cli: &Cli, config: Option<&Config>) -> Che
 
     let mut alignment = None;
     if let Some(classifier) = classifier_labels.as_ref() {
+        let probe_cfg = species_filter_probe_config(cli, config, labels.as_deref());
         match birdnet_core::inference::species_filter::SpeciesFilter::load_with_vocabulary(
             &model,
             meta_labels,
             classifier,
             &aliases,
-            birdnet_core::inference::species_filter::SpeciesFilterConfig::default(),
+            probe_cfg,
         ) {
             Ok(filter) => alignment = filter.alignment_stats().cloned(),
             Err(e) => {
@@ -304,6 +305,22 @@ pub(super) fn check_occurrence_filter(cli: &Cli, config: Option<&Config>) -> Che
                 .map_or_else(String::new, describe_alignment)
         ),
     )
+}
+
+/// Build the `SpeciesFilterConfig` `--doctor` uses to probe the metadata model,
+/// matching the daemon's own `sf_thresh` resolution (0.10 for Geomodel V4.0,
+/// 0.03 for V2.4 range filter, or the operator's explicit `SF_THRESH`).
+fn species_filter_probe_config(
+    cli: &Cli,
+    config: Option<&Config>,
+    metadata_labels: Option<&std::path::Path>,
+) -> birdnet_core::inference::species_filter::SpeciesFilterConfig {
+    let is_geomodel_v4 =
+        metadata_labels.is_some_and(birdnet_core::inference::labels::file_has_birdnet_ids);
+    birdnet_core::inference::species_filter::SpeciesFilterConfig {
+        sf_thresh: crate::daemon::resolve_sf_thresh_for_model(cli, config, is_geomodel_v4),
+        ..birdnet_core::inference::species_filter::SpeciesFilterConfig::default()
+    }
 }
 
 /// Say which language species names will be shown in, and how much of the
@@ -1990,6 +2007,38 @@ mod occurrence_filter_gates {
         assert!(
             summary.contains("11655 of the metadata model's 17612"),
             "{summary}"
+        );
+    }
+
+    #[test]
+    fn species_filter_probe_uses_resolved_geomodel_v4_threshold() {
+        let dir = tempfile::tempdir().unwrap();
+        let geomodel_labels = dir.path().join("birdnet-v3-geomodel_labels.txt");
+        // Geomodel V4.0 labels are tab-separated with `BN<digits>` in column 0.
+        std::fs::write(&geomodel_labels, "BN00001\tPica pica\tEurasian Magpie\n").unwrap();
+        let legacy_labels = dir.path().join("labels_v24.txt");
+        std::fs::write(&legacy_labels, "Pica pica_Eurasian Magpie\n").unwrap();
+
+        let cli = Cli::parse_tracked_from(["birdnet-behavior"]);
+        let geomodel_cfg = species_filter_probe_config(&cli, None, Some(&geomodel_labels));
+        assert!(
+            (geomodel_cfg.sf_thresh - 0.10).abs() < f32::EPSILON,
+            "Geomodel V4.0 doctor probe must use 0.10, got {}",
+            geomodel_cfg.sf_thresh
+        );
+        let legacy_cfg = species_filter_probe_config(&cli, None, Some(&legacy_labels));
+        assert!(
+            (legacy_cfg.sf_thresh - 0.03).abs() < f32::EPSILON,
+            "V2.4 doctor probe must keep 0.03, got {}",
+            legacy_cfg.sf_thresh
+        );
+        let explicit = Config::parse("SF_THRESH=0.07\n").unwrap();
+        let explicit_cfg =
+            species_filter_probe_config(&cli, Some(&explicit), Some(&geomodel_labels));
+        assert!(
+            (explicit_cfg.sf_thresh - 0.07).abs() < f32::EPSILON,
+            "explicit SF_THRESH must win over model default, got {}",
+            explicit_cfg.sf_thresh
         );
     }
 }

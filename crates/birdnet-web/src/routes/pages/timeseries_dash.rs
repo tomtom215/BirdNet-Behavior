@@ -447,7 +447,10 @@ struct EcoWindowSummary {
 }
 
 #[cfg(feature = "analytics")]
-#[allow(clippy::cast_precision_loss)]
+#[allow(
+    clippy::cast_precision_loss,
+    reason = "window day counts are at most 365 and fit exactly in f64"
+)]
 fn summarize_eco_window<'a>(
     rows: impl Iterator<Item = &'a birdnet_timeseries::types::results::DiversityRow>,
 ) -> Option<EcoWindowSummary> {

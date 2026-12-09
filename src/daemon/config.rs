@@ -521,7 +521,7 @@ pub(super) fn resolve_sensitivity_for_model(
 /// `SF_THRESH` in `config` (or DB settings overlay) → model-family default
 /// (`0.10` for Geomodel V4.0, `0.03` for V2.4 range filter / legacy).
 #[must_use]
-pub(super) fn resolve_sf_thresh_for_model(
+pub fn resolve_sf_thresh_for_model(
     cli: &Cli,
     config: Option<&birdnet_core::config::Config>,
     is_geomodel_v4: bool,

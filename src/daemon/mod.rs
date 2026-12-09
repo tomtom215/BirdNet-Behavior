@@ -31,8 +31,8 @@ use crate::integrations::{AppriseHandle, EmailHandle, MqttHandle};
 use config::{
     build_extraction_config, build_model_config_with_explicit, build_pipeline_config,
     build_species_filter_config, resolve_capture_embeddings_flag, resolve_confidence_for_model,
-    resolve_required_paths, resolve_sensitivity_for_model, resolve_sf_thresh_for_model,
-    species_lists_log_counts, species_thresholds_log_count, startup_species_thresholds,
+    resolve_required_paths, resolve_sensitivity_for_model, species_lists_log_counts,
+    species_thresholds_log_count, startup_species_thresholds,
 };
 use processor::event_processor;
 
@@ -48,7 +48,7 @@ pub use config::resolve_confidence;
 /// runtime ignores reports on a station that does not exist.
 pub use config::{
     clip_format, resolve_confirmation_level, resolve_f32_with_default, resolve_i64_with_default,
-    resolve_station_coords,
+    resolve_sf_thresh_for_model, resolve_station_coords,
 };
 mod alert_cooldown;
 mod alert_rules;
