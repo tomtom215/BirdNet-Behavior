@@ -3113,14 +3113,15 @@ mod unit_tests {
             requests.iter().map(|r| &r.0).collect::<Vec<_>>()
         );
 
+        // The processor stamps a historical detection with the host's UTC
+        // offset *on that date* (`utc_offset_at`), not today's offset, so a
+        // May fixture stays in summer time when this test runs in winter.
+        let expected_offset = crate::daemon::local_offset::utc_offset_at("2026-05-19", "09:00:00")
+            .unwrap_or_else(birdnet_db::clock::local_utc_offset_secs);
         let expected_timestamp = birdnet_core::civil::rfc3339_local(
             "2026-05-19",
             "09:00:00",
-            birdnet_core::civil::unix_secs_from_local(
-                "2026-05-19",
-                "09:00:00",
-                birdnet_db::clock::local_utc_offset_secs(),
-            ),
+            birdnet_core::civil::unix_secs_from_local("2026-05-19", "09:00:00", expected_offset),
         )
         .unwrap();
 

@@ -130,6 +130,10 @@ pub fn router() -> Router<AppState> {
         .route("/pages/species-year", get(species_year_partial))
         .route("/pages/species-info", get(species_info_partial))
         .route("/pages/species-companions", get(species_companions_partial))
+        .route(
+            "/pages/species-vocal-types",
+            get(super::acoustic_discovery::species_vocal_types_partial),
+        )
         .route("/pages/species-hero", get(species_hero_partial))
         .route("/pages/species-status", get(species_status_partial))
 }

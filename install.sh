@@ -773,6 +773,92 @@ free_mb_for_path() {
     df -Pk "${p}" 2>/dev/null | awk 'NR==2 {printf "%d", $4/1024}'
 }
 
+# Warn (don't fail) when the root partition looks unexpanded on an SD card or
+# disk — a common fresh Raspberry Pi OS pitfall that leaves gigabytes of space
+# unusable behind a tiny ~4 GB image rootfs. Pure sysfs + awk, zero extra deps.
+# Optional arguments (for unit tests):
+#   $1 = root device path (default: resolved from findmnt / /proc/mounts)
+#   $2 = sysfs block root (default: /sys/class/block)
+check_rootfs_expansion() {
+    local root_dev="${1:-}"
+    local sys_block="${2:-/sys/class/block}"
+
+    if [ -z "${root_dev}" ]; then
+        if command -v findmnt &>/dev/null; then
+            root_dev="$(findmnt -n -o SOURCE / 2>/dev/null || true)"
+        fi
+        if [ -z "${root_dev}" ] && [ -r /proc/mounts ]; then
+            root_dev="$(awk '$2 == "/" { print $1; exit }' /proc/mounts 2>/dev/null || true)"
+        fi
+    fi
+
+    # Strip /dev/ and ignore virtual/container/device-mapper mounts.
+    case "${root_dev}" in
+        /dev/mmcblk*p[0-9]* | /dev/nvme*n*p[0-9]* | /dev/sd[a-z]*[0-9]* | /dev/vd[a-z]*[0-9]*)
+            ;;
+        *)
+            return 0
+            ;;
+    esac
+
+    local part="${root_dev#/dev/}"
+    local parent=""
+    case "${part}" in
+        mmcblk*p[0-9]* | nvme*n*p[0-9]*) parent="${part%p[0-9]*}" ;;
+        *)                               parent="${part%%[0-9]*}" ;;
+    esac
+
+    local part_size_file="${sys_block}/${parent}/${part}/size"
+    local disk_size_file="${sys_block}/${parent}/size"
+    [ -r "${part_size_file}" ] && [ -r "${disk_size_file}" ] || return 0
+
+    local part_sectors disk_sectors
+    part_sectors="$(cat "${part_size_file}" 2>/dev/null || true)"
+    disk_sectors="$(cat "${disk_size_file}" 2>/dev/null || true)"
+    case "${part_sectors}:${disk_sectors}" in
+        *[!0-9:]* | :* | *:) return 0 ;;
+    esac
+    [ "${disk_sectors}" -gt 0 ] || return 0
+
+    # Sum every sibling partition on the parent drive so multi-partition disks
+    # (e.g. separate /home or swap on an NVMe) do not falsely report space used
+    # by sibling partitions as unallocated. Fall back to root's own size if no
+    # sibling size files are readable.
+    local allocated_sectors=0 sibling_file sibling_sec
+    for sibling_file in "${sys_block}/${parent}/${parent}"*/size; do
+        [ -r "${sibling_file}" ] || continue
+        sibling_sec="$(cat "${sibling_file}" 2>/dev/null || true)"
+        case "${sibling_sec}" in
+            '' | *[!0-9]*) continue ;;
+        esac
+        allocated_sectors=$((allocated_sectors + sibling_sec))
+    done
+    if [ "${allocated_sectors}" -lt "${part_sectors}" ]; then
+        allocated_sectors="${part_sectors}"
+    fi
+
+    # Warn only when at least 2 GiB (4,194,304 x 512-byte sectors) AND at least
+    # 25% of the underlying drive sits genuinely unallocated beyond all partitions.
+    local report
+    report="$(awk -v p="${part_sectors}" -v a="${allocated_sectors}" -v d="${disk_sectors}" 'BEGIN {
+        gap = d - a
+        if (gap >= 4194304 && gap * 4 >= d) {
+            printf "%.1f %.1f %.1f", p * 512 / 1073741824, d * 512 / 1073741824, gap * 512 / 1073741824
+        }
+    }')"
+    [ -n "${report}" ] || return 0
+
+    local part_gb disk_gb gap_gb
+    read -r part_gb disk_gb gap_gb <<<"${report}"
+    warn "Root filesystem (${root_dev}) uses only ${part_gb} GiB of a ${disk_gb} GiB drive (${gap_gb} GiB unallocated)."
+    if command -v raspi-config &>/dev/null; then
+        warn "  On Raspberry Pi OS, expand the SD card so recordings have room to grow:"
+        warn "    sudo raspi-config --expand-rootfs && sudo reboot"
+    else
+        warn "  Expand your root partition so recordings and the database have room to grow."
+    fi
+}
+
 # Warn (don't fail) when the data filesystem is tight. Skipped when the model
 # is already present, since that is the only large download.
 check_disk_space() {
@@ -2263,8 +2349,71 @@ JOURNALD
 # Detect and configure the audio device + station location
 # ---------------------------------------------------------------------------
 
-# Returns the first detected ALSA capture device as "plughw:<card>,<device>",
-# or an empty string if none found / arecord not available.
+# Lists detected ALSA capture devices ordered for zero-config onboarding:
+#   tier 0: USB audio microphones/interfaces
+#   tier 1: generic external / HAT capture devices (e.g. I2S voiceHAT)
+#   tier 2: onboard/virtual cards (HDA Intel PCH, bcm2835, HDMI, Loopback, Dummy)
+#
+# Within each tier, `arecord -l` order is preserved. Each output line is
+# tab-separated:  <tier>\t<spec>\t<friendly_name>\t<raw_arecord_line>
+# where <spec> prefers the reboot-stable `plughw:CARD=<id>,DEV=<n>` form unless
+# the id is ambiguous (shared by >1 card) or contains non-portable characters.
+# Pure POSIX/mawk-compatible awk (no gawk-only 3-arg match).
+list_audio_capture_devices() {
+    command -v arecord &>/dev/null || return 0
+    local listing
+    listing="$(arecord -l 2>/dev/null)"
+    [ -n "${listing}" ] || return 0
+
+    printf '%s\n' "${listing}" | awk '
+        /^card [0-9]+:/ {
+            n++
+            line[n] = $0
+            cnum[n] = $2
+            sub(/:$/, "", cnum[n])
+            cid[n] = $3
+            id_count[cid[n]]++
+
+            if (match($0, /device [0-9]+/)) {
+                dnum[n] = substr($0, RSTART + 7, RLENGTH - 7)
+            } else {
+                dnum[n] = "0"
+            }
+
+            if (match($0, /\[[^]]*\]/)) {
+                cname[n] = substr($0, RSTART + 1, RLENGTH - 2)
+            } else {
+                cname[n] = cid[n]
+            }
+
+            low = tolower($0)
+            if (low ~ /(loopback|dummy|vc4hdmi|hdmi|bcm2835|hda intel|pch)/) {
+                tier[n] = 2
+            } else if (low ~ /usb/) {
+                tier[n] = 0
+            } else {
+                tier[n] = 1
+            }
+        }
+        END {
+            for (t = 0; t <= 2; t++) {
+                for (i = 1; i <= n; i++) {
+                    if (tier[i] != t) continue
+                    if (cid[i] != "" && cid[i] ~ /^[A-Za-z0-9_-]+$/ && id_count[cid[i]] == 1) {
+                        spec = "plughw:CARD=" cid[i] ",DEV=" dnum[i]
+                    } else {
+                        spec = "plughw:" cnum[i] "," dnum[i]
+                    }
+                    printf "%d\t%s\t%s\t%s\n", t, spec, cname[i], line[i]
+                }
+            }
+        }
+    '
+}
+
+# Returns the best detected ALSA capture device as "plughw:CARD=<id>,DEV=<n>"
+# (or "plughw:<card>,<device>" when the id is ambiguous/unportable), prioritizing
+# USB microphones ahead of onboard/virtual cards, or empty if none found.
 detect_first_audio_device() {
     # No arecord means no card list AND no capture backend. check_required_tools
     # tries to install alsa-utils before we get here, so reaching this branch
@@ -2276,56 +2425,93 @@ detect_first_audio_device() {
         warn "  sudo bash install.sh repair"
         return 0
     fi
-    # arecord -l output looks like:
-    #   card 1: PRO [Comica_Traxshot PRO], device 0: USB Audio [USB Audio]
-    #          ^index ^ALSA card id
-    local listing first_card first_id first_device
-    listing="$(arecord -l 2>/dev/null)"
-    [ -n "${listing}" ] || return 0
+    local first_row
+    first_row="$(list_audio_capture_devices | awk 'NR==1 { print }')"
+    [ -n "${first_row}" ] || return 0
+    printf '%s\n' "${first_row}" | awk -F '\t' '{ print $2 }'
+}
 
-    first_card="$(printf '%s\n' "${listing}" | awk '/^card /{ print $2; exit }' | tr -d ':')"
-    [ -n "${first_card}" ] || return 0
-    first_id="$(printf '%s\n' "${listing}" | awk '/^card /{ print $3; exit }')"
-    # 2-arg match() (RSTART/RLENGTH) is POSIX; the 3-arg capture form is a gawk
-    # extension that errors on mawk (the default awk on Debian / Raspberry Pi OS).
-    first_device="$(printf '%s\n' "${listing}" \
-        | awk '/^card /{ if (match($0, /device [0-9]+/)) print substr($0, RSTART + 7, RLENGTH - 7); exit }')"
+# Advisory (non-fatal) ALSA capture mixer check for the chosen ALSA device.
+# Fresh Raspberry Pi OS + USB mic setups frequently boot with the microphone
+# capture control muted ([off]) or at 0%, causing silent recordings with zero
+# errors from arecord. Warns with an exact amixer recovery command if every
+# capture control on the card is muted or at 0%.
+check_audio_mixer_capture() {
+    local spec="${1:-}"
+    [ -n "${spec}" ] || return 0
+    command -v amixer &>/dev/null || return 0
 
-    # Prefer the card's ALSA *id* over its *index*.
-    #
-    # A card index is assigned in detection order and is not stable: it changes
-    # when USB devices are re-enumerated, which a reboot is free to do. Measured
-    # on a Raspberry Pi 4 during the acceptance run — the same microphone was
-    # `card 1: PRO` before a cold reboot and `card 3: PRO` after it. The index
-    # moved; the id did not. A station configured with the index came back from
-    # that reboot serving a healthy dashboard and recording nothing, retrying a
-    # device that no longer existed, forever.
-    #
-    # `plughw:CARD=<id>,DEV=<n>` addresses the card by that id. alsa-lib's own
-    # alsa.conf declares `pcm.plughw { @args [ CARD DEV SUBDEV ] }` with
-    # `@args.CARD { type string }`, forwarded to a `type hw` slave as
-    # `card $CARD`, so a name is a first-class argument rather than a trick.
-    #
-    # This is the same identity `usb-audio-mapper` pins via a udev rule
-    # (`ATTR{id}="<friendly_name>"`), so a station set up with that tool gets a
-    # name the operator chose, and one that survives identical devices being
-    # swapped between ports. See docs/book/admin/audio.md.
-    #
-    # Fall back to the index when the id cannot be trusted to identify one card:
-    # two cards sharing an id would make `CARD=` ambiguous, and a non-portable
-    # id would need quoting we cannot guarantee downstream.
-    local id_count=0
-    if [ -n "${first_id}" ]; then
-        id_count="$(printf '%s\n' "${listing}" \
-            | awk -v id="${first_id}" '$1 == "card" && $3 == id { n++ } END { print n+0 }')"
-    fi
-    if [ -n "${first_id}" ] \
-        && grep -qE '^[A-Za-z0-9_-]+$' <<<"${first_id}" \
-        && [ "${id_count}" = "1" ]; then
-        echo "plughw:CARD=${first_id},DEV=${first_device:-0}"
-    else
-        echo "plughw:${first_card},${first_device:-0}"
-    fi
+    local card=""
+    case "${spec}" in
+        *CARD=*)
+            card="${spec#*CARD=}"
+            card="${card%%,*}"
+            ;;
+        plughw:[0-9]* | hw:[0-9]*)
+            card="${spec#*:}"
+            card="${card%%,*}"
+            ;;
+        *)
+            return 0
+            ;;
+    esac
+    [ -n "${card}" ] || return 0
+
+    local mixer_out
+    mixer_out="$(amixer -c "${card}" scontents 2>/dev/null || true)"
+    [ -n "${mixer_out}" ] || return 0
+
+    # Parse simple mixer controls with capture capabilities (cvolume/cswitch).
+    # Only warn when capture controls exist AND none of them is active/non-zero.
+    local bad_ctrl
+    bad_ctrl="$(printf '%s\n' "${mixer_out}" | awk '
+        function flush() {
+            if (!is_cap || ctrl == "") return
+            cap_total++
+            if (is_muted || (has_pct && max_pct == 0)) {
+                if (first_bad == "") {
+                    first_bad = ctrl
+                    first_reason = is_muted ? "muted" : "0% capture volume"
+                }
+            } else {
+                cap_ok++
+            }
+        }
+        /^Simple mixer control / {
+            flush()
+            ctrl = $0
+            sub(/^Simple mixer control \047/, "", ctrl)
+            sub(/\047.*$/, "", ctrl)
+            is_cap = 0; is_muted = 0; has_pct = 0; max_pct = 0
+            next
+        }
+        /Capabilities:/ {
+            if ($0 ~ /(cvolume|cswitch)/) is_cap = 1
+            next
+        }
+        /Capture/ {
+            if ($0 ~ /\[off\]/) is_muted = 1
+            if (match($0, /\[[0-9]+%\]/)) {
+                pct = substr($0, RSTART + 1, RLENGTH - 3) + 0
+                has_pct = 1
+                if (pct > max_pct) max_pct = pct
+            }
+            next
+        }
+        END {
+            flush()
+            if (cap_total > 0 && cap_ok == 0 && first_bad != "") {
+                printf "%s\t%s\n", first_bad, first_reason
+            }
+        }
+    ')"
+    [ -n "${bad_ctrl}" ] || return 0
+
+    local ctrl_name reason
+    IFS=$'\t' read -r ctrl_name reason <<<"${bad_ctrl}"
+    warn "ALSA capture control '${ctrl_name}' on card '${card}' appears to be ${reason}."
+    warn "  Recordings may be silent until you unmute / raise capture gain:"
+    warn "    amixer -c ${card} sset '${ctrl_name}' cap 80%   # or: alsamixer -c ${card} -V capture"
 }
 
 # True (0) if v is a decimal number within [lo, hi]. Used to sanity-check
@@ -2538,6 +2724,7 @@ prompt_station_settings() {
         if [ -n "${candidate}" ]; then
             ALSA_CARD_VALUE="${candidate}"
             info "Auto-detected ALSA device: ${candidate}"
+            check_audio_mixer_capture "${ALSA_CARD_VALUE}"
         else
             warn "No ALSA device detected — set ALSA_CARD or RTSP_URL in ${CONFIG_FILE}."
         fi
@@ -2546,17 +2733,50 @@ prompt_station_settings() {
 
     # ---- Audio source ----
     printf '\n  Audio source\n' >/dev/tty
-    if [ -n "${candidate}" ]; then
-        arecord -l 2>/dev/null | grep '^card' | sed 's/^/    /' >/dev/tty || true
-        # Ask by the name on the box (`arecord -l` prints it in brackets), not
-        # by the ALSA address the station stores. The id is the part between
-        # `CARD=` and the comma of what detect_first_audio_device returns.
-        local card_id card_name
-        card_id="${candidate#plughw:CARD=}"
-        card_id="${card_id%%,*}"
-        card_name="$(arecord -l 2>/dev/null \
-            | sed -n "/^card [0-9]*: ${card_id} \[/{s/^card [0-9]*: ${card_id} \[\([^]]*\)\].*/\1/p;q;}" || true)"
-        yesno "  Use the microphone '${card_name:-${candidate}}'?" y && ALSA_CARD_VALUE="${candidate}"
+    local -a dev_tiers=() dev_specs=() dev_names=() dev_raws=()
+    local _t _s _n _r
+    while IFS=$'\t' read -r _t _s _n _r; do
+        [ -n "${_s}" ] || continue
+        dev_tiers+=("${_t}")
+        dev_specs+=("${_s}")
+        dev_names+=("${_n}")
+        dev_raws+=("${_r}")
+    done < <(list_audio_capture_devices)
+
+    if [ "${#dev_specs[@]}" -eq 1 ]; then
+        printf '    %s\n' "${dev_raws[0]}" >/dev/tty
+        yesno "  Use the microphone '${dev_names[0]:-${dev_specs[0]}}'?" y \
+            && ALSA_CARD_VALUE="${dev_specs[0]}"
+    elif [ "${#dev_specs[@]}" -gt 1 ]; then
+        local idx tag pick
+        for idx in "${!dev_specs[@]}"; do
+            tag=""
+            if [ "${idx}" -eq 0 ] && [ "${dev_tiers[idx]}" = "0" ]; then
+                tag=" (USB — recommended)"
+            elif [ "${dev_tiers[idx]}" = "0" ]; then
+                tag=" (USB)"
+            elif [ "${dev_tiers[idx]}" = "2" ]; then
+                tag=" (onboard/virtual)"
+            fi
+            printf '    [%d] %s%s — %s\n' "$((idx + 1))" "${dev_names[idx]:-${dev_specs[idx]}}" "${tag}" "${dev_specs[idx]}" >/dev/tty
+        done
+        printf '    [0] None of these (enter an RTSP camera URL or configure later)\n' >/dev/tty
+        while :; do
+            pick="$(ask "  Choose a microphone [1-${#dev_specs[@]}, or 0 to skip]" "1")"
+            case "${pick}" in
+                0)
+                    break ;;
+                '' | *[!0-9]*)
+                    warn "  Enter a number from 0 to ${#dev_specs[@]}." ;;
+                *)
+                    if [ "${pick}" -ge 1 ] && [ "${pick}" -le "${#dev_specs[@]}" ]; then
+                        ALSA_CARD_VALUE="${dev_specs[pick - 1]}"
+                        break
+                    fi
+                    warn "  Enter a number from 0 to ${#dev_specs[@]}."
+                    ;;
+            esac
+        done
     else
         printf '  No microphone found.\n' >/dev/tty
     fi
@@ -2584,6 +2804,7 @@ prompt_station_settings() {
     fi
     if [ -n "${ALSA_CARD_VALUE}" ]; then
         success "Audio source: ALSA ${ALSA_CARD_VALUE}"
+        check_audio_mixer_capture "${ALSA_CARD_VALUE}"
     elif [ -n "${RTSP_URL_VALUE}" ]; then
         success "Audio source: RTSP ${RTSP_URL_VALUE}"
     else
@@ -2932,6 +3153,7 @@ do_install() {
     # Before anything is downloaded or sized: which classifier this station
     # runs decides which files are fetched and how much space they need.
     resolve_classifier
+    check_rootfs_expansion
     check_disk_space
     version="$(resolve_version)"
 

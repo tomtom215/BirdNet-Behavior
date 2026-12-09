@@ -1634,6 +1634,43 @@ mod tests {
         assert!(wrong.is_empty(), "{wrong:#?}");
     }
 
+    /// The V3.0.1 + Geomodel V4.0 counterpart of
+    /// [`every_form_default_is_what_the_station_runs_on`]: when the station runs
+    /// BirdNET+ V3.0.1, the form defaults must match the V3.0.1 daemon constants
+    /// (`0.50` confidence, `1.00` sensitivity, `0.10` `sf_thresh`) rather than
+    /// BirdNET V2.4's.
+    #[test]
+    fn every_v301_form_default_is_what_a_v301_station_runs_on() {
+        use birdnet_web::classifier_setup::ModelDefaults;
+        use birdnet_web::routes::admin::settings::render::form_default_for;
+
+        let defaults = ModelDefaults::v301();
+        let pairs: &[(&str, f64)] = &[
+            (
+                "confidence_threshold",
+                f64::from(birdnet_core::config::default_confidence_for_v301(true)),
+            ),
+            (
+                "sensitivity",
+                f64::from(birdnet_core::config::default_sensitivity_for_probability_model(true)),
+            ),
+            (
+                "sf_thresh",
+                f64::from(birdnet_core::config::default_sf_thresh_for_geomodel_v4(
+                    true,
+                )),
+            ),
+        ];
+        for &(key, runtime) in pairs {
+            let shown = form_default_for(defaults, key);
+            let parsed: f64 = shown.parse().expect("numeric default");
+            assert!(
+                (parsed - runtime).abs() < 1e-6,
+                "V3.0.1 {key}: form shows {shown:?}, daemon runs on {runtime}"
+            );
+        }
+    }
+
     /// No shipped Docker file may set a variable that silently beats the
     /// settings page.
     ///

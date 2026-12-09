@@ -760,16 +760,19 @@ jobs:
         # PATH. We need the tests to actually run during mutation testing
         # (so the surviving-mutant count for those branches stays at 0),
         # so ffmpeg is always present: the binary the `ffmpeg` job built and
-        # cached, restored here by the same key. A miss fails the step by name
-        # rather than letting those tests skip. This step used to be an
-        # `apt-get install` from the runner's mirror, bounded at 15 minutes
-        # because a stalled mirror (2026-10-25 and 10-26, and again 11-24,
-        # when it timed out every shard) spent the shard's budget here.
+        # cached, restored here by the same key. If GitHub Actions evicted the
+        # cache entry (e.g. during a `--failed` rerun after 60+ Rust jobs
+        # churned the 10 GiB cache quota), rebuild it in place rather than
+        # dying on `fail-on-cache-miss` while the `ffmpeg` job is skipped.
+        id: ffmpeg_cache
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.cache/bnb-ffmpeg
           key: ${{ runner.os }}-bnb-ffmpeg-${{ hashFiles('tools/ci/build-ffmpeg.sh') }}
-          fail-on-cache-miss: true
+
+      - name: Build ffmpeg on cache eviction
+        if: steps.ffmpeg_cache.outputs.cache-hit != 'true'
+        run: tools/ci/build-ffmpeg.sh "$HOME/.cache/bnb-ffmpeg"
 
       - name: Put ffmpeg on PATH
         run: |

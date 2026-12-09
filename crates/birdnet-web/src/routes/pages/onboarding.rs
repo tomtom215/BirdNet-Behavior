@@ -138,7 +138,7 @@ pub fn gated_router() -> Router<AppState> {
 ///
 /// It is therefore **not** `Default`: a read that failed must not become a
 /// page drawn from defaults, which would offer to save them over the real
-/// values. [`Prefill::load`] returns the error and the page says so.
+/// values. [`Prefill::load_for`] returns the error and the page says so.
 struct Prefill {
     latitude: String,
     longitude: String,
@@ -152,8 +152,16 @@ impl Prefill {
     /// Read the current values, falling back to the wizard's recommended
     /// defaults only where the station genuinely has no setting yet — a row
     /// that is absent, not a table that could not be read.
-    fn load(conn: &rusqlite::Connection) -> Result<Self, settings::SettingsError> {
+    ///
+    /// Uses V3.0.1's calibrated `0.5` default on a V3.0.1 station and V2.4's
+    /// `0.7` default on a V2.4 station.
+    fn load_for(
+        conn: &rusqlite::Connection,
+        defaults: crate::classifier_setup::ModelDefaults,
+    ) -> Result<Self, settings::SettingsError> {
         let get = |key: &str, default: &str| settings::get_or(conn, key, default);
+        let default_conf =
+            birdnet_core::config::default_confidence_for_v301(defaults.is_v301).to_string();
         Ok(Self {
             latitude: get("latitude", "")?,
             longitude: get("longitude", "")?,
@@ -161,9 +169,11 @@ impl Prefill {
             database_lang: get("database_lang", "")?,
             confidence: get(
                 "confidence_threshold",
-                // `Display`, not `{:.2}`: the cards carry `0.9`, `0.6`, `0.7`, and the
-                // card that matches the stored value is chosen by comparing them.
-                &birdnet_core::config::DEFAULT_CONFIDENCE_THRESHOLD.to_string(),
+                // `Display`, not `{:.2}`: the cards carry bare decimal values
+                // (`0.75`/`0.5`/`0.35`/`0.25` on V3.0.1, `0.9`/`0.7`/`0.6`/`0.4`
+                // on V2.4), and the card that matches the stored value is chosen
+                // by numeric comparison.
+                &default_conf,
             )?,
             // The station's own default, which the card marked "recommended"
             // offers: the wizard preselects what a station with no trigger
@@ -202,9 +212,10 @@ async fn onboarding_page(State(state): State<AppState>, req: Request) -> Respons
             // database that could not be read drew the wizard of a station with
             // no microphone and default settings, and its Finish would have
             // saved those defaults over the real ones.
+            let defaults = state.classifier_setup().model_defaults();
             let loaded = state.with_read_db(|conn| {
                 let sources = AudioSourceStore::list(conn).map_err(|e| e.to_string())?;
-                let prefill = Prefill::load(conn).map_err(|e| e.to_string())?;
+                let prefill = Prefill::load_for(conn, defaults).map_err(|e| e.to_string())?;
                 Ok::<_, String>((sources, prefill))
             });
             let (sources, prefill) = match loaded {
@@ -236,6 +247,8 @@ async fn onboarding_page(State(state): State<AppState>, req: Request) -> Respons
                     &prefill.database_lang,
                     state.names(),
                 ),
+                confidence_cards: render_confidence_cards(defaults.is_v301).to_owned(),
+                confidence_summary: default_confidence_summary(defaults.is_v301),
                 // A refused password sends the person back to the first step, a
                 // refused microphone to the fourth: the step that failed.
                 start_step: match error {
@@ -365,8 +378,41 @@ struct PageParts {
     model_panel: String,
     /// The `<option>`s of the bird-name language picker, already markup.
     lang_options: String,
+    /// The Step 5 confidence preset cards, tailored to V3.0.1 vs V2.4.
+    confidence_cards: String,
+    /// Initial summary text for the minimum-confidence row (`0.50 · Balanced`
+    /// on V3.0.1, `0.70 · Balanced` on V2.4).
+    confidence_summary: &'static str,
     /// The step the page opens on (1 unless a save was refused on a later one).
     start_step: u8,
+}
+
+/// Step 5 confidence preset cards calibrated to the active model family.
+///
+/// BirdNET+ V3.0.1 outputs calibrated probabilities with default `0.50`,
+/// whereas BirdNET V2.4 uses BirdNET-Pi's `0.70` default. Offering V2.4's
+/// `0.70` card as "recommended" on a fresh V3.0.1 station previously caused
+/// every user completing the wizard to silently write `0.7` into SQLite.
+const fn render_confidence_cards(is_v301: bool) -> &'static str {
+    if is_v301 {
+        r#"        <label class="ob-card" data-radio="conf" data-value="0.75"><input class="ob-pick" type="radio" name="conf_card" value="0.75" aria-labelledby="ob-conf-strict-t" aria-describedby="ob-conf-strict-s"><div class="ob-grow"><div class="t" id="ob-conf-strict-t">Strict</div><div class="s" id="ob-conf-strict-s">0.75 — only the IDs it is near-certain about. Very few false positives; quiet and distant birds go unlogged.</div></div></label>
+        <label class="ob-card" data-radio="conf" data-value="0.5"><input class="ob-pick" type="radio" name="conf_card" value="0.5" aria-labelledby="ob-conf-balanced-t" aria-describedby="ob-conf-balanced-s"><div class="ob-grow"><div class="t" id="ob-conf-balanced-t">Balanced <span class="bnb-pill moss ob-ml-6">recommended</span></div><div class="s" id="ob-conf-balanced-s">0.50 — BirdNET+ V3.0.1 calibrated default. Realistic results without over-filtering. Start here.</div></div></label>
+        <label class="ob-card" data-radio="conf" data-value="0.35"><input class="ob-pick" type="radio" name="conf_card" value="0.35" aria-labelledby="ob-conf-sensitive-t" aria-describedby="ob-conf-sensitive-s"><div class="ob-grow"><div class="t" id="ob-conf-sensitive-t">Sensitive</div><div class="s" id="ob-conf-sensitive-s">0.35 — catches quiet and distant birds, at the cost of more misidentifications.</div></div></label>
+        <label class="ob-card" data-radio="conf" data-value="0.25"><input class="ob-pick" type="radio" name="conf_card" value="0.25" aria-labelledby="ob-conf-everything-t" aria-describedby="ob-conf-everything-s"><div class="ob-grow"><div class="t" id="ob-conf-everything-t">Everything</div><div class="s" id="ob-conf-everything-s">0.25 — sits just above the background noise floor for tuning and curiosity. Expect more noise.</div></div></label>"#
+    } else {
+        r#"        <label class="ob-card" data-radio="conf" data-value="0.9"><input class="ob-pick" type="radio" name="conf_card" value="0.9" aria-labelledby="ob-conf-strict-t" aria-describedby="ob-conf-strict-s"><div class="ob-grow"><div class="t" id="ob-conf-strict-t">Strict</div><div class="s" id="ob-conf-strict-s">0.90 — only the IDs it is near-certain about. Very few false positives; quiet and distant birds go unlogged.</div></div></label>
+        <label class="ob-card" data-radio="conf" data-value="0.7"><input class="ob-pick" type="radio" name="conf_card" value="0.7" aria-labelledby="ob-conf-balanced-t" aria-describedby="ob-conf-balanced-s"><div class="ob-grow"><div class="t" id="ob-conf-balanced-t">Balanced <span class="bnb-pill moss ob-ml-6">recommended</span></div><div class="s" id="ob-conf-balanced-s">0.70 — realistic results without over-filtering. Start here.</div></div></label>
+        <label class="ob-card" data-radio="conf" data-value="0.6"><input class="ob-pick" type="radio" name="conf_card" value="0.6" aria-labelledby="ob-conf-sensitive-t" aria-describedby="ob-conf-sensitive-s"><div class="ob-grow"><div class="t" id="ob-conf-sensitive-t">Sensitive</div><div class="s" id="ob-conf-sensitive-s">0.60 — catches quiet and distant birds, at the cost of more misidentifications.</div></div></label>
+        <label class="ob-card" data-radio="conf" data-value="0.4"><input class="ob-pick" type="radio" name="conf_card" value="0.4" aria-labelledby="ob-conf-everything-t" aria-describedby="ob-conf-everything-s"><div class="ob-grow"><div class="t" id="ob-conf-everything-t">Everything</div><div class="s" id="ob-conf-everything-s">0.40 — for tuning and curiosity. Expect a lot of noise.</div></div></label>"#
+    }
+}
+
+const fn default_confidence_summary(is_v301: bool) -> &'static str {
+    if is_v301 {
+        "0.50 · Balanced"
+    } else {
+        "0.70 · Balanced"
+    }
 }
 
 /// Substitute the server-filled placeholders into the wizard template.
@@ -406,6 +452,8 @@ fn render_page(parts: &PageParts, prefill: &Prefill, password: PasswordStep) -> 
             "mic_summary" => parts.mic_summary.clone(),
             "model_panel" => parts.model_panel.clone(),
             "lang_options" => parts.lang_options.clone(),
+            "confidence_cards" => parts.confidence_cards.clone(),
+            "confidence_summary" => parts.confidence_summary.to_owned(),
             "start_step" => start_step.clone(),
             "setup_script" => setup_script.to_owned(),
             "latitude" => latitude.clone(),
@@ -1773,10 +1821,7 @@ static ONBOARDING_HTML: crate::seal::Sealed = crate::seal::Sealed::new(
       <h1 class="ob-h" id="ob-conf-h">How picky should it be?</h1>
       <p class="ob-p ob-mb-18">Every guess comes with a confidence score. Anything below your threshold is thrown away — so this is the dial between "only the birds it's certain about" and "everything it thinks it heard".</p>
       <div class="ob-cards cols2" role="radiogroup" aria-labelledby="ob-conf-h">
-        <label class="ob-card" data-radio="conf" data-value="0.9"><input class="ob-pick" type="radio" name="conf_card" value="0.9" aria-labelledby="ob-conf-strict-t" aria-describedby="ob-conf-strict-s"><div class="ob-grow"><div class="t" id="ob-conf-strict-t">Strict</div><div class="s" id="ob-conf-strict-s">0.90 — only the IDs it is near-certain about. Very few false positives; quiet and distant birds go unlogged.</div></div></label>
-        <label class="ob-card" data-radio="conf" data-value="0.7"><input class="ob-pick" type="radio" name="conf_card" value="0.7" aria-labelledby="ob-conf-balanced-t" aria-describedby="ob-conf-balanced-s"><div class="ob-grow"><div class="t" id="ob-conf-balanced-t">Balanced <span class="bnb-pill moss ob-ml-6">recommended</span></div><div class="s" id="ob-conf-balanced-s">0.70 — realistic results without over-filtering. Start here.</div></div></label>
-        <label class="ob-card" data-radio="conf" data-value="0.6"><input class="ob-pick" type="radio" name="conf_card" value="0.6" aria-labelledby="ob-conf-sensitive-t" aria-describedby="ob-conf-sensitive-s"><div class="ob-grow"><div class="t" id="ob-conf-sensitive-t">Sensitive</div><div class="s" id="ob-conf-sensitive-s">0.60 — catches quiet and distant birds, at the cost of more misidentifications.</div></div></label>
-        <label class="ob-card" data-radio="conf" data-value="0.4"><input class="ob-pick" type="radio" name="conf_card" value="0.4" aria-labelledby="ob-conf-everything-t" aria-describedby="ob-conf-everything-s"><div class="ob-grow"><div class="t" id="ob-conf-everything-t">Everything</div><div class="s" id="ob-conf-everything-s">0.40 — for tuning and curiosity. Expect a lot of noise.</div></div></label>
+{{confidence_cards}}
       </div>
       <input type="hidden" name="confidence_threshold" id="ob-conf" value="{{confidence}}">
       <p class="bnb-meta ob-mt-16">Not permanent — change it any time in <a href="/station/capture">Settings → Capture</a>, and set per-species thresholds under Species.</p>
@@ -1807,7 +1852,7 @@ static ONBOARDING_HTML: crate::seal::Sealed = crate::seal::Sealed::new(
             <div class="summary-row"><span class="k">Model</span><span id="ob-sum-model">Checking…</span></div>
             <div class="summary-row"><span class="k">Location</span><span id="ob-sum-loc">Not set</span></div>
             <div class="summary-row"><span class="k">Microphone</span><span id="ob-sum-mic" data-static="{{mic_summary}}">{{mic_summary}}</span></div>
-            <div class="summary-row"><span class="k">Minimum confidence</span><span id="ob-sum-conf">0.70 · Balanced</span></div>
+            <div class="summary-row"><span class="k">Minimum confidence</span><span id="ob-sum-conf">{{confidence_summary}}</span></div>
             <div class="summary-row"><span class="k">Alerts</span><span id="ob-sum-notify">Rare birds only</span></div>
             <div class="summary-row"><span class="k">Dashboard</span><span class="mono" id="ob-sum-url">—</span></div>
           </div>
@@ -2635,6 +2680,8 @@ mod tests {
             mic_summary: mic_summary.to_owned(),
             model_panel: "MODEL".to_owned(),
             lang_options: "<option value=\"en\">English</option>".to_owned(),
+            confidence_cards: render_confidence_cards(false).to_owned(),
+            confidence_summary: default_confidence_summary(false),
             start_step: 1,
         }
     }
@@ -2757,7 +2804,8 @@ mod tests {
     fn the_wizards_preselected_trigger_is_the_stations_default() {
         let conn = rusqlite::Connection::open_in_memory().unwrap();
         birdnet_db::migration::migrate(&conn).unwrap();
-        let prefill = Prefill::load(&conn).expect("a fresh database prefills");
+        let prefill = Prefill::load_for(&conn, crate::classifier_setup::ModelDefaults::v24())
+            .expect("a fresh database prefills");
         let html = render_page(&parts("", ""), &prefill, PasswordStep::default());
         let marker = r#"id="ob-notify" value=""#;
         let at = html

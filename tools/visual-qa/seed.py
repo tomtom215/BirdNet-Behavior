@@ -21,6 +21,7 @@ Community: a southern-England garden/reserve (lat 51.48, lon -0.13):
 import math
 import random
 import sqlite3
+import struct
 import sys
 from datetime import date, datetime, timedelta, timezone
 
@@ -282,6 +283,38 @@ def main():
         "INSERT OR REPLACE INTO species_thresholds (sci_name,confidence_threshold) "
         "VALUES (?,?)", [("Falco subbuteo", 0.65), ("Cuculus canorus", 0.55),
                          ("Muscicapa striata", 0.6), ("Columba palumbus", 0.45)])
+
+    # Seed deterministic 16-dim f16 embeddings for Eurasian Magpie (including the
+    # hero detection) in 3 vocal-type clusters so demo runs exercise acoustic
+    # similarity and UPGMA clustering.
+    try:
+        cur.execute("DELETE FROM detection_embeddings")
+        cur.execute(
+            "SELECT DISTINCT File_Name FROM detections "
+            "WHERE Sci_Name = 'Pica pica' AND File_Name IS NOT NULL "
+            "ORDER BY Date DESC, Time DESC LIMIT 12"
+        )
+        magpie_files = [r[0] for r in cur.fetchall()]
+        emb_rows = []
+        for idx, fname in enumerate(magpie_files):
+            cluster = idx % 3
+            vec = [0.0] * 16
+            base = cluster * 5
+            vec[base] = 0.96
+            vec[base + 1] = 0.14 + 0.03 * (idx // 3)
+            vec[base + 2] = 0.08 * (idx % 4)
+            norm = math.sqrt(sum(x * x for x in vec))
+            vec = [x / norm for x in vec]
+            blob = struct.pack("<16e", *vec)
+            emb_rows.append((fname, "Pica pica", None, "birdnet-v3",
+                             "demo_v301_sha256", 16, blob, 1.0))
+        if emb_rows:
+            cur.executemany(
+                "INSERT OR REPLACE INTO detection_embeddings "
+                "(file_name,sci_name,run_id,model_id,model_sha256,embedding_dim,vector_f16,l2_norm) "
+                "VALUES (?,?,?,?,?,?,?,?)", emb_rows)
+    except sqlite3.OperationalError:
+        pass
     conn.commit()
 
     cur.execute("SELECT COUNT(*), COUNT(DISTINCT Com_Name), MIN(Date), MAX(Date) FROM detections")

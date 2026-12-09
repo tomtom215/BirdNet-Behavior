@@ -64,6 +64,7 @@ do_install() {
     # Before anything is downloaded or sized: which classifier this station
     # runs decides which files are fetched and how much space they need.
     resolve_classifier
+    check_rootfs_expansion
     check_disk_space
     version="$(resolve_version)"
 

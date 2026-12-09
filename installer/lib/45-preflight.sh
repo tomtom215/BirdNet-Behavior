@@ -69,6 +69,92 @@ free_mb_for_path() {
     df -Pk "${p}" 2>/dev/null | awk 'NR==2 {printf "%d", $4/1024}'
 }
 
+# Warn (don't fail) when the root partition looks unexpanded on an SD card or
+# disk — a common fresh Raspberry Pi OS pitfall that leaves gigabytes of space
+# unusable behind a tiny ~4 GB image rootfs. Pure sysfs + awk, zero extra deps.
+# Optional arguments (for unit tests):
+#   $1 = root device path (default: resolved from findmnt / /proc/mounts)
+#   $2 = sysfs block root (default: /sys/class/block)
+check_rootfs_expansion() {
+    local root_dev="${1:-}"
+    local sys_block="${2:-/sys/class/block}"
+
+    if [ -z "${root_dev}" ]; then
+        if command -v findmnt &>/dev/null; then
+            root_dev="$(findmnt -n -o SOURCE / 2>/dev/null || true)"
+        fi
+        if [ -z "${root_dev}" ] && [ -r /proc/mounts ]; then
+            root_dev="$(awk '$2 == "/" { print $1; exit }' /proc/mounts 2>/dev/null || true)"
+        fi
+    fi
+
+    # Strip /dev/ and ignore virtual/container/device-mapper mounts.
+    case "${root_dev}" in
+        /dev/mmcblk*p[0-9]* | /dev/nvme*n*p[0-9]* | /dev/sd[a-z]*[0-9]* | /dev/vd[a-z]*[0-9]*)
+            ;;
+        *)
+            return 0
+            ;;
+    esac
+
+    local part="${root_dev#/dev/}"
+    local parent=""
+    case "${part}" in
+        mmcblk*p[0-9]* | nvme*n*p[0-9]*) parent="${part%p[0-9]*}" ;;
+        *)                               parent="${part%%[0-9]*}" ;;
+    esac
+
+    local part_size_file="${sys_block}/${parent}/${part}/size"
+    local disk_size_file="${sys_block}/${parent}/size"
+    [ -r "${part_size_file}" ] && [ -r "${disk_size_file}" ] || return 0
+
+    local part_sectors disk_sectors
+    part_sectors="$(cat "${part_size_file}" 2>/dev/null || true)"
+    disk_sectors="$(cat "${disk_size_file}" 2>/dev/null || true)"
+    case "${part_sectors}:${disk_sectors}" in
+        *[!0-9:]* | :* | *:) return 0 ;;
+    esac
+    [ "${disk_sectors}" -gt 0 ] || return 0
+
+    # Sum every sibling partition on the parent drive so multi-partition disks
+    # (e.g. separate /home or swap on an NVMe) do not falsely report space used
+    # by sibling partitions as unallocated. Fall back to root's own size if no
+    # sibling size files are readable.
+    local allocated_sectors=0 sibling_file sibling_sec
+    for sibling_file in "${sys_block}/${parent}/${parent}"*/size; do
+        [ -r "${sibling_file}" ] || continue
+        sibling_sec="$(cat "${sibling_file}" 2>/dev/null || true)"
+        case "${sibling_sec}" in
+            '' | *[!0-9]*) continue ;;
+        esac
+        allocated_sectors=$((allocated_sectors + sibling_sec))
+    done
+    if [ "${allocated_sectors}" -lt "${part_sectors}" ]; then
+        allocated_sectors="${part_sectors}"
+    fi
+
+    # Warn only when at least 2 GiB (4,194,304 x 512-byte sectors) AND at least
+    # 25% of the underlying drive sits genuinely unallocated beyond all partitions.
+    local report
+    report="$(awk -v p="${part_sectors}" -v a="${allocated_sectors}" -v d="${disk_sectors}" 'BEGIN {
+        gap = d - a
+        if (gap >= 4194304 && gap * 4 >= d) {
+            printf "%.1f %.1f %.1f", p * 512 / 1073741824, d * 512 / 1073741824, gap * 512 / 1073741824
+        }
+    }')"
+    [ -n "${report}" ] || return 0
+
+    local part_gb disk_gb gap_gb
+    read -r part_gb disk_gb gap_gb <<<"${report}"
+    warn "Root filesystem (${root_dev}) uses only ${part_gb} GiB of a ${disk_gb} GiB drive (${gap_gb} GiB unallocated)."
+    if command -v raspi-config &>/dev/null; then
+        warn "  On Raspberry Pi OS, expand the SD card so recordings have room to grow:"
+        warn "    sudo raspi-config --expand-rootfs && sudo reboot"
+    else
+        warn "  Expand your root partition so recordings and the database have room to grow."
+    fi
+}
+
 # Warn (don't fail) when the data filesystem is tight. Skipped when the model
 # is already present, since that is the only large download.
 check_disk_space() {

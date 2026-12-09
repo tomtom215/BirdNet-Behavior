@@ -9,13 +9,13 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use birdnet_core::audio::capture::{
-    CaptureControlHandle, CaptureManager, CaptureStatusHandle, LocalOffset, take_source_restarts,
+    CaptureControlHandle, CaptureStatusHandle, LocalOffset, take_source_restarts,
 };
 use birdnet_scheduler::{DailySchedule, ScheduleClock, ScheduleConfig, SolarDay};
 use birdnet_web::metrics::SharedMetrics;
 
 use super::schedule;
-use super::supervisor::{SolarMinutes, Supervisor};
+use super::supervisor::{SolarMinutes, Source, Supervisor};
 
 // The reconcile cadence is `WatchdogConfig::check_interval` (`G-9`), passed in
 // rather than a constant here. Short enough to notice a dead subprocess and
@@ -32,8 +32,8 @@ use super::supervisor::{SolarMinutes, Supervisor};
 /// solar/fixed window — because trusting a bogus date could drop us into a
 /// "night" window and silently lose a whole session. Normal scheduling
 /// resumes automatically once the clock becomes plausible.
-pub(super) fn run_supervisor(
-    mut supervisor: Supervisor<CaptureManager>,
+pub(super) fn run_supervisor<S: Source>(
+    mut supervisor: Supervisor<S>,
     schedule_config: &ScheduleConfig,
     metrics: &SharedMetrics,
     status: &CaptureStatusHandle,
@@ -210,8 +210,9 @@ fn sleep_with_stop(total: Duration, stop: &AtomicBool) {
         if stop.load(Ordering::Relaxed) {
             return;
         }
-        std::thread::sleep(STEP);
-        elapsed += STEP;
+        let nap = STEP.min(total.saturating_sub(elapsed));
+        std::thread::sleep(nap);
+        elapsed += nap;
     }
 }
 
@@ -372,5 +373,193 @@ mod tests {
             DailySchedule::for_date(&config, 2024, 1, 1).clock(),
             ScheduleClock::Local
         );
+    }
+
+    #[test]
+    fn sleep_with_stop_wakes_mid_sleep_when_stop_is_signalled() {
+        use std::sync::Arc;
+        let stop = Arc::new(AtomicBool::new(false));
+        let trigger = Arc::clone(&stop);
+        let handle = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(50));
+            trigger.store(true, Ordering::Relaxed);
+        });
+        let start = Instant::now();
+        sleep_with_stop(Duration::from_secs(10), &stop);
+        handle.join().unwrap();
+        assert!(
+            start.elapsed() < Duration::from_secs(1),
+            "sleep_with_stop must wake shortly after stop flips, took {:?}",
+            start.elapsed()
+        );
+    }
+
+    #[test]
+    fn solar_minutes_shifts_utc_events_to_local_and_fails_open() {
+        let mut c = cli();
+        c.recording_schedule = "solar".to_string();
+        c.latitude = Some(51.5074);
+        c.longitude = Some(-0.1278);
+        let with_loc = schedule::parse_schedule_config(&c, None);
+
+        // Unsynced clock -> fail-open empty solar minutes.
+        assert_eq!(solar_minutes(&with_loc, 0, 0), SolarMinutes::default());
+
+        // Missing coordinates -> fail-open empty solar minutes.
+        let no_loc = fixed_window_config("all-day");
+        let summer = 1_718_928_000 + 12 * 3600; // 2024-06-21 12:00 UTC
+        assert_eq!(solar_minutes(&no_loc, summer, 0), SolarMinutes::default());
+
+        // Synced + London coordinates -> shifted by UTC+2 (+120 min mod 1440).
+        let utc = solar_minutes(&with_loc, summer, 0);
+        let plus2 = solar_minutes(&with_loc, summer, 2 * 3600);
+        let sr = utc.sunrise_min.expect("London has sunrise on solstice");
+        let ss = utc.sunset_min.expect("London has sunset on solstice");
+        assert_eq!(plus2.sunrise_min, Some((sr + 120) % 1440));
+        assert_eq!(plus2.sunset_min, Some((ss + 120) % 1440));
+    }
+
+    /// Thread-safe fake capture source for driving [`run_supervisor`] end to end.
+    struct SharedFakeSource {
+        running: std::sync::Arc<AtomicBool>,
+        starts: std::sync::Arc<std::sync::atomic::AtomicU32>,
+        stops: std::sync::Arc<std::sync::atomic::AtomicU32>,
+    }
+
+    impl Source for SharedFakeSource {
+        fn is_running(&mut self) -> bool {
+            self.running.load(Ordering::SeqCst)
+        }
+        fn start(&mut self) -> Result<(), birdnet_core::audio::capture::CaptureError> {
+            self.starts.fetch_add(1, Ordering::SeqCst);
+            self.running.store(true, Ordering::SeqCst);
+            Ok(())
+        }
+        fn stop(&mut self) {
+            self.stops.fetch_add(1, Ordering::SeqCst);
+            self.running.store(false, Ordering::SeqCst);
+        }
+        fn latest_output_age(&mut self) -> Option<Duration> {
+            self.running
+                .load(Ordering::SeqCst)
+                .then_some(Duration::from_secs(1))
+        }
+    }
+
+    fn wait_for(timeout: Duration, mut pred: impl FnMut() -> bool) -> bool {
+        let deadline = Instant::now() + timeout;
+        while Instant::now() < deadline {
+            if pred() {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        pred()
+    }
+
+    #[test]
+    fn run_supervisor_starts_publishes_restarts_holds_and_stops_cleanly() {
+        use birdnet_core::audio::capture::{
+            SourceState, is_restart_pending, new_capture_control, new_capture_status,
+            read_capture_status, request_source_restart,
+        };
+        use std::sync::Arc;
+        use std::sync::atomic::AtomicU32;
+
+        let running = Arc::new(AtomicBool::new(false));
+        let starts = Arc::new(AtomicU32::new(0));
+        let stops = Arc::new(AtomicU32::new(0));
+        let fake = SharedFakeSource {
+            running: Arc::clone(&running),
+            starts: Arc::clone(&starts),
+            stops: Arc::clone(&stops),
+        };
+        let supervisor = Supervisor::new(
+            vec![(fake, "local".to_owned(), None, Duration::from_secs(120))],
+            crate::capture::watchdog::WatchdogConfig::default(),
+        );
+        let schedule_config = fixed_window_config("all-day");
+        let metrics = SharedMetrics::default();
+        let status = new_capture_status();
+        let control = new_capture_control();
+        let local_offset = LocalOffset::utc();
+        let stop = Arc::new(AtomicBool::new(false));
+
+        let m_loop = metrics.clone();
+        let st_loop = Arc::clone(&status);
+        let ctl_loop = Arc::clone(&control);
+        let off_loop = local_offset;
+        let stop_loop = Arc::clone(&stop);
+        let worker = std::thread::spawn(move || {
+            run_supervisor(
+                supervisor,
+                &schedule_config,
+                &m_loop,
+                &st_loop,
+                &ctl_loop,
+                &off_loop,
+                Duration::from_millis(15),
+                &stop_loop,
+            );
+        });
+
+        // 1. Starts the source and publishes Connected status.
+        assert!(
+            wait_for(Duration::from_secs(2), || {
+                let snap = read_capture_status(&status);
+                snap.published_unix > 0
+                    && snap.sources.len() == 1
+                    && snap.sources[0].state == SourceState::Connected
+            }),
+            "supervisor must start the source and publish Connected status"
+        );
+        assert_eq!(starts.load(Ordering::SeqCst), 1);
+
+        // 2. An operator restart request is drained and executed exactly once.
+        assert!(request_source_restart(&control, "local"));
+        assert!(
+            wait_for(Duration::from_secs(2), || {
+                !is_restart_pending(&control, "local") && starts.load(Ordering::SeqCst) >= 2
+            }),
+            "restart request must be drained and restart the source"
+        );
+        let starts_after_restart = starts.load(Ordering::SeqCst);
+        std::thread::sleep(Duration::from_millis(60));
+        assert_eq!(
+            starts.load(Ordering::SeqCst),
+            starts_after_restart,
+            "drained restart request must not re-fire on subsequent ticks"
+        );
+
+        // 3. Disk-full hold pauses the source; releasing it resumes capture.
+        metrics.recording_held_flag().store(true, Ordering::Relaxed);
+        assert!(
+            wait_for(Duration::from_secs(2), || {
+                !running.load(Ordering::SeqCst)
+                    && read_capture_status(&status)
+                        .sources
+                        .first()
+                        .is_some_and(|s| s.state == SourceState::Paused)
+            }),
+            "recording hold must pause capture"
+        );
+        metrics
+            .recording_held_flag()
+            .store(false, Ordering::Relaxed);
+        assert!(
+            wait_for(Duration::from_secs(2), || {
+                running.load(Ordering::SeqCst)
+                    && read_capture_status(&status)
+                        .sources
+                        .first()
+                        .is_some_and(|s| s.state == SourceState::Connected)
+            }),
+            "clearing recording hold must resume capture"
+        );
+
+        // 4. Setting stop terminates the loop promptly.
+        stop.store(true, Ordering::Relaxed);
+        worker.join().expect("supervisor thread joins cleanly");
+        assert!(stops.load(Ordering::SeqCst) >= 2);
     }
 }

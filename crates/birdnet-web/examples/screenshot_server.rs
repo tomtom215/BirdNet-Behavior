@@ -862,6 +862,63 @@ fn seed(conn: &Connection, today_days: i64) {
     seed_alert_rules(conn);
     seed_thresholds(conn);
     seed_audio_sources(conn);
+    seed_embeddings(conn);
+}
+
+/// Seed deterministic opt-in acoustic embeddings for the newest detection's
+/// species so the visual-QA and accessibility sweeps exercise both the
+/// Detection Detail similar-clips card and the Species Detail vocal-type
+/// clusters card (and their inline SVG).
+fn seed_embeddings(conn: &Connection) {
+    let Ok(sci_name) = conn.query_row(
+        "SELECT Sci_Name FROM detections WHERE File_Name IS NOT NULL AND File_Name != '' \
+         ORDER BY Date DESC, Time DESC LIMIT 1",
+        [],
+        |r| r.get::<_, String>(0),
+    ) else {
+        return;
+    };
+    let Ok(mut stmt) = conn.prepare(
+        "SELECT DISTINCT File_Name FROM detections \
+         WHERE Sci_Name = ?1 AND File_Name IS NOT NULL AND File_Name != '' \
+         ORDER BY Date DESC, Time DESC LIMIT 12",
+    ) else {
+        return;
+    };
+    let files: Vec<String> = stmt
+        .query_map([&sci_name], |r| r.get::<_, String>(0))
+        .ok()
+        .map_or_default(|rows| rows.flatten().collect());
+    if files.len() < 4 {
+        return;
+    }
+    // 16-dim deterministic unit vectors arranged in 3 clear acoustic clusters.
+    for (idx, file) in files.iter().enumerate() {
+        let cluster = idx % 3;
+        let mut v = [0.0_f32; 16];
+        let base = cluster * 5;
+        v[base] = 0.96;
+        v[base + 1] = 0.14 + 0.03 * ((idx / 3) as f32);
+        v[base + 2] = 0.08 * ((idx % 4) as f32);
+        let norm = v.iter().map(|x| x * x).sum::<f32>().sqrt();
+        for x in &mut v {
+            *x /= norm;
+        }
+        let bytes = birdnet_core::embeddings::encode_f16_le(&v);
+        let _ = birdnet_db::embeddings::upsert_detection_embedding(
+            conn,
+            &birdnet_db::embeddings::NewEmbedding {
+                file_name: file,
+                sci_name: &sci_name,
+                run_id: None,
+                model_id: Some("birdnet-v3"),
+                model_sha256: "fixture_v301_sha256",
+                embedding_dim: 16,
+                vector_f16: &bytes,
+                l2_norm: 1.0,
+            },
+        );
+    }
 }
 
 /// The station's location, so the sun lines and the night bands draw (see `seed`).

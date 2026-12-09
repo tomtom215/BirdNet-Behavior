@@ -260,4 +260,82 @@ mod tests {
         let mgr = CaptureManager::new(config);
         assert_eq!(mgr.latest_output_age(), None);
     }
+
+    #[test]
+    fn config_accessor_and_idle_stop_are_safe() {
+        let mut mgr = CaptureManager::new(microphone_config());
+        assert_eq!(mgr.config().segment_duration_secs, 15);
+        mgr.stop();
+        assert!(!mgr.is_running());
+    }
+
+    #[test]
+    fn start_returns_spawn_error_when_output_dir_is_blocked_by_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let blocker = dir.path().join("not_a_dir");
+        std::fs::write(&blocker, b"file").unwrap();
+        let mut cfg = microphone_config();
+        cfg.output_dir = blocker.join("child");
+        let mut mgr = CaptureManager::new(cfg);
+        assert!(
+            matches!(mgr.start(), Err(CaptureError::Spawn(_))),
+            "cannot create output dir under a regular file"
+        );
+    }
+
+    #[test]
+    fn latest_output_age_scopes_microphone_and_pipewire_streams() {
+        let dir = tempfile::tempdir().unwrap();
+        // Subdirectory with a .wav name must be ignored (file_type().is_file() guard).
+        std::fs::create_dir(dir.path().join("2026-06-10-birdnet-07:00:00.wav")).unwrap();
+
+        // 1. Default unprefixed microphone ignores prefixed streams and wrong extensions.
+        let mut default_mic = microphone_config();
+        default_mic.output_dir = dir.path().to_path_buf();
+        let mgr = CaptureManager::new(default_mic);
+        std::fs::write(
+            dir.path().join("2026-06-10-birdnet-USB_2-07:00:00.wav"),
+            b"other",
+        )
+        .unwrap();
+        std::fs::write(dir.path().join("2026-06-10-birdnet-07:00:00.flac"), b"ext").unwrap();
+        assert_eq!(mgr.latest_output_age(), None);
+
+        std::fs::write(dir.path().join("2026-06-10-birdnet-07:00:15.wav"), b"mine").unwrap();
+        assert!(
+            mgr.latest_output_age()
+                .is_some_and(|a| a < Duration::from_secs(30))
+        );
+
+        // 2. Named PipeWire stream sees only its own prefix.
+        let pw_cfg = RecordingConfig {
+            source: CaptureSource::PipeWire {
+                device: "alsa_input.usb".into(),
+                sample_rate: 48_000,
+                channels: 1,
+                channel_pick: None,
+                stream_id: Some("PW_1".into()),
+            },
+            output_dir: dir.path().to_path_buf(),
+            segment_duration_secs: 15,
+            format: AudioFormat::Wav,
+            gain_db: 0.0,
+            pipeline: crate::audio::capture::types::AudioPipeline::none(),
+            eq_chain: crate::audio::eq::EqChain::default(),
+            local_offset: LocalOffset::utc(),
+            live_audio: None,
+        };
+        let pw_mgr = CaptureManager::new(pw_cfg);
+        assert_eq!(pw_mgr.latest_output_age(), None);
+        std::fs::write(
+            dir.path().join("2026-06-10-birdnet-PW_1-07:00:30.wav"),
+            b"pw",
+        )
+        .unwrap();
+        assert!(
+            pw_mgr
+                .latest_output_age()
+                .is_some_and(|a| a < Duration::from_secs(30))
+        );
+    }
 }

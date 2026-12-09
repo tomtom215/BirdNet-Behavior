@@ -647,7 +647,7 @@ body::before {
 /* Native parts (scrollbars, date pickers, the <audio> bar, a select's menu) follow
    the theme the page is in, not the OS's, so a dark page never opens a white
    menu. The meta tag above only says both are supported. */
-:root { color-scheme: light; accent-color: var(--moss); }
+:root { color-scheme: light; accent-color: var(--moss); scrollbar-gutter: stable; }
 :root[data-theme="dark"] { color-scheme: dark; }
 input[type="search"]::-webkit-search-cancel-button {
   -webkit-appearance: none; appearance: none; height: 14px; width: 14px; cursor: pointer;
@@ -7109,3 +7109,168 @@ input[type="range"]:disabled { cursor: not-allowed; opacity: .5; }
 /* The line under a figure from the analytics cache that says when it was worked out (UIC-23). */
 .ck-asof { margin: var(--space-6) 0 0; }
 /* /Lane L1 */
+
+/* ── Acoustic discovery (embeddings similarity & vocal-type clusters) ──────── */
+.ad-pills { display: flex; flex-wrap: wrap; gap: var(--space-6); align-items: center; }
+.ad-table-wrap { overflow-x: auto; -webkit-overflow-scrolling: touch; }
+.ad-table { width: 100%; border-collapse: collapse; font-variant-numeric: tabular-nums; }
+.ad-table th {
+  font-size: var(--fs-2xs); font-weight: var(--fw-semibold); text-transform: uppercase;
+  letter-spacing: 0.06em; color: var(--fg-3); text-align: left;
+  padding: var(--space-6) var(--space-8); border-bottom: var(--bw) solid var(--border);
+}
+.ad-table td { padding: var(--space-8); border-bottom: var(--bw) solid var(--border); vertical-align: middle; }
+.ad-table tr:last-child td { border-bottom: none; }
+.ad-play-cell { width: 38px; padding-right: var(--space-4); }
+.ad-medoid-cell { white-space: nowrap; }
+@media (max-width: 640px) {
+  .ad-table th, .ad-table td { padding: var(--space-6) var(--space-4); }
+}
+.ad-svg-wrap { margin: var(--space-6) 0 var(--space-10); }
+.ad-svg { display: block; width: 100%; height: auto; }
+.ad-svg-lbl { fill: var(--fg-2); font-size: var(--fs-sm); font-weight: var(--fw-medium); font-family: var(--font-ui); }
+.ad-svg-val { fill: var(--fg-3); font-size: var(--fs-sm); font-family: var(--font-mono); font-variant-numeric: tabular-nums; }
+.ad-svg-track { fill: var(--surface-2); }
+.ad-svg-bar { fill: var(--moss); }
+.ad-caveat { margin-top: var(--space-10); line-height: 1.5; }
+.ad-api-link { text-decoration: underline; text-underline-offset: 2px; white-space: nowrap; }
+/* /acoustic-discovery */
+
+/* ── Ecological diversity summary strip (Patterns -> Trends) ──────────────── */
+.tsd-eco {
+  margin: var(--space-12) 0 var(--space-8);
+  padding-top: var(--space-12);
+  border-top: var(--bw) solid var(--border);
+}
+.tsd-eco-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: var(--space-10);
+}
+@media (max-width: 640px) {
+  .tsd-eco-grid { grid-template-columns: 1fr; }
+}
+.tsd-eco-stat {
+  background: var(--surface-2);
+  border: var(--bw) solid var(--border);
+  border-radius: var(--r-md);
+  padding: var(--space-10) var(--space-12);
+  min-width: 0;
+}
+.tsd-eco-k {
+  font-size: var(--fs-2xs);
+  font-weight: var(--fw-semibold);
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+  color: var(--fg-3);
+}
+.tsd-eco-v {
+  margin-top: var(--space-4);
+  font-size: var(--fs-lead);
+  font-weight: var(--fw-semibold);
+  color: var(--fg);
+  font-variant-numeric: tabular-nums;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: var(--space-6);
+}
+.tsd-eco-delta {
+  font-size: var(--fs-xs);
+  font-weight: var(--fw-medium);
+  color: var(--fg-2);
+}
+.tsd-eco-delta.is-up { color: var(--moss-ink); }
+.tsd-eco-delta.is-down { color: var(--dawn-ink); }
+.tsd-eco-sub {
+  margin-top: var(--space-2);
+  font-size: var(--fs-xs);
+  color: var(--fg-3);
+}
+.tsd-eco-note { margin: var(--space-8) 0 0; line-height: 1.45; }
+/* /eco-summary */
+
+/* ── Global floating bioacoustic clip player dock (clip-player.js) ──────────
+   Opaque, zero-blur surface (no backdrop-filter -> zero per-frame raster cost
+   in scroll-cost.mjs) that stays hidden until a user plays a clip. */
+.cp-dock {
+  position: fixed;
+  left: 50%;
+  bottom: var(--space-16);
+  transform: translateX(-50%);
+  z-index: var(--z-tabbar);
+  width: min(560px, calc(100vw - var(--space-24)));
+  display: flex;
+  align-items: center;
+  gap: var(--space-10);
+  padding: var(--space-8) var(--space-12);
+  background: var(--surface);
+  color: var(--fg);
+  border: var(--bw-strong) solid var(--border-2);
+  border-radius: var(--r-lg);
+  box-shadow: var(--shadow-lg);
+}
+.cp-dock[hidden] { display: none; }
+.cp-meta { flex: 1 1 auto; min-width: 0; display: flex; flex-direction: column; gap: var(--space-2); }
+.cp-title {
+  font-size: var(--fs-sm);
+  font-weight: var(--fw-medium);
+  color: var(--fg);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.cp-scrub { display: flex; align-items: center; gap: var(--space-8); }
+.cp-seek { flex: 1 1 auto; min-width: 60px; margin: 0; cursor: pointer; }
+.cp-time {
+  flex: none;
+  font-family: var(--font-mono);
+  font-size: var(--fs-xs);
+  color: var(--fg-2);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+.cp-controls { flex: none; display: inline-flex; align-items: center; gap: var(--space-4); }
+.cp-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 32px;
+  min-height: 32px;
+  padding: 0 var(--space-8);
+  border: var(--bw) solid var(--border-2);
+  border-radius: var(--r-pill);
+  background: var(--surface-2);
+  color: var(--fg);
+  font-family: var(--font-mono);
+  font-size: var(--fs-xs);
+  font-variant-numeric: tabular-nums;
+  cursor: pointer;
+  transition: background var(--dur-fast) var(--ease-out), border-color var(--dur-fast) var(--ease-out), color var(--dur-fast) var(--ease-out);
+}
+.cp-btn:hover { border-color: var(--moss); color: var(--moss-ink); }
+.cp-btn:focus-visible { outline: none; box-shadow: var(--ring); }
+.cp-toggle {
+  flex: none;
+  background: var(--moss);
+  border-color: var(--moss);
+  color: var(--on-moss);
+  font-size: var(--fs-sm);
+}
+.cp-toggle:hover { background: var(--moss); border-color: var(--moss); color: var(--on-moss); }
+.cp-loop.is-active {
+  background: color-mix(in oklab, var(--moss) 14%, var(--surface));
+  border-color: var(--moss);
+  color: var(--moss-ink);
+}
+@media (max-width: 720px) {
+  .cp-dock {
+    bottom: calc(68px + env(safe-area-inset-bottom, 0px));
+    width: calc(100vw - var(--space-16));
+    padding: var(--space-8) var(--space-10);
+    gap: var(--space-8);
+  }
+}
+@media (prefers-reduced-motion: reduce) { .cp-btn { transition: none; } }
+:root[data-motion="reduced"] .cp-btn { transition: none; }
+/* /clip-player-dock */

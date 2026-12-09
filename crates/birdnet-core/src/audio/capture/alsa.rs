@@ -182,6 +182,11 @@ pub fn list_capture_devices_in(root: &Path) -> Vec<CaptureDevice> {
             usb: *usb,
         });
     }
+    // USB microphones first: on hosts with an onboard capture card (HDA Intel,
+    // ALSA Loopback, Pi HAT) alongside a plugged-in USB microphone, onboarding
+    // and auto-detect should offer the USB mic as the default rather than the
+    // internal card. Within each tier, keep deterministic (card, device) order.
+    out.sort_by_key(|d| (!d.usb, d.card, d.device));
     out
 }
 
@@ -254,6 +259,44 @@ mod tests {
             parse_card_ref(&d.spec()),
             Some(CardRef::Id("Device".into()))
         );
+    }
+
+    /// On a host with both an onboard capture card (card 0) and a plugged-in
+    /// USB microphone (card 2), the USB microphone must come first so the
+    /// onboarding wizard and auto-detect preselect it instead of the onboard
+    /// card. Within each tier, card/device index order is preserved.
+    #[test]
+    fn usb_microphones_are_listed_ahead_of_onboard_capture_cards() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(
+            root.path().join("cards"),
+            " 0 [PCH            ]: HDA-Intel - HDA Intel PCH\n\
+             \x20                     HDA Intel PCH at 0xf7c10000 irq 134\n\
+             \x201 [Loopback       ]: Loopback - Loopback\n\
+             \x20                     Loopback 1\n\
+             \x202 [PRO            ]: USB-Audio - Comica_Traxshot PRO\n\
+             \x20                     Comica USB Audio\n\
+             \x203 [Device         ]: USB-Audio - USB Audio Device\n\
+             \x20                     C-Media USB Audio\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.path().join("pcm"),
+            "00-00: ALC256 Analog : ALC256 Analog : playback 1 : capture 1\n\
+             01-00: Loopback PCM : Loopback PCM : playback 8 : capture 8\n\
+             02-00: USB Audio : USB Audio : capture 1\n\
+             03-00: USB Audio : USB Audio : playback 1 : capture 1\n",
+        )
+        .unwrap();
+        let devices = list_capture_devices_in(root.path());
+        let ids: Vec<&str> = devices.iter().map(|d| d.id.as_str()).collect();
+        assert_eq!(
+            ids,
+            vec!["PRO", "Device", "PCH", "Loopback"],
+            "USB microphones must lead onboard/virtual capture cards: {devices:?}"
+        );
+        assert!(devices[0].usb && devices[1].usb);
+        assert!(!devices[2].usb && !devices[3].usb);
     }
 
     /// No sound subsystem (a container, a server): an empty list, not an error.

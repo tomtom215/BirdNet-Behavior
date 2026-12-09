@@ -5,15 +5,17 @@ use std::fmt::Write as _;
 
 use birdnet_core::detection::corroboration::{ConfirmationLevel, REFERENCE_SPAN};
 
-use super::get_setting;
+use super::{get_setting, get_setting_with};
+use crate::classifier_setup::ModelDefaults;
 
-pub(super) fn render(out: &mut String, s: &HashMap<String, String>) {
-    let conf = get_setting(s, "confidence_threshold");
-    let conf_default = super::form_default("confidence_threshold");
-    let sens = get_setting(s, "sensitivity");
-    let sens_default = super::form_default("sensitivity");
+pub(super) fn render(out: &mut String, s: &HashMap<String, String>, defaults: ModelDefaults) {
+    let conf = get_setting_with(s, defaults, "confidence_threshold");
+    let conf_default = super::form_default_for(defaults, "confidence_threshold");
+    let sens = get_setting_with(s, defaults, "sensitivity");
+    let sens_default = super::form_default_for(defaults, "sensitivity");
     let over = get_setting(s, "overlap");
-    let sf = get_setting(s, "sf_thresh");
+    let sf = get_setting_with(s, defaults, "sf_thresh");
+    let sf_default = super::form_default_for(defaults, "sf_thresh");
     let priv_t = get_setting(s, "privacy_threshold");
     let priv_rank = get_setting(s, "privacy_rank");
     let priv_rank_default = super::form_default("privacy_rank");
@@ -95,7 +97,7 @@ pub(super) fn render(out: &mut String, s: &HashMap<String, String>) {
         <label for="sf_thresh">Species Frequency Threshold (0–1)</label>
         <input id="sf_thresh" name="sf_thresh" type="text"
                inputmode="decimal" pattern="[0-9]*[.,]?[0-9]*"
-               value="{sf}" placeholder="0.03" class="bnb-w-num">
+               value="{sf}" placeholder="{sf_default}" class="bnb-w-num">
         <p class="hint">Filter unlikely species by occurrence frequency. Lower = more species. Defaults when unset: 0.10 for BirdNET+ Geomodel V4.0 (~0.3% eBird checklist frequency), 0.03 for BirdNET V2.4's range filter. 0 lets through every species the occurrence model scores; one it has no entry for is never let through while the filter is on. With no location or occurrence model the filter is off. (BirdNET-Pi: SF_THRESH)</p>
       </div>
     </div>
@@ -139,7 +141,7 @@ mod tests {
         let mut saved = HashMap::new();
         saved.insert("confirmation_level".to_string(), "strict".to_string());
         let mut out = String::new();
-        render(&mut out, &saved);
+        render(&mut out, &saved, ModelDefaults::v24());
         assert!(
             out.contains(r#"<option value="strict" selected>"#),
             "the saved level must come back marked selected:\n{out}"
@@ -152,7 +154,7 @@ mod tests {
         // Counterpart: with nothing saved the form must default to `off`, or
         // the page advertises a filter the station is not running.
         let mut fresh = String::new();
-        render(&mut fresh, &HashMap::new());
+        render(&mut fresh, &HashMap::new(), ModelDefaults::v24());
         assert!(
             fresh.contains(r#"<option value="off" selected>"#),
             "with nothing saved the form must show `off`:\n{fresh}"
@@ -167,7 +169,7 @@ mod tests {
         // the option itself, and derived from the filter rather than typed out,
         // or it drifts the moment a fraction changes.
         let mut out = String::new();
-        render(&mut out, &HashMap::new());
+        render(&mut out, &HashMap::new(), ModelDefaults::v24());
         let chunk_secs =
             birdnet_core::detection::pipeline::PipelineConfig::default().chunk_duration_secs;
         for level in [
@@ -204,7 +206,7 @@ mod tests {
         // when `CONFIDENCE` is unset, so the operator never sees an advertised
         // threshold the station does not apply.
         let mut out = String::new();
-        render(&mut out, &HashMap::new());
+        render(&mut out, &HashMap::new(), ModelDefaults::v24());
         let expected = format!(
             r#"value="{:.2}""#,
             birdnet_core::config::DEFAULT_CONFIDENCE_THRESHOLD
@@ -226,7 +228,7 @@ mod tests {
         // Same drift guard for sensitivity: the form must show exactly the value
         // the daemon enforces when `SENSITIVITY` is unset.
         let mut out = String::new();
-        render(&mut out, &HashMap::new());
+        render(&mut out, &HashMap::new(), ModelDefaults::v24());
         let expected = format!(
             r#"value="{:.2}""#,
             birdnet_core::config::DEFAULT_SENSITIVITY
@@ -240,5 +242,14 @@ mod tests {
             (birdnet_core::config::DEFAULT_SENSITIVITY - 1.25).abs() < f32::EPSILON,
             "default sensitivity should be 1.25"
         );
+    }
+
+    #[test]
+    fn v301_detection_section_shows_calibrated_defaults() {
+        let mut out = String::new();
+        render(&mut out, &HashMap::new(), ModelDefaults::v301());
+        assert!(out.contains(r#"value="0.50" placeholder="0.50""#), "{out}");
+        assert!(out.contains(r#"value="1.00" placeholder="1.00""#), "{out}");
+        assert!(out.contains(r#"value="0.10" placeholder="0.10""#), "{out}");
     }
 }

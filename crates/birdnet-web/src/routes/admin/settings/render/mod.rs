@@ -26,6 +26,8 @@ use std::fmt::Write as _;
 
 use birdnet_core::i18n::NameLocalizer;
 
+use crate::classifier_setup::ModelDefaults;
+
 pub(crate) use badges::PENDING_KEY;
 
 /// The pseudo-setting the page loader adds when the station has an active
@@ -107,8 +109,19 @@ pub(in crate::routes::admin::settings) fn get_setting(
     map: &HashMap<String, String>,
     key: &str,
 ) -> String {
+    get_setting_with(map, ModelDefaults::v24(), key)
+}
+
+/// Model-aware sibling of [`get_setting`]: falls back to [`form_default_for`]
+/// so a BirdNET+ V3.0.1 station displays V3.0.1's calibrated defaults when a
+/// threshold has no row in SQLite.
+pub(in crate::routes::admin::settings) fn get_setting_with(
+    map: &HashMap<String, String>,
+    defaults: ModelDefaults,
+    key: &str,
+) -> String {
     map.get(key).map_or_else(
-        || crate::routes::pages::escape_html(&form_default(key)),
+        || crate::routes::pages::escape_html(&form_default_for(defaults, key)),
         |stored| crate::routes::pages::escape_html(stored),
     )
 }
@@ -123,15 +136,31 @@ pub(in crate::routes::admin::settings) fn get_setting(
 /// and pinned each default in the table, where it outranks a later
 /// `birdnet.conf` edit of the same key. Comparing with the value the form
 /// actually showed writes only what the operator changed.
+#[must_use]
 pub fn form_default(key: &str) -> String {
-    // The detection defaults mirror the daemon's shared constants, so the form
-    // never advertises a value the station does not apply. `{:.2}` keeps the
-    // familiar two-decimal form (0.70) from the shared 0.7 constant.
+    form_default_for(ModelDefaults::v24(), key)
+}
+
+/// Model-family-aware form default for `key`, mirroring the detection daemon's
+/// model-specific constants (`0.50` / `1.00` / `0.10` on BirdNET+ V3.0.1 +
+/// Geomodel V4.0, and `0.70` / `1.25` / `0.03` on BirdNET V2.4).
+#[must_use]
+pub fn form_default_for(defaults: ModelDefaults, key: &str) -> String {
     match key {
         "confidence_threshold" => {
-            format!("{:.2}", birdnet_core::config::DEFAULT_CONFIDENCE_THRESHOLD)
+            format!(
+                "{:.2}",
+                birdnet_core::config::default_confidence_for_v301(defaults.is_v301)
+            )
         }
-        "sensitivity" => format!("{:.2}", birdnet_core::config::DEFAULT_SENSITIVITY),
+        "sensitivity" => format!(
+            "{:.2}",
+            birdnet_core::config::default_sensitivity_for_probability_model(defaults.is_v301)
+        ),
+        "sf_thresh" => format!(
+            "{:.2}",
+            birdnet_core::config::default_sf_thresh_for_geomodel_v4(defaults.is_geomodel_v4)
+        ),
         "privacy_rank" => birdnet_core::config::DEFAULT_PRIVACY_RANK.to_string(),
         "notify_trigger" => birdnet_core::config::DEFAULT_NOTIFY_TRIGGER.to_owned(),
         other => fixed_form_default(other).to_owned(),
@@ -174,14 +203,27 @@ fn fixed_form_default(key: &str) -> &'static str {
     }
 }
 
+#[cfg(test)]
 pub(super) fn render_settings_page(
     settings: &HashMap<String, String>,
     names: &NameLocalizer,
 ) -> String {
+    render_settings_page_with(settings, names, ModelDefaults::v24())
+}
+
+pub(super) fn render_settings_page_with(
+    settings: &HashMap<String, String>,
+    names: &NameLocalizer,
+    defaults: ModelDefaults,
+) -> String {
     // The document chrome (theme guard, app.css, htmx, the admin nav,
     // breadcrumbs, ⌘K/help/toasts) comes from the shared `admin_shell`; this
     // page contributes only its scoped <style> + content.
-    crate::routes::admin::admin_shell("Settings", "settings", &settings_body(settings, names))
+    crate::routes::admin::admin_shell(
+        "Settings",
+        "settings",
+        &settings_body(settings, names, defaults),
+    )
 }
 
 static SETTINGS_FILTER_SCRIPT: crate::seal::Sealed =
@@ -189,13 +231,17 @@ static SETTINGS_FILTER_SCRIPT: crate::seal::Sealed =
 
 /// The page-specific body: a scoped `<style>` block plus the settings form.
 ///
-/// Kept separate from [`render_settings_page`] so the inline-style guard can
-/// assert on just the settings-owned markup (the shared shell's partials use
-/// `data-*-style` attributes that a naive `style="` substring check would
+/// Kept separate from [`render_settings_page_with`] so the inline-style guard
+/// can assert on just the settings-owned markup (the shared shell's partials
+/// use `data-*-style` attributes that a naive `style="` substring check would
 /// otherwise trip over). The old `.container` / bare `nav` rules are dropped —
 /// the shell owns layout and the nav now.
-fn settings_body(settings: &HashMap<String, String>, names: &NameLocalizer) -> String {
-    let form_html = render_settings_form(settings, names);
+fn settings_body(
+    settings: &HashMap<String, String>,
+    names: &NameLocalizer,
+    defaults: ModelDefaults,
+) -> String {
+    let form_html = render_settings_form_with(settings, names, defaults);
     let layout = crate::routes::admin::today_layout::render_section(
         &crate::routes::pages::today_layout::Layout::parse(
             settings
@@ -369,10 +415,20 @@ pub(crate) enum Section {
 /// changed keys (a MERGE — absent fields are skipped), so a tab can carry just
 /// its own slice of the settings without clobbering the rest. The caller is
 /// responsible for emitting [`SETTINGS_FORM_CSS`] once on the page.
+#[cfg(test)]
 pub(crate) fn render_section_form(
     settings: &HashMap<String, String>,
     sections: &[Section],
     names: &NameLocalizer,
+) -> String {
+    render_section_form_with(settings, sections, names, ModelDefaults::v24())
+}
+
+pub(crate) fn render_section_form_with(
+    settings: &HashMap<String, String>,
+    sections: &[Section],
+    names: &NameLocalizer,
+    defaults: ModelDefaults,
 ) -> String {
     let mut out = String::with_capacity(8_192);
     out.push_str(
@@ -382,7 +438,7 @@ pub(crate) fn render_section_form(
         match section {
             Section::Audio => audio::render(&mut out, settings),
             Section::Location => location::render(&mut out, settings),
-            Section::Detection => detection::render(&mut out, settings),
+            Section::Detection => detection::render(&mut out, settings, defaults),
             Section::Notifications => notifications::render(&mut out, settings),
             Section::Email => email::render(&mut out, settings),
             Section::System => system::render(&mut out, settings, names),
@@ -409,9 +465,18 @@ fn finish(out: &str, settings: &HashMap<String, String>) -> String {
     format!("{banner}{badged}{script}")
 }
 
+#[cfg(test)]
 pub(super) fn render_settings_form(
     settings: &HashMap<String, String>,
     names: &NameLocalizer,
+) -> String {
+    render_settings_form_with(settings, names, ModelDefaults::v24())
+}
+
+pub(super) fn render_settings_form_with(
+    settings: &HashMap<String, String>,
+    names: &NameLocalizer,
+    defaults: ModelDefaults,
 ) -> String {
     use super::extra::Group;
     let mut out = String::with_capacity(16_384);
@@ -421,7 +486,7 @@ pub(super) fn render_settings_form(
     );
     audio::render(&mut out, settings);
     location::render(&mut out, settings);
-    detection::render(&mut out, settings);
+    detection::render(&mut out, settings, defaults);
     super::extra::render_group(&mut out, Group::Filters, settings);
     notifications::render(&mut out, settings);
     super::extra::render_group(&mut out, Group::AlertLimits, settings);
@@ -459,7 +524,11 @@ mod tests {
     /// no longer exists, or misses a ninth that does.
     #[test]
     fn settings_index_matches_rendered_sections() {
-        let html = settings_body(&HashMap::new(), &NameLocalizer::english());
+        let html = settings_body(
+            &HashMap::new(),
+            &NameLocalizer::english(),
+            ModelDefaults::v24(),
+        );
         for (id, title) in SECTIONS {
             assert!(
                 html.contains(&format!(r##"href="#set-{id}""##)),
@@ -495,7 +564,11 @@ mod tests {
     /// tree.
     #[test]
     fn section_titles_are_headings() {
-        let html = settings_body(&HashMap::new(), &NameLocalizer::english());
+        let html = settings_body(
+            &HashMap::new(),
+            &NameLocalizer::english(),
+            ModelDefaults::v24(),
+        );
         assert!(
             !html.contains(r#"<div class="section-title">"#),
             "a section title is still a div"
@@ -538,7 +611,11 @@ mod tests {
     /// section expanded, and nothing to click that does nothing.
     #[test]
     fn filter_ships_hidden_and_is_revealed_by_script() {
-        let html = settings_body(&HashMap::new(), &NameLocalizer::english());
+        let html = settings_body(
+            &HashMap::new(),
+            &NameLocalizer::english(),
+            ModelDefaults::v24(),
+        );
         assert!(
             html.contains(r#"<div class="set-filter" hidden>"#),
             "the filter must ship hidden"
@@ -644,7 +721,8 @@ mod tests {
         // that use `data-*-style` attributes, which a naive `style="` substring
         // check would flag even though they are not inline style attributes.
         assert!(
-            !settings_body(&settings, &NameLocalizer::english()).contains("style=\""),
+            !settings_body(&settings, &NameLocalizer::english(), ModelDefaults::v24())
+                .contains("style=\""),
             "settings page body still emits an inline style attribute"
         );
         assert!(

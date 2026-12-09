@@ -240,6 +240,66 @@ async function listenerId(browser) {
   }
 }
 
+async function clipPlayerDock(browser) {
+  const { ctx, page, seen } = await newPage(browser, () => {
+    window.__playedSrcs = [];
+    HTMLMediaElement.prototype.play = function () {
+      window.__playedSrcs.push(this.src);
+      return Promise.resolve();
+    };
+  });
+  await page.goto(`${BASE}/recordings?view=live`, { waitUntil: 'networkidle' });
+  const btn = page.locator('[data-play-src]').first();
+  const hasBtn = (await btn.count()) > 0;
+  check('clip-player dock: a playable row exists on Live', hasBtn);
+  if (hasBtn) {
+    // 1. Legitimate same-origin clip opens the floating dock and supports rate/loop/Escape.
+    await btn.click();
+    await page.waitForTimeout(200);
+    const dockOpen = await page.evaluate(() => {
+      const d = document.getElementById('bnb-clip-dock');
+      return !!d && !d.hidden;
+    });
+    check('clip-player dock: opens when playing a legitimate clip', dockOpen);
+    const rateBefore = await page.locator('#bnb-clip-rate').textContent();
+    await page.locator('#bnb-clip-rate').click();
+    const rateAfter = await page.locator('#bnb-clip-rate').textContent();
+    check('clip-player dock: speed toggle cycles bioacoustic playback rate',
+      rateBefore !== rateAfter && rateAfter === '0.5×',
+      `${rateBefore} -> ${rateAfter}`);
+    await page.locator('#bnb-clip-loop').click();
+    const loopPressed = await page.locator('#bnb-clip-loop').getAttribute('aria-pressed');
+    check('clip-player dock: loop button toggles aria-pressed', loopPressed === 'true', String(loopPressed));
+    await page.keyboard.press('Escape');
+    await page.waitForTimeout(150);
+    const dockHiddenAfterEsc = await page.evaluate(() => {
+      const d = document.getElementById('bnb-clip-dock');
+      return !!d && d.hidden;
+    });
+    check('clip-player dock: Escape dismisses the dock', dockHiddenAfterEsc);
+
+    // 2. Hostile URLs (javascript:, foreign origin) are refused and never open the dock.
+    for (const [label, hostile] of [['javascript: URL', JS], ['foreign origin', EVIL]]) {
+      await page.evaluate((u) => {
+        window.__playedSrcs.length = 0;
+        const b = document.querySelector('[data-play-src]');
+        b.setAttribute('data-play-src', u);
+      }, hostile);
+      await btn.click();
+      await page.waitForTimeout(150);
+      const state = await page.evaluate(() => {
+        const d = document.getElementById('bnb-clip-dock');
+        return { hidden: !d || d.hidden, srcs: window.__playedSrcs.slice() };
+      });
+      check(`clip-player dock: ${label} is refused`,
+        state.hidden && state.srcs.length === 0,
+        JSON.stringify(state));
+    }
+    check('clip-player dock: nothing requested from hostile host', seen.evil.length === 0, seen.evil.join(' '));
+  }
+  await ctx.close();
+}
+
 async function main() {
   const browser = await chromium.launch({
     headless: true,
@@ -250,6 +310,7 @@ async function main() {
     await helpDrawer(browser);
     await palette(browser);
     await listenerId(browser);
+    await clipPlayerDock(browser);
   } finally {
     await browser.close();
   }

@@ -1,0 +1,169 @@
+#!/usr/bin/env bash
+# installer/test/alsa-mixer-check.sh — drive check_audio_mixer_capture() and
+# list_audio_capture_devices() against captured amixer/arecord fixtures.
+#
+# Usage:  installer/test/alsa-mixer-check.sh
+# Needs only bash + awk. Exit 0 = all pass.
+
+set -uo pipefail
+
+REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+WORK="$(mktemp -d)"
+trap 'rm -rf "${WORK}"' EXIT
+FAILED=0
+
+pass() { printf '  PASS  %s\n' "$*"; }
+fail() { printf '  FAIL  %s\n' "$*"; FAILED=1; }
+
+mkfixture() { mkdir -p "${WORK}/fx"; cat > "${WORK}/fx/$1"; }
+
+# Muted USB mic capture control ([off]) — common fresh Raspberry Pi OS pitfall.
+mkfixture mixer_muted <<'EOF'
+Simple mixer control 'Speaker',0
+  Capabilities: pvolume pswitch pswitch-joined
+  Playback channels: Front Left - Front Right
+  Front Left: Playback 20 [54%] [-12.00dB] [on]
+Simple mixer control 'Mic',0
+  Capabilities: pvolume pvolume-joined cvolume cvolume-joined pswitch pswitch-joined cswitch cswitch-joined
+  Playback channels: Mono
+  Capture channels: Mono
+  Limits: Playback 0 - 31 Capture 0 - 35
+  Mono: Playback 0 [0%] [0.00dB] [off] Capture 24 [69%] [18.00dB] [off]
+EOF
+
+# Unmuted but at 0% capture gain.
+mkfixture mixer_zero <<'EOF'
+Simple mixer control 'Mic',0
+  Capabilities: cvolume cvolume-joined cswitch cswitch-joined
+  Capture channels: Mono
+  Limits: Capture 0 - 35
+  Mono: Capture 0 [0%] [0.00dB] [on]
+EOF
+
+# Healthy unmuted 80% capture control.
+mkfixture mixer_healthy <<'EOF'
+Simple mixer control 'Mic',0
+  Capabilities: cvolume cvolume-joined cswitch cswitch-joined
+  Capture channels: Mono
+  Limits: Capture 0 - 35
+  Mono: Capture 28 [80%] [18.00dB] [on]
+EOF
+
+# One muted capture control (Line) + one active capture control (Mic): healthy!
+mkfixture mixer_mixed_ok <<'EOF'
+Simple mixer control 'Line',0
+  Capabilities: cvolume cswitch
+  Capture channels: Front Left - Front Right
+  Front Left: Capture 0 [0%] [off]
+  Front Right: Capture 0 [0%] [off]
+Simple mixer control 'Mic',0
+  Capabilities: cvolume cswitch
+  Capture channels: Mono
+  Mono: Capture 28 [80%] [on]
+EOF
+
+# Playback-only mixer controls (e.g. USB mic with hardware gain knob, no ALSA capture control).
+mkfixture mixer_no_cap <<'EOF'
+Simple mixer control 'PCM',0
+  Capabilities: pvolume pswitch
+  Playback channels: Front Left - Front Right
+  Front Left: Playback 0 [0%] [off]
+EOF
+
+# Mixed hardware listing to verify tier ordering (USB -> generic -> onboard/virtual).
+mkfixture tiered_cards <<'EOF'
+**** List of CAPTURE Hardware Devices ****
+card 0: PCH [HDA Intel PCH], device 0: ALC256 Analog [ALC256 Analog]
+card 1: Loopback [Loopback], device 0: Loopback PCM [Loopback PCM]
+card 2: sndrpigooglevoi [Google voiceHAT], device 0: HiFi []
+card 3: PRO [Comica_Traxshot PRO], device 0: USB Audio [USB Audio]
+card 4: Device [USB Audio Device], device 0: USB Audio [USB Audio]
+EOF
+
+run_mixer() {
+    local fixture="$1" spec="$2"
+    local bindir="${WORK}/bin.$$"
+    mkdir -p "${bindir}"
+    if [ "${fixture}" != "NONE" ]; then
+        printf '#!/usr/bin/env bash\ncat %q\n' "${WORK}/fx/${fixture}" > "${bindir}/amixer"
+        chmod +x "${bindir}/amixer"
+    fi
+    PATH="${bindir}:${PATH}" bash -c "
+        set -u
+        . '${REPO_ROOT}/installer/lib/10-config.sh'
+        . '${REPO_ROOT}/installer/lib/20-log.sh'
+        . '${REPO_ROOT}/installer/lib/30-platform.sh'
+        . '${REPO_ROOT}/installer/lib/70-station.sh'
+        set +e
+        check_audio_mixer_capture '${spec}'
+    " 2>&1
+    rm -rf "${bindir}"
+}
+
+echo "=== check_audio_mixer_capture ==="
+
+out_muted="$(run_mixer mixer_muted 'plughw:CARD=Device,DEV=0')"
+if grep -q "appears to be muted" <<<"${out_muted}" && grep -q "amixer -c Device sset 'Mic' cap 80%" <<<"${out_muted}"; then
+    pass "muted capture control warns with exact amixer recovery command"
+else
+    fail "muted capture control did not warn as expected: ${out_muted}"
+fi
+
+out_zero="$(run_mixer mixer_zero 'plughw:2,0')"
+if grep -q "0% capture volume" <<<"${out_zero}" && grep -q "amixer -c 2 sset 'Mic' cap 80%" <<<"${out_zero}"; then
+    pass "0% capture volume on positional index warns with card index"
+else
+    fail "0% capture volume did not warn as expected: ${out_zero}"
+fi
+
+out_healthy="$(run_mixer mixer_healthy 'plughw:CARD=Device,DEV=0')"
+if [ -z "${out_healthy}" ]; then
+    pass "healthy 80% [on] capture control emits no warning"
+else
+    fail "healthy capture control unexpectedly warned: ${out_healthy}"
+fi
+
+out_mixed="$(run_mixer mixer_mixed_ok 'plughw:CARD=Device,DEV=0')"
+if [ -z "${out_mixed}" ]; then
+    pass "card with one active capture control and one muted Line input emits no warning"
+else
+    fail "mixed card with active Mic falsely warned: ${out_mixed}"
+fi
+
+out_nocap="$(run_mixer mixer_no_cap 'plughw:CARD=Device,DEV=0')"
+if [ -z "${out_nocap}" ]; then
+    pass "card with no ALSA capture controls (hardware gain only) emits no warning"
+else
+    fail "playback-only mixer falsely warned: ${out_nocap}"
+fi
+
+out_default="$(run_mixer mixer_muted 'default')"
+if [ -z "${out_default}" ]; then
+    pass "non-card ALSA spec ('default') is skipped cleanly"
+else
+    fail "non-card ALSA spec unexpectedly warned: ${out_default}"
+fi
+
+echo "=== list_audio_capture_devices tier ordering ==="
+bindir="${WORK}/bin.list"
+mkdir -p "${bindir}"
+printf '#!/usr/bin/env bash\ncat %q\n' "${WORK}/fx/tiered_cards" > "${bindir}/arecord"
+chmod +x "${bindir}/arecord"
+ordered="$(PATH="${bindir}:${PATH}" bash -c "
+    set -u
+    . '${REPO_ROOT}/installer/lib/10-config.sh'
+    . '${REPO_ROOT}/installer/lib/20-log.sh'
+    . '${REPO_ROOT}/installer/lib/30-platform.sh'
+    . '${REPO_ROOT}/installer/lib/70-station.sh'
+    list_audio_capture_devices | awk -F '\t' '{ print \$1\":\"\$2 }'
+")"
+expected=$'0:plughw:CARD=PRO,DEV=0\n0:plughw:CARD=Device,DEV=0\n1:plughw:CARD=sndrpigooglevoi,DEV=0\n2:plughw:CARD=PCH,DEV=0\n2:plughw:CARD=Loopback,DEV=0'
+if [ "${ordered}" = "${expected}" ]; then
+    pass "USB mics (tier 0) -> HAT/generic (tier 1) -> PCH/Loopback (tier 2) in stable order"
+else
+    fail "tier ordering mismatch:\ngot:\n${ordered}\nexpected:\n${expected}"
+fi
+
+echo
+[ "${FAILED}" = 0 ] && echo "alsa-mixer-check: ALL-PASS" || echo "alsa-mixer-check: FAILURES"
+exit "${FAILED}"

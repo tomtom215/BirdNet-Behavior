@@ -84,6 +84,32 @@ card 2: Scarlett [Focusrite Scarlett 2i2], device 0: USB Audio [USB Audio]
   Subdevices: 1/1
 EOF
 
+# Onboard sound card at card 0 + plugged-in USB mic at card 2: the USB mic must
+# win even though the onboard card is listed first.
+mkfixture onboard_plus_usb <<'EOF'
+**** List of CAPTURE Hardware Devices ****
+card 0: PCH [HDA Intel PCH], device 0: ALC256 Analog [ALC256 Analog]
+  Subdevices: 1/1
+card 2: Device [USB Audio Device], device 0: USB Audio [USB Audio]
+  Subdevices: 1/1
+EOF
+
+# Kernel ALSA Loopback at card 0 + USB interface at card 1: USB must beat Loopback.
+mkfixture loopback_plus_usb <<'EOF'
+**** List of CAPTURE Hardware Devices ****
+card 0: Loopback [Loopback], device 0: Loopback PCM [Loopback PCM]
+  Subdevices: 8/8
+card 1: UMC202HD [UMC202HD 192k], device 0: USB Audio [USB Audio]
+  Subdevices: 1/1
+EOF
+
+# Onboard/I2S HAT only (no USB mic): still detected cleanly as fallback.
+mkfixture onboard_only <<'EOF'
+**** List of CAPTURE Hardware Devices ****
+card 0: sndrpigooglevoi [snd_rpi_googlevoicehat_soundcar], device 0: Google voiceHAT SoundCard HiFi voicehat-hifi-0 []
+  Subdevices: 1/1
+EOF
+
 # ── Runner ──────────────────────────────────────────────────────────────────
 
 # run_detect <lib-dir> <fixture> -> prints the device string the installer
@@ -123,8 +149,11 @@ expect pi_after       "plughw:CARD=PRO,DEV=0"      "Pi 4 after reboot (card 3)"
 expect dup_ids        "plughw:1,0"                 "two identical mics: index fallback"
 expect odd_id         "plughw:1,0"                 "unportable id: index fallback"
 expect no_cards       ""                           "no capture hardware"
-expect dev_nonzero    "plughw:CARD=Scarlett,DEV=2" "non-zero device index preserved"
-expect multi_distinct "plughw:CARD=PRO,DEV=0"      "two distinct mics: first, by id"
+expect dev_nonzero       "plughw:CARD=Scarlett,DEV=2"         "non-zero device index preserved"
+expect multi_distinct    "plughw:CARD=PRO,DEV=0"              "two distinct mics: first, by id"
+expect onboard_plus_usb  "plughw:CARD=Device,DEV=0"           "USB mic beats onboard PCH card 0"
+expect loopback_plus_usb "plughw:CARD=UMC202HD,DEV=0"         "USB mic beats ALSA Loopback card 0"
+expect onboard_only      "plughw:CARD=sndrpigooglevoi,DEV=0"  "I2S HAT / onboard-only fallback works"
 
 echo "=== the property that matters: stable across re-enumeration ==="
 before="$(run_detect "${REPO_ROOT}/installer/lib" pi_before)"
