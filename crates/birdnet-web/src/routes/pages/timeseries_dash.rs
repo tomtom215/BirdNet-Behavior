@@ -341,16 +341,40 @@ fn render_trend_table(
         return r#"<p class="tsd-muted">No trend data yet.</p>"#.to_string();
     }
     // The last thirty complete days are the chart; the thirty before them are its ghost.
-    let shown: Vec<_> = rows.iter().rev().take(30).rev().collect();
-    let before: Vec<_> = rows.iter().rev().skip(30).take(30).rev().collect();
-    let point = |r: &&birdnet_timeseries::types::results::TrendRow| super::viz::TrendPoint {
+    let shown_start = rows.len().saturating_sub(30);
+    let before_start = shown_start.saturating_sub(30);
+    let shown = &rows[shown_start..];
+    let before = &rows[before_start..shown_start];
+    let point = |r: &birdnet_timeseries::types::results::TrendRow| super::viz::TrendPoint {
         date: r.date.clone(),
         value: r.daily_detections as f64,
         smooth: r.moving_avg_detections,
     };
     let pts: Vec<_> = shown.iter().map(point).collect();
     let prior: Vec<_> = before.iter().map(point).collect();
-    let listened_shown = listened.map(|l| l[l.len().saturating_sub(pts.len())..].to_vec());
+    let any_row_unlistened = rows.iter().any(|r| !r.listened);
+    let effective_listened: Option<Vec<bool>> =
+        (listened.is_some() || any_row_unlistened).then(|| {
+            let len = rows.len();
+            rows.iter()
+                .enumerate()
+                .map(|(i, r)| {
+                    let ledger_ok = match listened {
+                        Some(l) if l.len() == len => l[i],
+                        Some(l) => i
+                            .checked_sub(len.saturating_sub(l.len()))
+                            .and_then(|k| l.get(k).copied())
+                            .unwrap_or(true),
+                        None => true,
+                    };
+                    r.listened && ledger_ok
+                })
+                .collect()
+        });
+    let listened_shown = effective_listened.as_deref().map(|l| &l[shown_start..]);
+    let listened_prior = effective_listened
+        .as_deref()
+        .map(|l| &l[before_start..shown_start]);
     let mut html = super::viz::trend_chart(
         &pts,
         &super::viz::TrendOpts {
@@ -359,7 +383,8 @@ fn render_trend_table(
             smooth_name: "7-day average",
             bars: true,
             prior: &prior,
-            listened: listened_shown.as_deref(),
+            listened: listened_shown,
+            prior_listened: listened_prior,
         },
     );
     html.push_str(TABLE_OPEN);
@@ -431,14 +456,16 @@ fn render_diversity_table(
             .collect::<Vec<bool>>()
     });
     let split = filled.len().saturating_sub(30);
+    let prior_start = split.saturating_sub(30);
     let point = |d: &(String, f64)| super::viz::TrendPoint {
         date: d.0.clone(),
         value: d.1,
         smooth: None,
     };
     let pts: Vec<_> = filled[split..].iter().map(point).collect();
-    let prior: Vec<_> = filled[..split].iter().map(point).collect();
-    let listened_shown = listened.map(|l| l[split..].to_vec());
+    let prior: Vec<_> = filled[prior_start..split].iter().map(point).collect();
+    let listened_shown = listened.as_deref().map(|l| &l[split..]);
+    let listened_prior = listened.as_deref().map(|l| &l[prior_start..split]);
     let shown: Vec<_> = rows.iter().rev().take(30).rev().collect();
     let mut html = super::viz::trend_chart(
         &pts,
@@ -448,7 +475,8 @@ fn render_diversity_table(
             smooth_name: "",
             bars: false,
             prior: &prior,
-            listened: listened_shown.as_deref(),
+            listened: listened_shown,
+            prior_listened: listened_prior,
         },
     );
     html.push_str(TABLE_OPEN);
@@ -732,6 +760,48 @@ mod tests {
     fn a_partial_day_anomaly_is_labelled() {
         let html = super::render_anomaly_table(&[anomaly("2026-05-04", "high", Some(14.0))]);
         assert!(html.contains("partial day, 14 h recorded"), "{html}");
+    }
+
+    /// Prior-period offline days in `render_trend_table` are excluded from the
+    /// baseline quantiles and split the ghost line rather than producing a
+    /// false "busier" claim.
+    #[test]
+    fn trend_table_excludes_prior_offline_days_from_baseline() {
+        let mut rows = Vec::new();
+        let mut listened = Vec::new();
+        // 30 prior days (10 offline zeros + 20 listened around 20 detections)
+        // followed by 30 current listened days around 20 detections.
+        for day in 0..60_i32 {
+            let (y, m, d) =
+                crate::routes::pages::viz::kit::shift_date("2026-08-01", i64::from(day))
+                    .expect("date");
+            let is_prior_offline = (10..20).contains(&day);
+            let count = if is_prior_offline { 0 } else { 18 + (day % 5) };
+            rows.push(birdnet_timeseries::types::results::TrendRow {
+                date: format!("{y:04}-{m:02}-{d:02}"),
+                daily_detections: i64::from(count),
+                species_richness: if is_prior_offline { 0 } else { 5 },
+                moving_avg_detections: (!is_prior_offline).then_some(f64::from(count)),
+                moving_avg_species: (!is_prior_offline).then_some(5.0),
+                effort_hours: Some(if is_prior_offline { 0.0 } else { 24.0 }),
+                listened: !is_prior_offline,
+                partial_effort: false,
+            });
+            listened.push(!is_prior_offline);
+        }
+        // Works both with an explicit ledger slice and from `TrendRow::listened` alone.
+        for ledger in [Some(listened.as_slice()), None] {
+            let html = super::render_trend_table(&rows, ledger);
+            assert!(
+                html.contains("Steady compared with the prior 20 listened days"),
+                "prior offline zeros must not bias baseline or sample count: {html}"
+            );
+            assert_eq!(
+                html.matches(r#"class="ck-ghost""#).count(),
+                2,
+                "ghost line breaks across offline prior gap: {html}"
+            );
+        }
     }
 }
 

@@ -109,6 +109,7 @@ export const ROUTES = [
   ['species', '/species'],
   ['species-lifelist', '/species?view=lifelist'],
   ['species-photos', '/species?view=photos'],
+  ['species-wildlife', '/species?view=wildlife'],
   // The range-filter lookup (P-3): its landing state, an answer for a bird the
   // fixture's range filter holds back, one for a name nothing matches, and the
   // species page that links to it. The fixture answers from a table
@@ -148,6 +149,7 @@ export const ROUTES = [
   ['onboarding', '/onboarding'],
   ['detection-detail', DETECTION_DETAIL],
   ['species-detail', SPECIES_DETAIL],
+  ['species-detail-wildlife', `/species/detail?name=${enc('Gray Treefrog')}`],
   ['species-detail-unheard', `/species/detail?name=${enc('European Robin')}`],
   ['detection-reviews', '/detection-reviews'],
   ['notifications', '/notifications'],

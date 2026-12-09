@@ -1444,6 +1444,7 @@ mod tests {
             class: None,
             species_code: None,
             order: None,
+            inat_id: None,
         };
         assert!(matches_species("Eurasian Blackbird", &label));
         assert!(matches_species("turdus merula", &label));

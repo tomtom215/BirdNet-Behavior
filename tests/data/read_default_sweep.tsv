@@ -136,6 +136,7 @@ decoration	crates/birdnet-web/src/routes/pages/search.rs	search_page	unwrap_or_d
 decoration	crates/birdnet-web/src/routes/pages/search.rs	search_page	unwrap_or_default	tokio::task::spawn_blocking({ let state = state.clone(); move || { state .with_read_db(birdnet_db::sqlite::kno
 decoration	crates/birdnet-web/src/routes/pages/species_pages.rs	list_view	unwrap_or_default	birdnet_db::sqlite::species_sparklines(conn, 14).unwrap_or_default()
 decoration	crates/birdnet-web/src/routes/pages/species_pages.rs	photos_view	unwrap_or_default	birdnet_db::sqlite::species_sparklines(conn, 14).unwrap_or_default()
+decoration	crates/birdnet-web/src/routes/pages/species_pages.rs	wildlife_view	unwrap_or_default	birdnet_db::sqlite::species_sparklines(conn, 14).unwrap_or_default()
 decoration	crates/birdnet-web/src/routes/pages/species_pages.rs	species_info_partial	unwrap_or_default	conn.query_row( "SELECT Sci_Name FROM detections WHERE Com_Name = ?1 LIMIT 1", [&com_name], |row| row.get::<_,
 decoration	crates/birdnet-web/src/routes/pages/species_pages.rs	species_info_partial	unwrap_or_default	tokio::task::spawn_blocking(move || { state_clone.with_read_db(|conn| { conn.query_row( "SELECT Sci_Name FROM 
 task-panic	crates/birdnet-web/src/routes/pages/species_pages.rs	species_page	unwrap_or_default	tokio::task::spawn_blocking(move || match view { "photos" => photos_view(&st, filter, s2.as_deref(), t2.as_ref

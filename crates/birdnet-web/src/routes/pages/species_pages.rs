@@ -134,12 +134,13 @@ pub fn router() -> Router<AppState> {
         .route("/pages/species-status", get(species_status_partial))
 }
 
-/// The Species home (`/species?view=list|photos|lifelist`).
+/// The Species home (`/species?view=list|photos|lifelist|wildlife`).
 ///
-/// Folds the three pre-spine destinations — `/species` (List), `/gallery`
-/// (Photos) and `/life-list` (Life list) — into one home with a view switcher,
-/// filter chips and search. `/gallery` and `/life-list` permanently redirect
-/// here (see [`crate::routes::redirects`]).
+/// Folds the four species surfaces — `/species` (List), `/gallery` (Photos),
+/// `/life-list` (Life list), and `/wildlife` (Other wildlife beyond birds) —
+/// into one home with a view switcher, filter chips and search. `/gallery`,
+/// `/life-list`, and `/wildlife` permanently redirect here (see
+/// [`crate::routes::redirects`]).
 async fn species_page(
     State(state): State<AppState>,
     Query(params): Query<HomeParams>,
@@ -148,10 +149,11 @@ async fn species_page(
     let view = match params.view.as_deref() {
         Some("photos") => "photos",
         Some("lifelist") => "lifelist",
+        Some("wildlife") => "wildlife",
         _ => "list",
     };
-    // The Life list answers a different question (every species ever), so the
-    // List/Photos filter chips don't apply there.
+    // The Life list and Other wildlife views answer their own questions, so the
+    // List/Photos "This week" filter chip does not apply there.
     let filter = if params.filter.as_deref() == Some("week") {
         "week"
     } else {
@@ -164,9 +166,9 @@ async fn species_page(
         .filter(|s| !s.is_empty())
         .map(str::to_string);
 
-    // The Life list counts every species ever, so a taxonomy filter there
-    // would silently change what "life list" means.
-    let taxon = (view != "lifelist")
+    // The Life list counts every species ever; Wildlife groups non-bird taxa
+    // by class itself.
+    let taxon = (!matches!(view, "lifelist" | "wildlife"))
         .then(|| TaxonFilter::from_params(&params))
         .flatten();
 
@@ -176,32 +178,105 @@ async fn species_page(
     let body = tokio::task::spawn_blocking(move || match view {
         "photos" => photos_view(&st, filter, s2.as_deref(), t2.as_ref()),
         "lifelist" => lifelist_view(&st),
+        "wildlife" => wildlife_view(&st),
         _ => list_view(&st, filter, s2.as_deref(), t2.as_ref()),
     })
     .await
     .unwrap_or_default();
 
-    let head = super::frame::page_head(&super::frame::Head {
-        eyebrow: "Species",
-        help: &super::help::help_link(super::help::Topic::Species),
-        title: "Who you've <em>heard</em>",
-        lead: "Every bird your station has identified.",
-        lede: "Browse the list, the photos, or your growing life list.",
-        aside: r#"<a class="bnb-btn" href="/species/occurrence">Why isn't a bird heard here?</a>"#,
-    });
+    let head = if view == "wildlife" {
+        super::frame::page_head(&super::frame::Head {
+            eyebrow: "Species",
+            help: &super::help::help_link(super::help::Topic::Species),
+            title: "Beyond <em>birds</em>",
+            lead: "Amphibians, insects, mammals, and other vocal wildlife your station has heard.",
+            lede: "Grouped by taxonomic class with photographs, scientific names, and iNaturalist and GBIF references — kept distinct from your bird counts.",
+            aside: r#"<a class="bnb-btn" href="/species?view=list">All species</a>"#,
+        })
+    } else {
+        super::frame::page_head(&super::frame::Head {
+            eyebrow: "Species",
+            help: &super::help::help_link(super::help::Topic::Species),
+            title: "Who you've <em>heard</em>",
+            lead: "Every species your station has identified.",
+            lede: "Browse the list, photos, your growing life list, or other vocal wildlife beyond birds.",
+            aside: r#"<a class="bnb-btn" href="/species/occurrence">Why isn't a bird heard here?</a>"#,
+        })
+    };
     let content = format!(
         "{head}{controls}{body}",
         controls = controls(view, filter, search.as_deref(), taxon.as_ref())
     );
-    super::render_page_for_request("Species", &content, "species", &headers)
+    let page_title = if view == "wildlife" {
+        "Wildlife"
+    } else {
+        "Species"
+    };
+    super::render_page_for_request(page_title, &content, "species", &headers)
 }
 
-/// The three Species views, in switcher order: `(key, glyph + label)`.
+/// The four Species views, in switcher order: `(key, glyph + label)`.
 const VIEWS: &[(&str, &str)] = &[
     ("list", "▤ List"),
     ("photos", "▦ Photos"),
     ("lifelist", "✦ Life list"),
+    ("wildlife", "❖ Wildlife"),
 ];
+
+/// Plain-English plural label, singular badge, and ecological summary for a
+/// biological taxonomic class reported by the classifier CSV (`Aves`,
+/// `Amphibia`, `Insecta`, `Mammalia`, `Reptilia`, …). Never invents classes the
+/// station has not detected.
+fn class_display(raw: &str) -> (&str, &str, &'static str) {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "aves" => (
+            "Birds",
+            "Bird",
+            "Songbirds, raptors, waterfowl, and other avian species.",
+        ),
+        "amphibia" => (
+            "Amphibians",
+            "Amphibian",
+            "Frogs, toads, and treefrogs detected by their breeding and nocturnal calls.",
+        ),
+        "insecta" => (
+            "Insects",
+            "Insect",
+            "Cicadas, crickets, katydids, and grasshoppers identified by acoustic stridulation.",
+        ),
+        "mammalia" => (
+            "Mammals",
+            "Mammal",
+            "Bats, squirrels, canids, deer, and other vocal mammals.",
+        ),
+        "reptilia" => (
+            "Reptiles",
+            "Reptile",
+            "Vocal reptiles identified by the active classifier.",
+        ),
+        _ => (
+            raw.trim(),
+            raw.trim(),
+            "Other vocal wildlife reported by the active classifier.",
+        ),
+    }
+}
+
+/// Whether `scientific_name` is a non-bird biological animal according to the
+/// loaded classifier taxonomy (e.g. `Amphibia`, `Insecta`, `Mammalia`,
+/// `Reptilia`), excluding `Aves` and non-animal sound groups (`Anthropogenic`,
+/// `Geophony`, `Music`). Stations with no taxonomy metadata treat detections
+/// as birds rather than guessing.
+fn non_bird_class<'a>(state: &'a AppState, scientific_name: &str) -> Option<&'a str> {
+    let class = state.taxon(scientific_name)?.class.as_deref()?.trim();
+    if class.is_empty()
+        || class.eq_ignore_ascii_case("Aves")
+        || birdnet_core::detection::sound_class::is_non_animal_taxon_group(Some(class))
+    {
+        return None;
+    }
+    Some(class)
+}
 
 /// The List/Photos filter chips. Per-species "rare"/"migratory" metadata has no
 /// honest source today (the station records detections, not range/status), so
@@ -222,16 +297,20 @@ fn controls(view: &str, filter: &str, search: Option<&str>, taxon: Option<&Taxon
         } else {
             ""
         };
+        let tail = if matches!(*key, "lifelist" | "wildlife") {
+            String::new()
+        } else {
+            taxon.map_or_default(TaxonFilter::query_tail)
+        };
         let _ = write!(
             seg,
             r#"<a class="sp-seg-link{active}" href="/species?view={key}{tail}"{cur}>{label}</a>"#,
-            tail = taxon.map_or_default(TaxonFilter::query_tail),
         );
     }
     seg.push_str("</div>");
 
     // The filter chips and search only make sense on the List/Photos grids.
-    let (chips, search_form) = if view == "lifelist" {
+    let (chips, search_form) = if matches!(view, "lifelist" | "wildlife") {
         (String::new(), String::new())
     } else {
         let mut c = String::from(r#"<div class="sp-chips">"#);
@@ -264,6 +343,74 @@ fn controls(view: &str, filter: &str, search: Option<&str>, taxon: Option<&Taxon
 
 /// How many order chips to offer before the row stops being browsable.
 const MAX_ORDER_CHIPS: usize = 12;
+
+/// Plain-English taxonomic class chips (`All wildlife`, `Birds`, `Amphibians`,
+/// `Insects`, `Mammals`, …) built strictly from the biological classes this
+/// station has actually detected.
+///
+/// BirdNET+ V3.0.1 ships a `taxon_group` column (`Aves`, `Amphibia`, `Insecta`,
+/// `Mammalia`, `Reptilia`, …) with no `order` column, so class chips are the
+/// primary way to separate birds from other vocal wildlife on V3.0.1 stations.
+/// Empty when fewer than two biological classes are present (zero furniture on
+/// bird-only stations).
+fn class_chips(
+    state: &AppState,
+    species: &[birdnet_db::sqlite::SpeciesCount],
+    view: &str,
+    filter: &str,
+    search: Option<&str>,
+    active: Option<&TaxonFilter>,
+) -> String {
+    let mut counts: BTreeMap<&str, usize> = BTreeMap::new();
+    for s in species {
+        if let Some(class) = state
+            .taxon(&s.sci_name)
+            .and_then(|t| t.class.as_deref())
+            .map(str::trim)
+            .filter(|c| {
+                !c.is_empty()
+                    && !birdnet_core::detection::sound_class::is_non_animal_taxon_group(Some(c))
+            })
+        {
+            *counts.entry(class).or_default() += 1;
+        }
+    }
+    if counts.len() < 2 {
+        return String::new();
+    }
+    // Birds first when present, then other classes by species count descending, then name.
+    let mut ranked: Vec<(&str, usize)> = counts.into_iter().collect();
+    ranked.sort_by(|a, b| {
+        let a_bird = a.0.eq_ignore_ascii_case("Aves");
+        let b_bird = b.0.eq_ignore_ascii_case("Aves");
+        b_bird
+            .cmp(&a_bird)
+            .then_with(|| b.1.cmp(&a.1))
+            .then_with(|| a.0.cmp(b.0))
+    });
+
+    let keep = search.map_or_else(String::new, |q| format!("&amp;q={}", simple_url_encode(q)));
+    let base = format!("/species?view={view}&amp;filter={filter}{keep}");
+    let showing_all = active.is_none_or(|t| t.rank != Rank::Class);
+    let mut out = format!(
+        r#"<div class="sp-chips sp-class-chips" role="group" aria-label="Animal group"><a class="sp-chip{a}" href="{base}">All wildlife</a>"#,
+        a = if showing_all { " active" } else { "" },
+    );
+    for (class, n) in ranked {
+        let on =
+            active.is_some_and(|t| t.rank == Rank::Class && t.value.eq_ignore_ascii_case(class));
+        let (plural, _, _) = class_display(class);
+        let _ = write!(
+            out,
+            r#"<a class="sp-chip{a}" href="{base}&amp;rank=class&amp;taxon={enc}">{label} <span class="bnb-meta">{n}</span></a>"#,
+            a = if on { " active" } else { "" },
+            enc = simple_url_encode(class),
+            label = escape_html(plural),
+        );
+    }
+    out.push_str("</div>");
+    out
+}
 
 /// One chip per taxonomic order among the species on this page (`G-15`).
 ///
@@ -364,7 +511,9 @@ fn list_view(
     }
     // Built before the filter narrows the list, so choosing a chip does not
     // make the other chips disappear.
-    let chips = order_chips(state, &species, "list", filter, search, taxon);
+    let c_chips = class_chips(state, &species, "list", filter, search, taxon);
+    let o_chips = order_chips(state, &species, "list", filter, search, taxon);
+    let chips = format!("{c_chips}{o_chips}");
     if let Some(t) = taxon {
         species.retain(|s| t.admits(state, &s.sci_name));
     }
@@ -378,9 +527,16 @@ fn list_view(
             .map_or_default(|d| sparkline(d, 84.0, 22.0, Some(&color)));
         let enc = simple_url_encode(&s.com_name);
         let shown = state.names().name(&s.sci_name, &s.com_name);
+        let tag = non_bird_class(state, &s.sci_name).map_or_else(String::new, |cls| {
+            let (_, singular, _) = class_display(cls);
+            format!(
+                r#"<span class="sp-taxon-tag">{}</span>"#,
+                escape_html(singular)
+            )
+        });
         let _ = write!(
             rows,
-            r#"<tr><td class="sp-rank">{rank}</td><td><a class="sp-cell" href="/species/detail?name={enc}"><span class="sp-cell-av">{av}</span><span class="sp-cell-tx"><span class="sp-nm">{name}</span><span class="sp-sci">{sci}</span></span></a></td><td>{spark}</td><td class="sp-num">{count}</td><td>{conf}</td></tr>"#,
+            r#"<tr><td class="sp-rank">{rank}</td><td><a class="sp-cell" href="/species/detail?name={enc}"><span class="sp-cell-av">{av}</span><span class="sp-cell-tx"><span class="sp-nm-line"><span class="sp-nm">{name}</span>{tag}</span><span class="sp-sci">{sci}</span></span></a></td><td>{spark}</td><td class="sp-num">{count}</td><td>{conf}</td></tr>"#,
             rank = i + 1,
             av = avatar(&s.com_name, shown, &s.sci_name, ""),
             name = escape_html(shown),
@@ -433,7 +589,9 @@ fn photos_view(
     if filter == "week" {
         species.retain(|s| active_this_week(sparks.get(&s.com_name)));
     }
-    let chips = order_chips(state, &species, "photos", filter, search, taxon);
+    let c_chips = class_chips(state, &species, "photos", filter, search, taxon);
+    let o_chips = order_chips(state, &species, "photos", filter, search, taxon);
+    let chips = format!("{c_chips}{o_chips}");
     if let Some(t) = taxon {
         species.retain(|s| t.admits(state, &s.sci_name));
     }
@@ -445,9 +603,16 @@ fn photos_view(
         let enc = simple_url_encode(&s.com_name);
         let enc_sci = simple_url_encode(&s.sci_name);
         let shown = state.names().name(&s.sci_name, &s.com_name);
+        let tag = non_bird_class(state, &s.sci_name).map_or_else(String::new, |cls| {
+            let (_, singular, _) = class_display(cls);
+            format!(
+                r#"<span class="sp-taxon-tag">{}</span>"#,
+                escape_html(singular)
+            )
+        });
         let _ = write!(
             cards,
-            r#"<a class="sp-photo-card" href="/species/detail?name={enc}"><div class="bnb-card"><div class="bnb-photo sp-photo"><div class="ga-thumb-bg" data-style="background:color-mix(in oklab, {color} 15%, var(--surface))"><span class="display ga-code" data-style="--sp:{color}">{code}</span></div><img src="/api/v2/species/image/{enc_sci}/file" alt="{name}" loading="lazy" class="ga-img" data-hide-on-error></div><div class="sp-photo-meta"><div class="nm">{name}</div><div class="sub">{count} detections</div></div></div></a>"#,
+            r#"<a class="sp-photo-card" href="/species/detail?name={enc}"><div class="bnb-card"><div class="bnb-photo sp-photo"><div class="ga-thumb-bg" data-style="background:color-mix(in oklab, {color} 15%, var(--surface))"><span class="display ga-code" data-style="--sp:{color}">{code}</span></div><img src="/api/v2/species/image/{enc_sci}/file" alt="{name}" loading="lazy" class="ga-img" data-hide-on-error></div><div class="sp-photo-meta"><div class="nm"><span>{name}</span>{tag}</div><div class="sub">{count} detections</div></div></div></a>"#,
             name = escape_html(shown),
             count = super::group_thousands(s.count),
         );
@@ -524,6 +689,68 @@ fn lifelist_view(state: &AppState) -> String {
         }
     };
     let (new_count, named, firsts) = firsts;
+    // Separate birds from non-bird wildlife (and non-animal sound classes) when
+    // multi-taxon labels are active so a birder's bird life list is never
+    // silently inflated by frogs, insects, mammals, or anthropogenic sounds,
+    // while researchers see the complete biodiversity inventory.
+    let mut non_bird_by_class: BTreeMap<&str, usize> = BTreeMap::new();
+    let mut non_bird_total = 0usize;
+    let mut non_animal_total = 0usize;
+    for f in &firsts {
+        if let Some(cls) = non_bird_class(state, &f.sci) {
+            *non_bird_by_class.entry(cls).or_default() += 1;
+            non_bird_total += 1;
+        } else if state
+            .taxon(&f.sci)
+            .and_then(|t| t.class.as_deref())
+            .is_some_and(|c| {
+                birdnet_core::detection::sound_class::is_non_animal_taxon_group(Some(c))
+            })
+        {
+            non_animal_total += 1;
+        }
+    }
+    let split_line = if non_bird_total > 0 || non_animal_total > 0 {
+        let non_avian = i64::try_from(non_bird_total + non_animal_total).unwrap_or(i64::MAX);
+        let bird_total = species_total.saturating_sub(non_avian);
+        let bird_word = if bird_total == 1 { "bird" } else { "birds" };
+        let mut segments = vec![format!("<b>{bird_total}</b> {bird_word}")];
+        if non_bird_total > 0 {
+            let mut breakdown: Vec<(&str, usize)> = non_bird_by_class.into_iter().collect();
+            breakdown.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(b.0)));
+            let groups: Vec<String> = breakdown
+                .into_iter()
+                .map(|(cls, n)| {
+                    let (plural, singular, _) = class_display(cls);
+                    let label = if n == 1 {
+                        singular.to_ascii_lowercase()
+                    } else {
+                        plural.to_ascii_lowercase()
+                    };
+                    format!("{n} {}", escape_html(&label))
+                })
+                .collect();
+            segments.push(format!(
+                "<b>{non_bird_total}</b> other wildlife ({})",
+                groups.join(", "),
+            ));
+            segments.push(r#"<a href="/species?view=wildlife">Explore wildlife →</a>"#.to_string());
+        }
+        if non_animal_total > 0 {
+            let label = if non_animal_total == 1 {
+                "other sound"
+            } else {
+                "other sounds"
+            };
+            segments.push(format!("<b>{non_animal_total}</b> {label}"));
+        }
+        format!(
+            r#"<p class="bnb-meta sp-life-split">{}</p>"#,
+            segments.join(" · "),
+        )
+    } else {
+        String::new()
+    };
     let timeline =
         super::life_timeline::timeline_card(&super::today_date_string(), &firsts, state.names());
 
@@ -532,9 +759,16 @@ fn lifelist_view(state: &AppState) -> String {
     for (com, sci, date) in &named {
         let enc = simple_url_encode(com);
         let shown = state.names().name(sci, com);
+        let tag = non_bird_class(state, sci).map_or_else(String::new, |cls| {
+            let (_, singular, _) = class_display(cls);
+            format!(
+                r#"<span class="sp-taxon-tag">{}</span>"#,
+                escape_html(singular)
+            )
+        });
         let _ = write!(
             firsts_html,
-            r#"<a class="sp-first-row" href="/species/detail?name={enc}">{av}<div class="sp-cell-tx"><div class="sp-nm">{name}</div><div class="sp-sci">{sci}</div></div><span class="when">{date}</span></a>"#,
+            r#"<a class="sp-first-row" href="/species/detail?name={enc}">{av}<div class="sp-cell-tx"><div class="sp-nm-line"><span class="sp-nm">{name}</span>{tag}</div><div class="sp-sci">{sci}</div></div><span class="when">{date}</span></a>"#,
             av = avatar(com, shown, sci, ""),
             name = escape_html(shown),
             sci = escape_html(sci),
@@ -550,7 +784,8 @@ fn lifelist_view(state: &AppState) -> String {
       <div><div class="v">{active_days}</div><div class="l">active days</div></div>
       <div><div class="v">{new_count}</div><div class="l">new this year</div></div>
     </div>
-    <p class="bnb-meta sp-life-lede">Every species your station has ever heard — {det} detections in all. The curve climbs fast at first, then each new bird gets rarer, and more exciting.</p>
+    {split_line}
+    <p class="bnb-meta sp-life-lede">Every species your station has ever heard — {det} detections in all. The curve climbs fast at first, then each new visitor gets rarer, and more exciting.</p>
   </div>
   <div class="bnb-card pad"><div class="bnb-eyebrow">Your growing list</div><div class="sd-viz">{curve}</div></div>
 </div>
@@ -558,6 +793,119 @@ fn lifelist_view(state: &AppState) -> String {
 <div class="bnb-card pad"><div class="section-header"><div><div class="bnb-eyebrow">Most recent</div><h2 class="sh-h">New to the list</h2></div></div><div class="sp-firsts">{firsts_html}</div></div>"#,
         det = super::group_thousands(det_total),
     )
+}
+
+/// The **Wildlife** view (`/species?view=wildlife` and `/wildlife`): dedicated
+/// biodiversity gallery for every non-bird animal the classifier has heard
+/// (amphibians, insects, mammals, reptiles — strictly data-driven from actual
+/// detections, never pre-populating undetected categories).
+fn wildlife_view(state: &AppState) -> String {
+    let loaded = state.with_read_db(|conn| {
+        let species = birdnet_db::sqlite::top_species(conn, 10_000)?;
+        let sparks = birdnet_db::sqlite::species_sparklines(conn, 14).unwrap_or_default();
+        let floor = super::confidence::station_floor(conn);
+        Ok::<_, birdnet_db::sqlite::DbError>((species, sparks, floor))
+    });
+    let (species, sparks, floor) = match loaded {
+        Ok(v) => v,
+        Err(e) => {
+            tracing::warn!(error = %e, "wildlife view: query failed");
+            return super::error_states::could_not_load("your wildlife detections");
+        }
+    };
+
+    let mut by_class: BTreeMap<&str, Vec<&birdnet_db::sqlite::SpeciesCount>> = BTreeMap::new();
+    let mut total_species = 0usize;
+    let mut total_detections = 0_i64;
+    for s in &species {
+        if let Some(cls) = non_bird_class(state, &s.sci_name) {
+            by_class.entry(cls).or_default().push(s);
+            total_species += 1;
+            total_detections += s.count;
+        }
+    }
+
+    if total_species == 0 {
+        return r#"<div class="bnb-card pad sp-wl-empty">
+  <div class="bnb-eyebrow">Beyond birds</div>
+  <h2 class="sh-h">No non-bird wildlife heard yet</h2>
+  <p class="bnb-meta">When BirdNET+ V3.0.1 is running without non-bird classes excluded, frogs, treefrogs, cicadas, crickets, bats, squirrels, and other vocal animals appear here — grouped by class with photographs, scientific names, and iNaturalist and GBIF references.</p>
+  <p class="bnb-meta"><a href="/station/capture#species">Check species filter settings</a> · <a href="/species?view=list">Back to all species</a></p>
+</div>"#.to_string();
+    }
+
+    let slots = super::viz::kit::station_slots_or_neutral(state, "wildlife view");
+    let mut groups: Vec<(&str, Vec<&birdnet_db::sqlite::SpeciesCount>)> =
+        by_class.into_iter().collect();
+    groups.sort_by(|a, b| b.1.len().cmp(&a.1.len()).then_with(|| a.0.cmp(b.0)));
+
+    // Biodiversity summary strip: totals plus one counter per actually detected
+    // non-bird class.
+    let det_label = if total_detections == 1 {
+        "detection"
+    } else {
+        "detections"
+    };
+    let mut stat_tiles = format!(
+        r#"<div><div class="v moss">{total_species}</div><div class="l">wildlife species</div></div>
+<div><div class="v">{dets}</div><div class="l">{det_label}</div></div>"#,
+        dets = super::group_thousands(total_detections),
+    );
+    for (cls, members) in &groups {
+        let (plural, singular, _) = class_display(cls);
+        let label = if members.len() == 1 {
+            singular.to_ascii_lowercase()
+        } else {
+            plural.to_ascii_lowercase()
+        };
+        let _ = write!(
+            stat_tiles,
+            r#"<div><div class="v">{n}</div><div class="l">{label}</div></div>"#,
+            n = members.len(),
+            label = escape_html(&label),
+        );
+    }
+
+    let mut sections = String::new();
+    for (cls, members) in &groups {
+        let (plural, _, blurb) = class_display(cls);
+        let group_dets: i64 = members.iter().map(|s| s.count).sum();
+        let mut cards = String::new();
+        for s in members {
+            let color = slots.colour(&s.com_name);
+            let fallback_color = species_color(&s.com_name);
+            let code = species_code(&s.com_name);
+            let enc = simple_url_encode(&s.com_name);
+            let enc_sci = simple_url_encode(&s.sci_name);
+            let shown = state.names().name(&s.sci_name, &s.com_name);
+            let spark = sparks
+                .get(&s.com_name)
+                .map_or_default(|d| sparkline(d, 72.0, 20.0, Some(&color)));
+            let pill = conf_pill(s.avg_confidence * 100.0, floor);
+            let _ = write!(
+                cards,
+                r#"<a class="sp-photo-card" href="/species/detail?name={enc}"><div class="bnb-card"><div class="bnb-photo sp-photo"><div class="ga-thumb-bg" data-style="background:color-mix(in oklab, {fallback_color} 15%, var(--surface))"><span class="display ga-code" data-style="--sp:{fallback_color}">{code}</span></div><img src="/api/v2/species/image/{enc_sci}/file" alt="{name}" loading="lazy" class="ga-img" data-hide-on-error></div><div class="sp-photo-meta"><div class="nm">{name}</div><div class="sp-sci">{sci}</div><div class="sp-wl-card-foot"><span class="sub">{count} heard</span>{pill}{spark}</div></div></div></a>"#,
+                name = escape_html(shown),
+                sci = escape_html(&s.sci_name),
+                count = super::group_thousands(s.count),
+            );
+        }
+        let group_det_word = if group_dets == 1 {
+            "detection"
+        } else {
+            "detections"
+        };
+        let _ = write!(
+            sections,
+            r#"<section class="sp-wl-section"><div class="sp-wl-head"><div><h2 class="sh-h">{plural} <span class="sp-sci">{raw}</span></h2><p class="bnb-meta">{blurb}</p></div><div class="bnb-meta mono">{n} species · {dets} {group_det_word}</div></div><div class="sp-grid">{cards}</div></section>"#,
+            plural = escape_html(plural),
+            raw = escape_html(cls),
+            n = members.len(),
+            dets = super::group_thousands(group_dets),
+        );
+    }
+
+    format!(r#"<div class="sp-life-stat sp-wl-stats">{stat_tiles}</div>{sections}"#)
 }
 
 /// Whether a species' 14-day sparkline shows any activity in the last 7 days.
@@ -1089,7 +1437,7 @@ async fn species_info_partial(
         // is the thing that is missing.
         let why = if state.image_cache().is_some() {
             "A photo and a short description appear here once the station has fetched \
-             them from Wikipedia, which needs an internet connection."
+             them from Wikipedia or iNaturalist, which needs an internet connection."
         } else {
             "Photos and descriptions are switched off on this station. For whoever set it \
              up: start it with <code>--image-cache-dir</code> to turn them on."
@@ -1105,32 +1453,77 @@ async fn species_info_partial(
     // (`G-15`). Only what the label file states, and only when it states it.
     html.push_str(&taxonomy_line(&state, &sci_name));
 
-    // Add species info links (eBird/AllAboutBirds) — always shown
+    // External reference links: bird species link to eBird / All About Birds
+    // (plus canonical iNaturalist when `inat_id` is known); non-bird wildlife
+    // links directly to iNaturalist and GBIF rather than showing a false
+    // missing-eBird-code warning or a 404 All About Birds page.
     let info_site = state.info_site();
     if info_site != "none" {
-        let encoded_com = simple_url_encode(&name);
-        match info_site {
-            "allaboutbirds" => {
-                let _ = write!(
-                    html,
-                    r#"<p class="spp-mt"><a href="https://www.allaboutbirds.org/guide/{encoded_com}" target="_blank" rel="noopener" class="spp-link">View on All About Birds</a></p>"#,
-                );
-            }
-            _ => {
-                // Default to eBird.
-                html.push_str(&ebird_link(
-                    state.ebird_species_code(&sci_name),
-                    if sci_name.is_empty() {
-                        &shown
-                    } else {
-                        &sci_name
-                    },
-                ));
-            }
-        }
+        html.push_str(&external_links(&state, info_site, &sci_name, &name, &shown));
     }
 
     (StatusCode::OK, [(header::CONTENT_TYPE, "text/html")], html)
+}
+
+/// External reference links for a species detail card.
+///
+/// For non-bird wildlife (`Amphibia`, `Insecta`, `Mammalia`, `Reptilia`, …),
+/// eBird and All About Birds have no pages; link directly to iNaturalist (using
+/// BirdNET+ V3.0.1's canonical `inat_id` when present) and GBIF instead.
+fn external_links(
+    state: &AppState,
+    info_site: &str,
+    sci_name: &str,
+    com_name: &str,
+    shown: &str,
+) -> String {
+    let taxon = state.taxon(sci_name);
+    if taxon
+        .and_then(|t| t.class.as_deref())
+        .is_some_and(|c| birdnet_core::detection::sound_class::is_non_animal_taxon_group(Some(c)))
+    {
+        return String::new();
+    }
+    let inat_url = taxon
+        .and_then(|t| t.inat_id.as_deref())
+        .filter(|id| {
+            id.bytes().all(|b| b.is_ascii_digit()) && id.parse::<u64>().is_ok_and(|n| n > 0)
+        })
+        .map(|id| format!("https://www.inaturalist.org/taxa/{id}"));
+    let lookup_name = if sci_name.is_empty() { shown } else { sci_name };
+
+    if non_bird_class(state, sci_name).is_some() {
+        let inat = inat_url.unwrap_or_else(|| {
+            format!(
+                "https://www.inaturalist.org/taxa/search?q={}",
+                simple_url_encode(lookup_name)
+            )
+        });
+        let gbif = format!(
+            "https://www.gbif.org/species/search?q={}",
+            simple_url_encode(lookup_name)
+        );
+        return format!(
+            r#"<p class="spp-mt"><a href="{inat}" target="_blank" rel="noopener" class="spp-link">View on iNaturalist</a> · <a href="{gbif}" target="_blank" rel="noopener" class="spp-link">GBIF</a></p>"#,
+        );
+    }
+
+    let mut out = match info_site {
+        "allaboutbirds" => {
+            let encoded_com = simple_url_encode(com_name);
+            format!(
+                r#"<p class="spp-mt"><a href="https://www.allaboutbirds.org/guide/{encoded_com}" target="_blank" rel="noopener" class="spp-link">View on All About Birds</a></p>"#,
+            )
+        }
+        _ => ebird_link(state.ebird_species_code(sci_name), shown),
+    };
+    if let Some(inat) = inat_url {
+        let _ = write!(
+            out,
+            r#"<p class="spp-mt"><a href="{inat}" target="_blank" rel="noopener" class="spp-link">View on iNaturalist</a></p>"#,
+        );
+    }
+    out
 }
 
 /// The taxonomy line of the species panel: class · order · genus, each a link
@@ -1150,11 +1543,20 @@ fn taxonomy_line(state: &AppState, scientific_name: &str) -> String {
     let mut parts: Vec<String> = Vec::new();
     for rank in [Rank::Class, Rank::Order, Rank::Genus] {
         if let Some(value) = rank.of(taxon) {
+            let label = if rank == Rank::Class {
+                let (plural, _, _) = class_display(value);
+                if plural.eq_ignore_ascii_case(value) {
+                    escape_html(value)
+                } else {
+                    format!("{} ({})", escape_html(plural), escape_html(value))
+                }
+            } else {
+                escape_html(value)
+            };
             parts.push(format!(
-                r#"<a href="/species?view=list&amp;filter=all&amp;rank={key}&amp;taxon={enc}" class="spp-link">{name}</a>"#,
+                r#"<a href="/species?view=list&amp;filter=all&amp;rank={key}&amp;taxon={enc}" class="spp-link">{label}</a>"#,
                 key = rank.key(),
                 enc = simple_url_encode(value),
-                name = escape_html(value),
             ));
         }
     }
@@ -1425,6 +1827,7 @@ mod taxonomy_browsing_tests {
             class: Some(class.to_owned()),
             order: Some(order.to_owned()),
             genus: Some(genus.to_owned()),
+            inat_id: None,
         }
     }
 
@@ -1659,5 +2062,250 @@ mod taxonomy_browsing_tests {
         );
         assert_eq!(taxonomy_line(&state, "Corvus corax"), "");
         assert_eq!(taxonomy_line(&state, ""), "");
+    }
+
+    /// Class chips separate birds from non-bird wildlife on V3.0.1 stations
+    /// (even when no `order` column exists) and stay absent on bird-only
+    /// stations.
+    #[test]
+    fn class_chips_group_birds_and_non_bird_wildlife_when_multiple_classes_exist() {
+        let state = state_with_taxonomy();
+        let html = class_chips(&state, &species(), "list", "all", None, None);
+        assert!(html.contains("All wildlife"), "{html}");
+        assert!(
+            html.contains("Birds <span class=\"bnb-meta\">3</span>"),
+            "{html}"
+        );
+        assert!(
+            html.contains("Insects <span class=\"bnb-meta\">1</span>"),
+            "{html}"
+        );
+        assert!(
+            html.find("Birds").unwrap() < html.find("Insects").unwrap(),
+            "Birds come first: {html}"
+        );
+        // Never invent undetected classes like Fish or Amphibians.
+        assert!(
+            !html.contains("Amphibians") && !html.contains("Fish"),
+            "{html}"
+        );
+
+        // Single-class (birds only): no chip row at all.
+        let birds_only: Vec<SpeciesCount> = species()
+            .into_iter()
+            .filter(|s| s.sci_name != "Tettigonia viridissima")
+            .collect();
+        assert_eq!(
+            class_chips(&state, &birds_only, "list", "all", None, None),
+            ""
+        );
+    }
+
+    /// Non-bird wildlife receives canonical iNaturalist and GBIF links rather
+    /// than a broken All About Birds link or a misleading missing-eBird-code
+    /// warning.
+    #[test]
+    fn non_bird_wildlife_links_to_inaturalist_and_gbif_not_ebird() {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        let state = AppState::from_connection(conn, std::path::PathBuf::from(":memory:"))
+            .with_taxonomy([(
+                "Hyla versicolor",
+                Taxon {
+                    class: Some("Amphibia".to_owned()),
+                    order: None,
+                    genus: Some("Hyla".to_owned()),
+                    inat_id: Some("23861".to_owned()),
+                },
+            )]);
+        for site in ["ebird", "allaboutbirds"] {
+            let html = external_links(
+                &state,
+                site,
+                "Hyla versicolor",
+                "Gray Treefrog",
+                "Gray Treefrog",
+            );
+            assert!(
+                html.contains("https://www.inaturalist.org/taxa/23861"),
+                "{site}: must link canonical iNaturalist taxon id: {html}"
+            );
+            assert!(
+                html.contains("https://www.gbif.org/species/search?q=Hyla%20versicolor"),
+                "{site}: must include GBIF researcher link: {html}"
+            );
+            assert!(
+                !html.contains("ebird.org")
+                    && !html.contains("allaboutbirds.org")
+                    && !html.contains("--metadata-labels"),
+                "{site}: non-bird must not show bird-only link or warning: {html}"
+            );
+        }
+    }
+
+    /// Non-animal sound classes (`Anthropogenic`, `Geophony`, `Music`) are
+    /// never classified as wildlife.
+    #[test]
+    fn non_animal_sound_groups_are_not_wildlife() {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        let state = AppState::from_connection(conn, std::path::PathBuf::from(":memory:"))
+            .with_taxonomy([
+                (
+                    "Chainsaw",
+                    Taxon {
+                        class: Some("Anthropogenic".to_owned()),
+                        order: None,
+                        genus: None,
+                        inat_id: None,
+                    },
+                ),
+                (
+                    "Hyla versicolor",
+                    Taxon {
+                        class: Some("Amphibia".to_owned()),
+                        order: None,
+                        genus: Some("Hyla".to_owned()),
+                        inat_id: Some("23861".to_owned()),
+                    },
+                ),
+            ]);
+        assert_eq!(non_bird_class(&state, "Chainsaw"), None);
+        assert_eq!(non_bird_class(&state, "Hyla versicolor"), Some("Amphibia"));
+        // Non-animal sounds receive no bird/wildlife external reference link.
+        assert_eq!(
+            external_links(&state, "ebird", "Chainsaw", "Chainsaw", "Chainsaw"),
+            ""
+        );
+        assert_eq!(
+            external_links(&state, "allaboutbirds", "Chainsaw", "Chainsaw", "Chainsaw"),
+            ""
+        );
+    }
+
+    /// Wildlife view groups actually detected non-bird animals by class with
+    /// photos, scientific names, counts, and confidence pills, omits birds and
+    /// non-animal sound classes, never fabricates undetected groups like Fish,
+    /// and renders an honest empty state on bird-only stations.
+    #[test]
+    fn wildlife_and_lifelist_views_separate_birds_wildlife_and_non_animal_sounds() {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        birdnet_db::migration::migrate(&conn).unwrap();
+        let insert = |com: &str, sci: &str, conf: f64| {
+            conn.execute(
+                "INSERT INTO detections (Date, Time, Sci_Name, Com_Name, Confidence, Lat, Lon, Cutoff, Week, Sens, Overlap, File_Name)
+                 VALUES ('2026-10-08', '21:30:00', ?1, ?2, ?3, 52.0, 5.0, 0.7, 40, 1.0, 0.0, 'clip.wav')",
+                rusqlite::params![sci, com, conf],
+            )
+            .unwrap();
+        };
+        insert("European Robin", "Erithacus rubecula", 0.92);
+
+        let tax = [
+            (
+                "Erithacus rubecula",
+                Taxon {
+                    class: Some("Aves".to_owned()),
+                    order: None,
+                    genus: Some("Erithacus".to_owned()),
+                    inat_id: Some("12863".to_owned()),
+                },
+            ),
+            (
+                "Hyla versicolor",
+                Taxon {
+                    class: Some("Amphibia".to_owned()),
+                    order: None,
+                    genus: Some("Hyla".to_owned()),
+                    inat_id: Some("23861".to_owned()),
+                },
+            ),
+            (
+                "Tettigonia viridissima",
+                Taxon {
+                    class: Some("Insecta".to_owned()),
+                    order: None,
+                    genus: Some("Tettigonia".to_owned()),
+                    inat_id: Some("132606".to_owned()),
+                },
+            ),
+            (
+                "Chainsaw",
+                Taxon {
+                    class: Some("Anthropogenic".to_owned()),
+                    order: None,
+                    genus: None,
+                    inat_id: None,
+                },
+            ),
+        ];
+
+        // Bird-only database: honest empty state on Wildlife view, no split line on Life list.
+        let bird_only_state = AppState::from_connection(conn, std::path::PathBuf::from(":memory:"))
+            .with_taxonomy(tax.clone());
+        let empty_wl = wildlife_view(&bird_only_state);
+        assert!(
+            empty_wl.contains("No non-bird wildlife heard yet"),
+            "{empty_wl}"
+        );
+        let bird_ll = lifelist_view(&bird_only_state);
+        assert!(!bird_ll.contains("sp-life-split"), "{bird_ll}");
+
+        // Add frog, bush-cricket, and anthropogenic sound.
+        bird_only_state.with_db(|c| {
+            for (time, com, sci, conf) in [
+                ("21:35:00", "Gray Treefrog", "Hyla versicolor", 0.88),
+                ("21:36:00", "Gray Treefrog", "Hyla versicolor", 0.91),
+                (
+                    "21:37:00",
+                    "Great Green Bush-Cricket",
+                    "Tettigonia viridissima",
+                    0.84,
+                ),
+                ("21:38:00", "Chainsaw", "Chainsaw", 0.80),
+            ] {
+                c.execute(
+                    "INSERT INTO detections (Date, Time, Sci_Name, Com_Name, Confidence, Lat, Lon, Cutoff, Week, Sens, Overlap, File_Name)
+                     VALUES ('2026-10-08', ?1, ?2, ?3, ?4, 52.0, 5.0, 0.7, 40, 1.0, 0.0, 'clip.wav')",
+                    rusqlite::params![time, sci, com, conf],
+                )
+                .unwrap();
+            }
+        });
+
+        let wl = wildlife_view(&bird_only_state);
+        assert!(
+            wl.contains("Amphibians") && wl.contains("Hyla versicolor"),
+            "{wl}"
+        );
+        assert!(
+            wl.contains("Insects") && wl.contains("Tettigonia viridissima"),
+            "{wl}"
+        );
+        assert!(
+            wl.contains("/api/v2/species/image/Hyla%20versicolor/file"),
+            "photo URL rendered for non-bird wildlife: {wl}"
+        );
+        assert!(
+            !wl.contains("Erithacus rubecula")
+                && !wl.contains("Chainsaw")
+                && !wl.contains("Fish")
+                && !wl.contains("Mammals"),
+            "birds, non-animal sounds, and undetected classes must not appear: {wl}"
+        );
+
+        let ll = lifelist_view(&bird_only_state);
+        assert!(
+            ll.contains("<b>1</b> bird ·")
+                && ll.contains("<b>2</b> other wildlife")
+                && ll.contains("<b>1</b> other sound"),
+            "life list separates birds, wildlife, and non-animal sounds cleanly: {ll}"
+        );
+        assert!(
+            ll.contains(r#"<span class="sp-taxon-tag">Amphibian</span>"#),
+            "life list recent firsts badge non-bird wildlife: {ll}"
+        );
+        assert!(
+            wl.contains("1 species · 2 detections") && wl.contains("1 species · 1 detection"),
+            "wildlife section headers use accurate singular/plural detection wording: {wl}"
+        );
     }
 }

@@ -109,18 +109,24 @@ All three actions are written to the [audit log](system.md).
 ## Species photographs
 
 Each species page shows a photograph, cached on disk so the station works
-offline after the first fetch. Three sources are available.
+offline after the first fetch. Four sources are available.
 
-**Wikipedia** (the default) needs no key and covers most species. For a long
-tail it has no photograph at all, and for many others it has a museum skin, an
-egg, or a range map rather than a living bird.
+**Wikipedia + iNaturalist** (the default) needs no key and covers both birds and
+other vocal wildlife. Wikipedia is tried first; when it has no free photograph
+— common for frogs, treefrogs, cicadas, crickets, bats, and regional birds — the
+station falls back to [iNaturalist](https://www.inaturalist.org), accepting only
+CC0, CC BY, and CC BY-SA default taxon photos with photographer attribution.
 
-**AviCommons** (`IMAGE_PROVIDER=avicommons`) needs no key. [AviCommons](https://avicommons.org) is a library of cropped, oriented Creative Commons bird photographs made to be embedded. It is tried first and Wikipedia fills in behind it. The station downloads AviCommons' one JSON index (1.6 MB, which its README asks to be fetched once and not on each page load) and keeps it in the image cache folder for 30 days, then each photograph once. **Only the CC0, CC BY and CC BY-SA images are used**, the same rule as Flickr below: of the index's 10,185 images (checked 2026-10-21) 2,620 qualify, the rest are NonCommercial. Against the 6,522 species of the BirdNET V2.4 labels that is 1,628 species (25 %) with an AviCommons photograph, and the rest keep Wikipedia's. Each photograph is shown with its photographer, its licence and a link to AviCommons. The project's repository declares no licence of its own; the terms are per image, in the index.
+**iNaturalist** (`IMAGE_PROVIDER=inaturalist`) needs no key. It queries
+iNaturalist first (same CC0 / CC BY / CC BY-SA licence rule) and falls back to
+Wikipedia.
 
-**Flickr** searches Flickr first and falls back to Wikipedia when Flickr has
-nothing, so turning it on can only add coverage — it never leaves a species
-blank that Wikipedia could have filled. It needs a free API key from
-[Flickr's app page](https://www.flickr.com/services/apps/create/apply/):
+**AviCommons** (`IMAGE_PROVIDER=avicommons`) needs no key. [AviCommons](https://avicommons.org) is a library of cropped, oriented Creative Commons bird photographs made to be embedded. It is tried first and Wikipedia + iNaturalist fill in behind it. The station downloads AviCommons' one JSON index (1.6 MB, which its README asks to be fetched once and not on each page load) and keeps it in the image cache folder for 30 days, then each photograph once. **Only the CC0, CC BY and CC BY-SA images are used**, the same rule as Flickr below: of the index's 10,185 images (checked 2026-10-21) 2,620 qualify, the rest are NonCommercial. Against the 6,522 species of the BirdNET V2.4 labels that is 1,628 species (25 %) with an AviCommons photograph, and the rest keep Wikipedia + iNaturalist. Each photograph is shown with its photographer, its licence and a link to AviCommons. The project's repository declares no licence of its own; the terms are per image, in the index.
+
+**Flickr** searches Flickr first and falls back to Wikipedia + iNaturalist when
+Flickr has nothing, so turning it on can only add coverage — it never leaves a
+species blank that Wikipedia or iNaturalist could have filled. It needs a free
+API key from [Flickr's app page](https://www.flickr.com/services/apps/create/apply/):
 
 ```bash
 IMAGE_PROVIDER=flickr

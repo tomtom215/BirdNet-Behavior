@@ -410,7 +410,74 @@ fn species_table() -> Vec<Species> {
             rare: true,
             intro: 287,
         },
+        // Non-bird vocal wildlife (BirdNET+ V3.0.1 multi-taxon coverage): low
+        // nocturnal weights keep the top-8 bird colour slots unchanged while
+        // giving `/species?view=wildlife`, class chips, life-list splits, and
+        // iNaturalist/GBIF links real data for every browser gate to grade.
+        Species {
+            sci: "Hyla versicolor",
+            com: "Gray Treefrog",
+            weight: 0.08,
+            base_conf: 0.81,
+            profile: Nocturnal,
+            rare: true,
+            intro: 170,
+        },
+        Species {
+            sci: "Pterophylla camellifolia",
+            com: "Common True Katydid",
+            weight: 0.06,
+            base_conf: 0.77,
+            profile: Nocturnal,
+            rare: true,
+            intro: 230,
+        },
     ]
+}
+
+/// Taxonomic metadata matching [`species_table`] so `/species` class/order
+/// chips, `/species?view=wildlife`, the life-list biodiversity split, and
+/// iNaturalist/GBIF detail links are all rendered and graded by the QA suite.
+fn seed_taxonomy() -> Vec<(String, birdnet_web::state::Taxon)> {
+    let entries: &[(&str, &str, &str, &str)] = &[
+        ("Cardinalis cardinalis", "Aves", "Passeriformes", "9083"),
+        ("Poecile atricapillus", "Aves", "Passeriformes", "144815"),
+        ("Turdus migratorius", "Aves", "Passeriformes", "12727"),
+        ("Cyanocitta cristata", "Aves", "Passeriformes", "8229"),
+        ("Zenaida macroura", "Aves", "Columbiformes", "3454"),
+        ("Spinus tristis", "Aves", "Passeriformes", "145310"),
+        ("Sitta carolinensis", "Aves", "Passeriformes", "14801"),
+        ("Melospiza melodia", "Aves", "Passeriformes", "9102"),
+        ("Baeolophus bicolor", "Aves", "Passeriformes", "144351"),
+        ("Dryobates pubescens", "Aves", "Piciformes", "558447"),
+        ("Setophaga coronata", "Aves", "Passeriformes", "145245"),
+        ("Agelaius phoeniceus", "Aves", "Passeriformes", "9744"),
+        ("Archilochus colubris", "Aves", "Apodiformes", "6394"),
+        ("Bubo virginianus", "Aves", "Strigiformes", "20044"),
+        ("Passerina ciris", "Aves", "Passeriformes", "9960"),
+        ("Hyla versicolor", "Amphibia", "Anura", "23861"),
+        (
+            "Pterophylla camellifolia",
+            "Insecta",
+            "Orthoptera",
+            "128949",
+        ),
+    ];
+    entries
+        .iter()
+        .map(|&(sci, class, order, inat)| {
+            let genus = sci.split_whitespace().next().map(ToOwned::to_owned);
+            (
+                sci.to_owned(),
+                birdnet_web::state::Taxon {
+                    class: Some(class.to_owned()),
+                    order: Some(order.to_owned()),
+                    genus,
+                    inat_id: Some(inat.to_owned()),
+                },
+            )
+        })
+        .collect()
 }
 
 /// Build a realistic capture-status snapshot for the Station Health screenshot:
@@ -1833,7 +1900,9 @@ async fn main() {
     // Seed live capture-supervisor health so Station Health shows the
     // operator-grade per-source cards (this server runs no real supervisor).
     // Labels match the seeded detection sources so "detections today" merges.
-    let state = state.with_capture_status(seed_capture_status());
+    let state = state
+        .with_taxonomy(seed_taxonomy())
+        .with_capture_status(seed_capture_status());
     seed_model_health(&state);
     seed_model_state(&state, &dir.join("models"));
 

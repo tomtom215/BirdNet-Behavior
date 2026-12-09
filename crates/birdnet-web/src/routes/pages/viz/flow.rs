@@ -49,7 +49,10 @@ const RIGHT_X: f64 = W - 196.0 - NODE_W;
 const GAP: f64 = 10.0;
 const MIN_NODE: f64 = 14.0;
 const COL_H: f64 = 220.0;
-const TOP: f64 = 40.0;
+// Room above the columns for both the side headings (y = 14) and the trigger
+// species name (y = 34), keeping the middle title strictly clear of the top
+// diagonal ribbons (N26-08).
+const TOP: f64 = 52.0;
 
 /// Where one side's nodes go: `(top, height)` of each node in a column of total height
 /// `avail`, stacked with [`GAP`] between, and the thickness of the ribbon each sends to the
@@ -207,11 +210,14 @@ pub fn neighbours_flow(
         index += 1;
     }
     s.push_str(&flows);
+    // Sit in the dedicated header lane strictly above `TOP` so diagonal top
+    // ribbons from tall side stacks never run across the middle species name
+    // (N26-08), while staying clear of the `y = 14` side column headings.
     let _ = write!(
         s,
         r#"<rect class="fl-mid {trigger_class} ck-fill" x="{MID_X}" y="{mid_top:.1}" width="{MID_W}" height="{mid_h:.1}" rx="3"/><text class="fl-trigger" x="{cx:.1}" y="{ty:.1}" text-anchor="middle">{name}</text>"#,
         cx = MID_X + MID_W / 2.0,
-        ty = mid_top - 10.0,
+        ty = 34.0,
         name = escape_html(&fit(trigger)),
     );
     s.push_str(&nodes);
@@ -356,5 +362,34 @@ mod tests {
         let svg = neighbours_flow("Blue Jay", &[], &[n("A", 0.3, 30)], "ck-c1");
         assert_eq!(svg.matches("<path class=\"fl-flow").count(), 1);
         assert!(svg.contains("Heard just after"));
+    }
+
+    /// N26-08: the middle species name must sit strictly above the top of every
+    /// ribbon (`TOP = 52.0`) so diagonal flows never strike through it, and
+    /// below the `y = 14` side headings so enlarged mobile labels never collide.
+    #[test]
+    fn trigger_label_clears_every_ribbon_and_side_heading() {
+        let before = [
+            n("Northern Cardinal", 0.25, 99),
+            n("American Robin", 0.20, 80),
+            n("Song Sparrow", 0.15, 60),
+            n("Blue Jay", 0.12, 50),
+            n("House Finch", 0.10, 40),
+        ];
+        let svg = neighbours_flow("Black-capped Chickadee", &before, &before, "ck-c1");
+        let trig = svg
+            .split("<text class=\"fl-trigger\" ")
+            .nth(1)
+            .expect("trigger text");
+        let ty: f64 = trig
+            .split("y=\"")
+            .nth(1)
+            .and_then(|s| s.split('"').next())
+            .and_then(|s| s.parse().ok())
+            .expect("trigger y");
+        assert!(
+            ty > 24.0 && ty <= TOP - 14.0,
+            "trigger label y = {ty} must clear both y=14 side headings and TOP={TOP}"
+        );
     }
 }

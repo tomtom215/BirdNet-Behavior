@@ -46,6 +46,7 @@ fn state() -> (tempfile::TempDir, AppState) {
                     class: Some("Aves".to_owned()),
                     order: Some(order.to_owned()),
                     genus: Some(genus.to_owned()),
+                    inat_id: None,
                 },
             )
         }));
@@ -163,5 +164,125 @@ async fn a_station_without_a_label_file_is_unaffected() {
     assert!(
         !html.contains("Taxonomic order"),
         "no taxonomy means no chip row: {html}"
+    );
+}
+
+/// Multi-taxon stations separate birds, non-bird wildlife, and non-animal sound
+/// classes across `/species?view=list`, `/species?view=wildlife`, `/wildlife`,
+/// `/species?view=lifelist`, and `/pages/species-info`.
+#[tokio::test]
+async fn multi_taxon_wildlife_views_class_filter_redirect_and_info_links_work_end_to_end() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let state = AppState::new(dir.path().join("wildlife.db"))
+        .expect("state")
+        .with_taxonomy([
+            (
+                "Dryobates pubescens",
+                Taxon {
+                    class: Some("Aves".to_owned()),
+                    order: Some("Piciformes".to_owned()),
+                    genus: Some("Dryobates".to_owned()),
+                    inat_id: Some("558447".to_owned()),
+                },
+            ),
+            (
+                "Hyla versicolor",
+                Taxon {
+                    class: Some("Amphibia".to_owned()),
+                    order: None,
+                    genus: Some("Hyla".to_owned()),
+                    inat_id: Some("23861".to_owned()),
+                },
+            ),
+            (
+                "Chainsaw",
+                Taxon {
+                    class: Some("Anthropogenic".to_owned()),
+                    order: None,
+                    genus: None,
+                    inat_id: None,
+                },
+            ),
+        ]);
+    state.with_db(|conn| {
+        for (time, sci, com) in [
+            ("06:00:00", "Dryobates pubescens", "Downy Woodpecker"),
+            ("21:30:00", "Hyla versicolor", "Gray Treefrog"),
+            ("14:00:00", "Chainsaw", "Chainsaw"),
+        ] {
+            conn.execute(
+                "INSERT INTO detections
+                     (Date, Time, Sci_Name, Com_Name, Confidence, Cutoff, Week, Sens, Overlap,
+                      File_Name, chunk_offset_secs)
+                 VALUES ('2026-05-01', ?1, ?2, ?3, 0.9, 0.7, 18, 1.25, 0.0, 'x.wav', 0)",
+                rusqlite::params![time, sci, com],
+            )
+            .expect("insert");
+        }
+    });
+
+    // Legacy `/wildlife` permanently redirects to `/species?view=wildlife`.
+    let app = birdnet_web::server::build_router(state.clone());
+    let redir = app
+        .oneshot(
+            Request::builder()
+                .uri("/wildlife")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .expect("redirect response");
+    assert_eq!(redir.status(), StatusCode::PERMANENT_REDIRECT);
+    assert_eq!(
+        redir
+            .headers()
+            .get(axum::http::header::LOCATION)
+            .and_then(|v| v.to_str().ok()),
+        Some("/species?view=wildlife")
+    );
+
+    // `/species?view=list&rank=class&taxon=Amphibia` narrows strictly to amphibians.
+    let frogs = page(&state, "/species?view=list&rank=class&taxon=Amphibia").await;
+    assert!(frogs.contains("Gray Treefrog"), "{frogs}");
+    assert!(
+        frogs.contains(
+            r#"<span class="sp-nm">Gray Treefrog</span><span class="sp-taxon-tag">Amphibian</span>"#
+        ),
+        "species name stays isolated in .sp-nm beside the taxon tag: {frogs}"
+    );
+    assert!(
+        !frogs.contains("Downy Woodpecker") && !frogs.contains("Chainsaw"),
+        "{frogs}"
+    );
+
+    // `/species?view=wildlife` shows Gray Treefrog grouped under Amphibians, never birds or Chainsaw.
+    let wl = page(&state, "/species?view=wildlife").await;
+    assert!(
+        wl.contains("Amphibians") && wl.contains("Gray Treefrog"),
+        "{wl}"
+    );
+    assert!(
+        !wl.contains("Downy Woodpecker") && !wl.contains("Chainsaw"),
+        "{wl}"
+    );
+
+    // `/species?view=lifelist` separates birds, wildlife, and non-animal sounds.
+    let ll = page(&state, "/species?view=lifelist").await;
+    assert!(
+        ll.contains("<b>1</b> bird · <b>1</b> other wildlife (1 amphibian)")
+            && ll.contains("<b>1</b> other sound"),
+        "{ll}"
+    );
+
+    // `/pages/species-info` routes amphibians to canonical iNaturalist + GBIF (never eBird).
+    let info = page(&state, "/pages/species-info?name=Gray%20Treefrog").await;
+    assert!(
+        info.contains("https://www.inaturalist.org/taxa/23861")
+            && info.contains("https://www.gbif.org/species/search?q=Hyla%20versicolor"),
+        "{info}"
+    );
+    assert!(
+        !info.contains("ebird.org") && !info.contains("--metadata-labels"),
+        "{info}"
     );
 }

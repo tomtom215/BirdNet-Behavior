@@ -52,6 +52,10 @@ pub struct TrendOpts<'a> {
     pub prior: &'a [TrendPoint],
     /// Whether the station was listening each day; `None` claims nothing.
     pub listened: Option<&'a [bool]>,
+    /// Whether the station was listening each day in [`prior`](Self::prior);
+    /// `None` treats every prior point as listened. Keeps gap-filled offline
+    /// days in the prior period out of the baseline quantiles and ghost line.
+    pub prior_listened: Option<&'a [bool]>,
 }
 
 fn fmt(v: f64) -> String {
@@ -59,6 +63,54 @@ fn fmt(v: f64) -> String {
         kit::thousands(v.round() as i64)
     } else {
         format!("{v:.1}")
+    }
+}
+
+/// Minimum number of listened days required before claiming a baseline range
+/// (10th–90th percentile) or a period-over-period comparison (Honesty Rule 10).
+const MIN_BASELINE_DAYS: usize = 7;
+
+/// Linearly interpolated quantile (`q` in `0.0..=1.0`) of a sorted non-empty
+/// slice of finite values (Hyndman & Fan Type 7, matching R/NumPy/DuckDB
+/// `quantile_cont`).
+fn quantile_sorted(sorted: &[f64], q: f64) -> f64 {
+    debug_assert!(!sorted.is_empty());
+    let n = sorted.len();
+    if n == 1 {
+        return sorted[0];
+    }
+    let pos = q.clamp(0.0, 1.0) * (n - 1) as f64;
+    let lo = pos.floor() as usize;
+    let hi = pos.ceil() as usize;
+    let frac = pos - lo as f64;
+    sorted[lo] + (sorted[hi] - sorted[lo]) * frac
+}
+
+/// Non-parametric baseline envelope (`p10`, `median`, `p90`, sample size `n`,
+/// and whether it comes from the prior comparison period or the shown window).
+#[derive(Clone, Copy, Debug)]
+struct BaselineBand {
+    p10: f64,
+    median: f64,
+    p90: f64,
+    n: usize,
+    from_prior: bool,
+}
+
+impl BaselineBand {
+    fn from_values(mut values: Vec<f64>, from_prior: bool) -> Option<Self> {
+        values.retain(|v| v.is_finite());
+        if values.len() < MIN_BASELINE_DAYS {
+            return None;
+        }
+        values.sort_by(f64::total_cmp);
+        Some(Self {
+            p10: quantile_sorted(&values, 0.10),
+            median: quantile_sorted(&values, 0.50),
+            p90: quantile_sorted(&values, 0.90),
+            n: values.len(),
+            from_prior,
+        })
     }
 }
 
@@ -78,28 +130,36 @@ pub fn trend_chart(points: &[TrendPoint], o: &TrendOpts<'_>) -> String {
     let n = points.len();
     let off = |i: usize| o.listened.is_some_and(|l| l.get(i).is_some_and(|on| !on));
     // The prior period lines up with the current one from the end.
-    let prior: Vec<&TrendPoint> = o
-        .prior
-        .iter()
-        .rev()
-        .take(n)
-        .collect::<Vec<_>>()
-        .into_iter()
-        .rev()
-        .collect();
+    let prior_skip = o.prior.len().saturating_sub(n);
+    let prior = &o.prior[prior_skip..];
+    let prior_off = |k: usize| {
+        o.prior_listened.is_some_and(|l| {
+            let idx = if l.len() == o.prior.len() {
+                prior_skip + k
+            } else {
+                k
+            };
+            l.get(idx).is_some_and(|on| !on)
+        })
+    };
     let prior_at = |i: usize| -> Option<&TrendPoint> {
-        let off = n - prior.len();
-        i.checked_sub(off).and_then(|k| prior.get(k).copied())
+        let shift = n - prior.len();
+        let k = i.checked_sub(shift)?;
+        (!prior_off(k)).then(|| &prior[k])
     };
     let line_of = |p: &TrendPoint| if o.bars { p.smooth } else { Some(p.value) };
 
     let top_data = points
         .iter()
-        .flat_map(|p| [p.value, p.smooth.unwrap_or(0.0)])
+        .enumerate()
+        .filter(|(i, _)| !off(*i))
+        .flat_map(|(_, p)| [p.value, p.smooth.unwrap_or(0.0)])
         .chain(
             prior
                 .iter()
-                .flat_map(|p| [p.value, p.smooth.unwrap_or(0.0)]),
+                .enumerate()
+                .filter(|(k, _)| !prior_off(*k))
+                .flat_map(|(_, p)| [p.value, p.smooth.unwrap_or(0.0)]),
         )
         .filter(|v| v.is_finite())
         .fold(0.0_f64, f64::max);
@@ -134,12 +194,38 @@ pub fn trend_chart(points: &[TrendPoint], o: &TrendOpts<'_>) -> String {
     } else {
         series[0].1 = "var(--chart-annot)".to_string();
     }
-    let has_prior = !prior.is_empty();
+    let has_prior = (0..prior.len()).any(|k| !prior_off(k));
     if has_prior {
         series.push(("Before".to_string(), "var(--chart-axis)".to_string()));
     }
     let label_of =
         |iso: &str| kit::civil_label(iso, 0).unwrap_or_else(|| (iso.to_string(), iso.to_string()));
+    // Non-parametric expected-range band (10th–90th percentile of listened days;
+    // CHT-06). Prefer the prior period as an out-of-sample baseline when it has
+    // at least 7 listened days; otherwise fall back to the shown listened days.
+    let current_vals: Vec<f64> = points
+        .iter()
+        .enumerate()
+        .filter(|(i, p)| !off(*i) && p.value.is_finite())
+        .map(|(_, p)| p.value)
+        .collect();
+    let prior_vals: Vec<f64> = prior
+        .iter()
+        .enumerate()
+        .filter(|(k, p)| !prior_off(*k) && p.value.is_finite())
+        .map(|(_, p)| p.value)
+        .collect();
+    let band = BaselineBand::from_values(prior_vals, true)
+        .or_else(|| BaselineBand::from_values(current_vals.clone(), false));
+    let is_unusual_high = |i: usize, v: f64| -> bool {
+        !off(i) && v.is_finite() && band.is_some_and(|b| b.p90 > b.p10 && v > b.p90 + f64::EPSILON)
+    };
+    let unusual_high_count = points
+        .iter()
+        .enumerate()
+        .filter(|&(i, p)| is_unusual_high(i, p.value))
+        .count();
+
     let cols: Vec<Col> = points
         .iter()
         .enumerate()
@@ -151,14 +237,24 @@ pub fn trend_chart(points: &[TrendPoint], o: &TrendOpts<'_>) -> String {
             if has_prior {
                 values.push(prior_at(i).and_then(line_of));
             }
+            let note = if off(i) {
+                Some("The station was not listening".to_string())
+            } else {
+                let mut parts: Vec<String> = Vec::new();
+                if let Some(q) = prior_at(i) {
+                    parts.push(format!("Compared with {}", label_of(&q.date).1));
+                }
+                if is_unusual_high(i, p.value)
+                    && let Some(b) = band
+                {
+                    parts.push(format!("Above usual range ({}–{})", fmt(b.p10), fmt(b.p90)));
+                }
+                (!parts.is_empty()).then(|| parts.join(" · "))
+            };
             Col {
                 label: label_of(&p.date).1,
                 values,
-                note: if off(i) {
-                    Some("The station was not listening".to_string())
-                } else {
-                    prior_at(i).map(|q| format!("Compared with {}", label_of(&q.date).1))
-                },
+                note,
             }
         })
         .collect();
@@ -189,9 +285,14 @@ pub fn trend_chart(points: &[TrendPoint], o: &TrendOpts<'_>) -> String {
         .collect();
 
     let mut svg = String::with_capacity(10 * 1024);
+    // Direct statistical takeaway right above the chart (UIR-34 + CHT-06):
+    // plain-English verdict for backyard enthusiasts alongside median, P10–P90
+    // usual range, and listened sample sizes for researchers. Omitted when fewer
+    // than 7 listened days exist (Honesty Rule 10).
+    let takeaway = build_takeaway(&current_vals, band, unusual_high_count, o.unit);
     let _ = write!(
         svg,
-        r#"<div class="viz-chart ck"><div class="viz-scroll"><svg width="100%" viewBox="0 0 {w:.0} {h:.0}" role="img" class="viz-svg-block viz-trend ck-in" data-ck-id="{id}" data-ck-label="Left and right read each day."{attrs} data-ck-ys="{ys}">"#,
+        r#"<div class="viz-chart ck">{takeaway}<div class="viz-scroll"><svg width="100%" viewBox="0 0 {w:.0} {h:.0}" role="img" class="viz-svg-block viz-trend ck-in" data-ck-id="{id}" data-ck-label="Left and right read each day."{attrs} data-ck-ys="{ys}">"#,
         id = escape_html(o.id),
         attrs = kit::cols_attrs(&cols, &series, x_at(0), x_at(n - 1), false, o.unit, None),
         ys = escape_html(&serde_json::Value::Array(ys).to_string()),
@@ -243,6 +344,17 @@ pub fn trend_chart(points: &[TrendPoint], o: &TrendOpts<'_>) -> String {
             l = kit::compact(v),
         );
     }
+    if let Some(b) = band
+        && b.p90 > b.p10
+    {
+        let y_hi = y.at(b.p90.min(top));
+        let y_lo = y.at(b.p10.max(0.0));
+        let bh = (y_lo - y_hi).max(1.0);
+        let _ = write!(
+            svg,
+            r#"<rect class="ck-band" x="{pad_l:.1}" y="{y_hi:.1}" width="{plot_w:.1}" height="{bh:.1}"/>"#,
+        );
+    }
     for i in (0..n).filter(|&i| off(i)) {
         let _ = write!(
             svg,
@@ -279,21 +391,28 @@ pub fn trend_chart(points: &[TrendPoint], o: &TrendOpts<'_>) -> String {
         x2 = pad_l + plot_w
     );
 
-    // The period before, behind the line it is compared with.
+    // The period before, behind the line it is compared with, broken into runs
+    // across un-listened prior days so offline gaps never dive to zero.
     if has_prior {
-        let pp: Vec<(f64, f64)> = (0..n)
-            .filter_map(|i| {
-                prior_at(i)
-                    .and_then(line_of)
-                    .filter(|v| v.is_finite())
-                    .map(|v| (x_at(i), y.at(v)))
-            })
-            .collect();
-        if pp.len() >= 2 {
+        let mut ghost_runs: Vec<Vec<(f64, f64)>> = vec![Vec::new()];
+        for i in 0..n {
+            match prior_at(i).and_then(line_of).filter(|v| v.is_finite()) {
+                Some(v) => ghost_runs
+                    .last_mut()
+                    .expect("a ghost run")
+                    .push((x_at(i), y.at(v))),
+                None => {
+                    if ghost_runs.last().is_some_and(|r| !r.is_empty()) {
+                        ghost_runs.push(Vec::new());
+                    }
+                }
+            }
+        }
+        for run in ghost_runs.iter().filter(|r| r.len() >= 2) {
             let _ = write!(
                 svg,
                 r#"<path class="ck-ghost" d="{}"/>"#,
-                kit::monotone_path(&pp, false)
+                kit::monotone_path(run, false)
             );
         }
     }
@@ -375,6 +494,22 @@ pub fn trend_chart(points: &[TrendPoint], o: &TrendOpts<'_>) -> String {
         }
     }
 
+    // Highlight days strictly above the 90th-percentile baseline band (CHT-06).
+    // Drawn after the extreme dots as an outer halo ring so it frames both daily
+    // dots and the peak marker cleanly without being painted over.
+    if band.is_some() {
+        for (i, p) in points.iter().enumerate() {
+            if is_unusual_high(i, p.value) {
+                let _ = write!(
+                    svg,
+                    r#"<circle class="ck-unusual ck-fadein" cx="{:.1}" cy="{:.1}" r="5.2"/>"#,
+                    x_at(i),
+                    y.at(p.value),
+                );
+            }
+        }
+    }
+
     // First, middle and last date.
     for (n_i, i) in super::timeline::axis_columns(n, 6).into_iter().enumerate() {
         let (short, _) = label_of(&points[i].date);
@@ -418,6 +553,22 @@ pub fn trend_chart(points: &[TrendPoint], o: &TrendOpts<'_>) -> String {
     if has_prior {
         svg.push_str(r#"<span class="bnb-meta"><i class="ck-keyline ck-keyghost"></i> The period before</span>"#);
     }
+    if let Some(b) = band
+        && b.p90 > b.p10
+    {
+        let _ = write!(
+            svg,
+            r#"<span class="bnb-meta"><i class="ck-keyband" aria-hidden="true"></i> Usual range (P10–P90: {}–{}, n={})</span>"#,
+            fmt(b.p10),
+            fmt(b.p90),
+            b.n,
+        );
+    }
+    if unusual_high_count > 0 {
+        svg.push_str(
+            r#"<span class="bnb-meta"><i class="ck-keyunusual" aria-hidden="true"></i> Above P90</span>"#,
+        );
+    }
     if (0..n).any(off) {
         svg.push_str(r#"<span class="bnb-meta"><i class="ck-off" aria-hidden="true"></i> Not listening</span>"#);
     }
@@ -439,6 +590,76 @@ pub fn trend_chart(points: &[TrendPoint], o: &TrendOpts<'_>) -> String {
         )),
     );
     svg
+}
+
+/// Plain-English verdict + exact non-parametric summary for the Trends card
+/// (UIR-34 + CHT-06). Empty when fewer than [`MIN_BASELINE_DAYS`] listened days
+/// exist so the chart never over-claims from a handful of days.
+fn build_takeaway(
+    current_vals: &[f64],
+    band: Option<BaselineBand>,
+    unusual_high: usize,
+    unit: &str,
+) -> String {
+    let Some(cur) = BaselineBand::from_values(current_vals.to_vec(), false) else {
+        return String::new();
+    };
+    let safe_unit = escape_html(unit);
+    let (headline, first_detail) = match band {
+        Some(prior) if prior.from_prior && prior.median > 0.0 => {
+            let pct = ((cur.median - prior.median) / prior.median * 100.0).round();
+            let head = if pct >= 10.0 {
+                format!(
+                    "<strong>Busier than the prior {} listened days (+{pct:.0}% median).</strong>",
+                    prior.n
+                )
+            } else if pct <= -10.0 {
+                format!(
+                    "<strong>Quieter than the prior {} listened days ({pct:.0}% median).</strong>",
+                    prior.n
+                )
+            } else {
+                format!(
+                    "<strong>Steady compared with the prior {} listened days.</strong>",
+                    prior.n
+                )
+            };
+            (
+                head,
+                format!(
+                    "Median {} {safe_unit}/day (n={} listened days)",
+                    fmt(cur.median),
+                    cur.n
+                ),
+            )
+        }
+        _ => (
+            format!(
+                "<strong>Typical day: {} {safe_unit}.</strong>",
+                fmt(cur.median)
+            ),
+            format!("n={} listened days", cur.n),
+        ),
+    };
+    let mut details = vec![first_detail];
+    if let Some(b) = band
+        && b.p90 > b.p10
+    {
+        let scope = if b.from_prior { "prior" } else { "window" };
+        details.push(format!(
+            "usual {scope} range {}–{} (P10–P90)",
+            fmt(b.p10),
+            fmt(b.p90)
+        ));
+    }
+    if unusual_high > 0 {
+        let day_word = if unusual_high == 1 { "day" } else { "days" };
+        details.push(format!("{unusual_high} unusual high {day_word} above P90"));
+    }
+    format!(
+        r#"<p class="ck-trend-take">{headline} {}.</p>"#,
+        details.join(" · ")
+    )
 }
 
 fn capitalise(s: &str) -> String {
@@ -486,6 +707,7 @@ mod tests {
             bars,
             prior,
             listened: None,
+            prior_listened: None,
         }
     }
 
@@ -650,6 +872,124 @@ mod tests {
         assert!(
             y >= 26.0,
             "High label baseline y = {y} leaves insufficient mobile headroom above y = 0"
+        );
+    }
+
+    /// CHT-06 & UIR-34: with >= 7 listened baseline days, the chart draws a
+    /// non-parametric P10–P90 usual-range band, flags a planted 5x spike above
+    /// P90, and answers "busier or quieter?" in plain English with sample sizes;
+    /// with fewer than 7 days it draws no band and makes no comparison claim.
+    #[test]
+    fn expected_range_band_flags_unusual_spikes_and_stays_quiet_below_seven_days() {
+        let short = trend_chart(&trend(&[10.0, 12.0, 14.0, 16.0, 18.0]), &opts(&[], true));
+        assert!(
+            !short.contains("ck-band") && !short.contains("ck-trend-take"),
+            "under 7 listened days draws no band or takeaway: {short}"
+        );
+
+        let prior_days: Vec<TrendPoint> = (0..10)
+            .map(|i| TrendPoint {
+                date: format!("2026-09-{:02}", i + 10),
+                value: 18.0 + f64::from(i % 5), // 18..22, median 20, P90 ~22
+                smooth: Some(20.0),
+            })
+            .collect();
+        let mut cur_vals = vec![20.0, 19.0, 21.0, 20.0, 22.0, 18.0, 100.0, 20.0, 21.0, 19.0];
+        let svg = trend_chart(&trend(&cur_vals), &opts(&prior_days, true));
+        assert!(
+            svg.contains(r#"class="ck-band""#),
+            "P10–P90 band drawn: {svg}"
+        );
+        assert!(
+            svg.contains(r#"class="ck-unusual ck-fadein""#),
+            "5x spike day flagged above P90: {svg}"
+        );
+        assert!(
+            svg.contains("ck-keyunusual") && svg.contains("Above P90"),
+            "legend explains unusual-high outer ring when spikes exist: {svg}"
+        );
+        assert!(
+            svg.find("ck-ring-annot").unwrap() < svg.find("ck-unusual").unwrap(),
+            "outer unusual ring must draw after the peak dot so it is never obscured"
+        );
+        assert!(
+            svg.contains("Above usual range") && svg.contains("1 unusual high day above P90"),
+            "spike noted in tooltip and takeaway: {svg}"
+        );
+        assert!(
+            svg.contains("Steady compared with the prior 10 listened days"),
+            "median-based verdict stays steady despite single outlier: {svg}"
+        );
+
+        // Truly busier period (+50% median): plain-English headline reflects it.
+        cur_vals.fill(30.0);
+        let busier = trend_chart(&trend(&cur_vals), &opts(&prior_days, true));
+        assert!(
+            busier.contains("Busier than the prior 10 listened days (+50% median)"),
+            "{busier}"
+        );
+
+        // Quieter period (-40% median): plain-English headline reflects it and omits Above P90 key.
+        cur_vals.fill(12.0);
+        let quieter = trend_chart(&trend(&cur_vals), &opts(&prior_days, true));
+        assert!(
+            quieter.contains("Quieter than the prior 10 listened days (-40% median)"),
+            "{quieter}"
+        );
+        assert!(
+            !quieter.contains("ck-keyunusual"),
+            "no Above P90 legend item when zero days exceed P90: {quieter}"
+        );
+
+        // Window-only baseline (no prior period): concise takeaway without duplicated median.
+        let window_only = trend_chart(
+            &trend(&[18.0, 19.0, 20.0, 20.0, 21.0, 22.0, 20.0, 19.0]),
+            &opts(&[], false),
+        );
+        assert!(
+            window_only.contains("<strong>Typical day: 20 species.</strong> n=8 listened days")
+                && window_only.contains("usual window range"),
+            "{window_only}"
+        );
+    }
+
+    /// Offline gap-filled zeros in the prior period must neither drag down the
+    /// baseline quantiles (producing false "busier" claims) nor draw a ghost
+    /// line through zero.
+    #[test]
+    fn offline_days_in_prior_period_never_bias_baseline_or_ghost_line() {
+        let mut prior_days: Vec<TrendPoint> = (0..12)
+            .map(|i| TrendPoint {
+                date: format!("2026-09-{:02}", i + 10),
+                value: if (4..8).contains(&i) { 0.0 } else { 20.0 },
+                smooth: Some(if (4..8).contains(&i) { 0.0 } else { 20.0 }),
+            })
+            .collect();
+        // Give listened prior days slight spread (18..22) so P90 > P10.
+        for (i, p) in prior_days.iter_mut().enumerate() {
+            if !(4..8).contains(&i) {
+                p.value = 18.0 + (i % 5) as f64;
+                p.smooth = Some(p.value);
+            }
+        }
+        let prior_listened: Vec<bool> = (0..12).map(|i| !(4..8).contains(&i)).collect();
+        let cur = trend(&[20.0; 12]);
+        let mut o = opts(&prior_days, false);
+        o.prior_listened = Some(&prior_listened);
+        let svg = trend_chart(&cur, &o);
+        // 8 listened prior days (indices 0..4 and 8..12) → ghost line splits into 2 runs.
+        assert_eq!(
+            svg.matches(r#"class="ck-ghost""#).count(),
+            2,
+            "ghost line must break across offline prior gap: {svg}"
+        );
+        assert!(
+            svg.contains("Steady compared with the prior 8 listened days"),
+            "offline zero-filled days must not bias median or sample count: {svg}"
+        );
+        assert!(
+            !svg.contains("ck-unusual"),
+            "steady 20-species days must not be flagged above P90: {svg}"
         );
     }
 }

@@ -81,18 +81,23 @@ pub struct SpeciesLabel {
     /// 11 555 of the pinned file's 11 560 rows have one, across 75 distinct
     /// values.
     pub order: Option<String>,
-    /// Taxonomic class from the V3 CSV's `class` column (e.g. `"Aves"`,
-    /// `"Insecta"`), or `None` for the V2.4 text format, which has no such
-    /// column.
+    /// Taxonomic class from the V3 CSV's `class` / `taxon_group` column (e.g.
+    /// `"Aves"`, `"Amphibia"`, `"Insecta"`, `"Mammalia"`), or `None` for the
+    /// V2.4 text format, which has no such column.
     ///
-    /// The Global 11K model is not a bird-only classifier — it carries insects
-    /// and amphibians too, and for some of them the `com_name` column simply
-    /// repeats the scientific name. An operator seeing *Tettigonia
+    /// The Global 11K/12K model is not a bird-only classifier — it carries
+    /// insects, amphibians, and mammals too, and for some of them the `com_name`
+    /// column simply repeats the scientific name. An operator seeing *Tettigonia
     /// viridissima* in a feed of blue tits and great tits has no way to tell
     /// whether that is a bird they have never heard of, or a bush-cricket. The
     /// CSV answers that in a column the parser used to drop on the floor;
     /// keeping it lets a caller label or filter non-birds rather than guess.
     pub class: Option<String>,
+    /// Canonical numeric iNaturalist taxon ID (e.g. `"6028"` for *Abeillia
+    /// abeillei*, `"43584"` for *Homo sapiens*), carried by BirdNET+ V3.0.1's
+    /// `inat_id` CSV column. `None` for formats or rows without a positive
+    /// integer ID.
+    pub inat_id: Option<String>,
 }
 
 impl SpeciesLabel {
@@ -280,6 +285,7 @@ impl LabelSet {
                 class: None,
                 order: None,
                 species_code: None,
+                inat_id: None,
             });
         }
 
@@ -369,6 +375,7 @@ impl LabelSet {
                 class: None,
                 order: None,
                 species_code,
+                inat_id: None,
             });
         }
 
@@ -454,6 +461,8 @@ impl LabelSet {
             .position(|h| h == "species_code" || h == "ebird_code");
         // Optional: stable BirdNET taxonomy identifier (`BN00001`, ... in V3.0.1).
         let birdnet_id_col = headers.iter().position(|h| h == "birdnet_id");
+        // Optional: numeric iNaturalist taxon ID (`inat_id` in V3.0.1).
+        let inat_id_col = headers.iter().position(|h| h == "inat_id");
 
         let mut labels = Vec::new();
         let mut blank_since_label = false;
@@ -503,6 +512,13 @@ impl LabelSet {
                 .map(|s| s.trim())
                 .filter(|s| !s.is_empty())
                 .map(ToString::to_string);
+            let inat_id = inat_id_col
+                .and_then(|c| fields.get(c))
+                .map(|s| s.trim())
+                .filter(|s| {
+                    s.bytes().all(|b| b.is_ascii_digit()) && s.parse::<u64>().is_ok_and(|id| id > 0)
+                })
+                .map(ToString::to_string);
 
             labels.push(SpeciesLabel {
                 index: labels.len(),
@@ -512,6 +528,7 @@ impl LabelSet {
                 class,
                 order,
                 species_code,
+                inat_id,
             });
         }
 
@@ -590,6 +607,7 @@ impl LabelSet {
                 class: None,
                 order: None,
                 species_code: None,
+                inat_id: None,
             })
             .collect();
         Self { labels }
@@ -888,15 +906,30 @@ ix,birdnet_id,scientific_name,common_name,taxon_group,inat_id,ebird_code,common_
         assert_eq!(a.common_name, "Emerald-chinned Hummingbird");
         assert_eq!(a.class.as_deref(), Some("Aves"));
         assert_eq!(a.species_code.as_deref(), Some("emchum1"));
+        assert_eq!(a.inat_id.as_deref(), Some("6028"));
 
         let h = set.get(1).unwrap();
         assert_eq!(h.birdnet_id.as_deref(), Some("BN22686"));
         assert_eq!(h.species_code, None);
         assert_eq!(h.class.as_deref(), Some("Mammalia"));
+        assert_eq!(h.inat_id.as_deref(), Some("43584"));
 
         let c = set.get(2).unwrap();
         assert_eq!(c.class.as_deref(), Some("Anthropogenic"));
+        assert_eq!(c.inat_id, None);
         assert!(crate::detection::sound_class::is_sound_label(c));
+
+        // Zero, signed, and non-numeric `inat_id` values must never become canonical IDs.
+        let bad = "\
+ix,birdnet_id,scientific_name,common_name,taxon_group,inat_id
+0,BN00001,Testus zero,Zero Id,Aves,0
+1,BN00002,Testus plus,Plus Id,Aves,+42
+2,BN00003,Testus alpha,Alpha Id,Aves,abc
+";
+        let bad_set = LabelSet::load_from_str(bad).expect("bad inat_id rows parse");
+        for i in 0..3 {
+            assert_eq!(bad_set.get(i).unwrap().inat_id, None, "row {i}");
+        }
     }
 
     #[test]

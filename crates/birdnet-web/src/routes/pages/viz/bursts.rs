@@ -124,9 +124,11 @@ pub fn burst_timeline(
     days.truncate(max_days);
 
     const W: f64 = 640.0;
-    const PAD_L: f64 = 56.0;
+    // Left gutter and header clearance sized so enlarged day labels ("8 Dec")
+    // at 390 px mobile width stay clear of the `00:00` hour tick (N26-08).
+    const PAD_L: f64 = 64.0;
     const PAD_R: f64 = 10.0;
-    const TOP: f64 = 22.0;
+    const TOP: f64 = 30.0;
     const ROW: f64 = 14.0; // a sub-lane
     const BAR: f64 = 10.0;
     const MIN_W: f64 = 4.0;
@@ -318,6 +320,8 @@ mod tests {
     /// private `clock` was replaced by the kit's (UIC-18), so a changed time shows as a changed
     /// picture. UIR-19 changed it on purpose: the hour ticks are marked times (`06:00`, was
     /// `6a`) and the closing midnight has no label; before it `(3110, 2_507_182_675_635_988_869)`.
+    /// N26-08 widened `PAD_L` (`56 -> 64`) and `TOP` (`22 -> 30`) so enlarged mobile day labels
+    /// stay clear of the `00:00` tick; before it `(3111, 16_735_637_615_115_965_336)`.
     #[test]
     fn the_timeline_is_pinned() {
         let b = [
@@ -357,7 +361,7 @@ mod tests {
         let svg = burst_timeline(&b, &legend, 7, &slots());
         assert_eq!(
             super::super::kit::pin("bursts", &svg),
-            (3111, 16_735_637_615_115_965_336),
+            (3116, 12_221_117_283_106_625_856),
             "the timeline changed"
         );
     }
@@ -403,8 +407,8 @@ mod tests {
             .iter()
             .step_by(2)
             .fold((f64::MAX, f64::MIN), |(l, h), &v| (l.min(v), h.max(v)));
-        let inner = 640.0 - 56.0 - 10.0;
-        assert!((lo - (56.0 + inner / 4.0)).abs() < 0.6, "starts at {lo}");
+        let inner = 640.0 - 64.0 - 10.0;
+        assert!((lo - (64.0 + inner / 4.0)).abs() < 0.6, "starts at {lo}");
         assert!(
             ((hi - lo) - inner / 24.0).abs() < 0.6,
             "is {} wide",

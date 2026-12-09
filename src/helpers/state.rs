@@ -490,6 +490,7 @@ pub fn init_taxonomy(
                             class: l.class.clone(),
                             order: l.order.clone(),
                             genus: l.genus().map(ToOwned::to_owned),
+                            inat_id: l.inat_id.clone(),
                         },
                     )
                 })
