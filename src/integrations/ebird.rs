@@ -113,19 +113,29 @@ async fn poll_loop(
     state: AppState,
     interval: std::time::Duration,
 ) {
+    load_cached_snapshot(&cache, &settings.scope, &state).await;
+    loop {
+        fetch_and_publish(&client, &settings, &cache, &state).await;
+        tokio::time::sleep(interval).await;
+    }
+}
+
+/// Load any on-disk cached eBird snapshot and publish it when it still covers
+/// the station's current scope.
+async fn load_cached_snapshot(cache: &std::path::Path, scope: &ebird::Scope, state: &AppState) {
     // A snapshot taken for a different scope answers the wrong question, so
     // it is discarded rather than shown: an operator who moved the station or
     // changed the region would otherwise see corroboration from where it used
     // to be.
     let cached = {
-        let path = cache.clone();
+        let path = cache.to_path_buf();
         tokio::task::spawn_blocking(move || ebird::load(&path))
             .await
             .ok()
             .flatten()
     };
     match cached {
-        Some(snapshot) if snapshot.covers(&settings.scope) => {
+        Some(snapshot) if snapshot.covers(scope) => {
             tracing::info!(
                 species = snapshot.len(),
                 age_secs = snapshot.age_secs(ebird::now_unix()),
@@ -138,44 +148,50 @@ async fn poll_loop(
         }
         None => {}
     }
+}
 
-    loop {
-        match client
-            .recent(&settings.scope, settings.back_days, ebird::now_unix())
-            .await
-        {
-            Ok(snapshot) => {
-                let species = snapshot.len();
-                let path = cache.clone();
-                let to_store = snapshot.clone();
-                let stored = tokio::task::spawn_blocking(move || ebird::store(&path, &to_store))
-                    .await
-                    .map_err(|e| e.to_string())
-                    .and_then(|r| r.map_err(|e| e.to_string()));
-                if let Err(e) = stored {
-                    // Not fatal: the snapshot is still published, it just will
-                    // not survive a restart.
-                    tracing::warn!(error = %e, "eBird snapshot could not be cached");
-                }
-                state.set_nearby(snapshot);
-                tracing::debug!(species, "eBird snapshot refreshed");
+/// Fetch one eBird snapshot, persist it to disk (best-effort), and publish it
+/// into `state`. Errors leave any previously published snapshot intact.
+async fn fetch_and_publish(
+    client: &ebird::Client,
+    settings: &ebird::Settings,
+    cache: &std::path::Path,
+    state: &AppState,
+) {
+    match client
+        .recent(&settings.scope, settings.back_days, ebird::now_unix())
+        .await
+    {
+        Ok(snapshot) => {
+            let species = snapshot.len();
+            let path = cache.to_path_buf();
+            let to_store = snapshot.clone();
+            let stored = tokio::task::spawn_blocking(move || ebird::store(&path, &to_store))
+                .await
+                .map_err(|e| e.to_string())
+                .and_then(|r| r.map_err(|e| e.to_string()));
+            if let Err(e) = stored {
+                // Not fatal: the snapshot is still published, it just will
+                // not survive a restart.
+                tracing::warn!(error = %e, "eBird snapshot could not be cached");
             }
-            // A refused key never fixes itself, so it is an error rather than
-            // a warning and it names the setting to change. Everything else is
-            // worth retrying, and the published snapshot stays published —
-            // this is the offline case the disk cache exists for.
-            Err(e @ ebird::EbirdError::Unauthorized(_)) => {
-                tracing::error!(
-                    error = %e,
-                    "eBird will keep refusing this key until it is corrected; \
-                     corroboration will stay empty"
-                );
-            }
-            Err(e) => {
-                tracing::warn!(error = %e, "eBird fetch failed; keeping the last snapshot");
-            }
+            state.set_nearby(snapshot);
+            tracing::debug!(species, "eBird snapshot refreshed");
         }
-        tokio::time::sleep(interval).await;
+        // A refused key never fixes itself, so it is an error rather than
+        // a warning and it names the setting to change. Everything else is
+        // worth retrying, and the published snapshot stays published —
+        // this is the offline case the disk cache exists for.
+        Err(e @ ebird::EbirdError::Unauthorized(_)) => {
+            tracing::error!(
+                error = %e,
+                "eBird will keep refusing this key until it is corrected; \
+                 corroboration will stay empty"
+            );
+        }
+        Err(e) => {
+            tracing::warn!(error = %e, "eBird fetch failed; keeping the last snapshot");
+        }
     }
 }
 
@@ -199,4 +215,98 @@ fn resolve_decimal_env(key: &str) -> Option<f64> {
     std::env::var(key)
         .ok()
         .and_then(|raw| birdnet_core::config::locale::parse_decimal(&raw).ok())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::integrations::test_support::config_with;
+
+    fn stub_http(status: &'static str, body: &'static str) -> String {
+        use std::io::{Read as _, Write as _};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut s) = stream else { return };
+                let mut buf = [0_u8; 4096];
+                let _ = s.read(&mut buf);
+                let reply = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\n\
+                     Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = s.write_all(reply.as_bytes());
+            }
+        });
+        format!("http://{addr}")
+    }
+
+    #[test]
+    fn spawn_ebird_poll_returns_none_without_key_or_when_unusable() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = AppState::new(dir.path().join("birds.db")).unwrap();
+        assert!(spawn_ebird_poll(None, state.clone()).is_none());
+        let no_coords = config_with(&[("EBIRD_API_KEY", "test-key")]);
+        assert!(spawn_ebird_poll(Some(&no_coords), state).is_none());
+    }
+
+    #[tokio::test]
+    async fn ebird_fetch_publishes_caches_and_preserves_snapshot_on_errors() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = AppState::new(dir.path().join("birds.db")).unwrap();
+        let cache = ebird::cache_path(dir.path());
+        let cfg = config_with(&[
+            ("EBIRD_API_KEY", "test-key"),
+            ("LATITUDE", "52.52"),
+            ("LONGITUDE", "13.40"),
+            ("EBIRD_DIST_KM", "25"),
+            ("EBIRD_BACK_DAYS", "7"),
+        ]);
+        let settings = resolve_settings(Some(&cfg)).unwrap().unwrap();
+
+        // Missing cache is a quiet no-op.
+        load_cached_snapshot(&cache, &settings.scope, &state).await;
+        assert!(state.nearby().is_none());
+
+        // 200 OK publishes and writes the disk cache.
+        let body =
+            r#"[{"sciName":"Pica pica","comName":"Eurasian Magpie","obsDt":"2026-10-20 08:00"}]"#;
+        let ok_client =
+            ebird::Client::new(settings.api_key.clone(), Some(stub_http("200 OK", body))).unwrap();
+        fetch_and_publish(&ok_client, &settings, &cache, &state).await;
+        assert_eq!(state.nearby().expect("published").len(), 1);
+        assert!(cache.exists(), "snapshot written to disk cache");
+
+        // Fresh state reloads the matching cache immediately; mismatched scope ignores it.
+        let state2 = AppState::new(dir.path().join("birds2.db")).unwrap();
+        load_cached_snapshot(&cache, &settings.scope, &state2).await;
+        assert_eq!(state2.nearby().expect("loaded from cache").len(), 1);
+
+        let other_cfg = config_with(&[("EBIRD_API_KEY", "test-key"), ("EBIRD_REGION", "US-NY")]);
+        let other_settings = resolve_settings(Some(&other_cfg)).unwrap().unwrap();
+        let state3 = AppState::new(dir.path().join("birds3.db")).unwrap();
+        load_cached_snapshot(&cache, &other_settings.scope, &state3).await;
+        assert!(
+            state3.nearby().is_none(),
+            "cache for a different scope must be ignored"
+        );
+
+        // 401 and 503 preserve the previously published snapshot.
+        let unauth = ebird::Client::new(
+            settings.api_key.clone(),
+            Some(stub_http("401 Unauthorized", "{}")),
+        )
+        .unwrap();
+        fetch_and_publish(&unauth, &settings, &cache, &state).await;
+        assert_eq!(state.nearby().expect("kept after 401").len(), 1);
+
+        let err503 = ebird::Client::new(
+            settings.api_key.clone(),
+            Some(stub_http("503 Service Unavailable", "")),
+        )
+        .unwrap();
+        fetch_and_publish(&err503, &settings, &cache, &state).await;
+        assert_eq!(state.nearby().expect("kept after 503").len(), 1);
+    }
 }

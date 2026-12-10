@@ -1082,4 +1082,121 @@ mod tests {
         );
         assert!(state.image_cache().is_some());
     }
+
+    #[test]
+    fn image_cache_falls_back_to_wikipedia_when_flickr_key_missing_and_respects_offline() {
+        let tmp = tempfile::tempdir().unwrap();
+        let db_path = tmp.path().join("birds.db");
+        let mut offline_cli = default_cli();
+        offline_cli.offline = true;
+        let state = init_image_cache(test_state(), &offline_cli, None, &db_path);
+        assert!(
+            state.image_cache().is_none(),
+            "--offline disables image cache"
+        );
+
+        // Misconfigured Flickr (no API key) falls back to Wikipedia rather than None.
+        let cli = default_cli();
+        let cfg = config_with(&[
+            ("IMAGE_CACHE_DIR", tmp.path().to_str().unwrap()),
+            ("IMAGE_PROVIDER", "flickr"),
+        ]);
+        let state = init_image_cache(test_state(), &cli, Some(&cfg), &db_path);
+        assert!(
+            state.image_cache().is_some(),
+            "misconfigured Flickr should fall back to Wikipedia"
+        );
+    }
+
+    #[test]
+    fn observed_names_reads_stored_species_and_handles_missing_table() {
+        let state = test_state();
+        state.with_db(|conn| {
+            conn.execute(
+                "INSERT INTO detections \
+                 (Date, Time, Sci_Name, Com_Name, Confidence, Lat, Lon, Cutoff, Week, Sens, Overlap, File_Name) \
+                 VALUES ('2026-06-01', '08:00:00', 'Pica pica', 'Eurasian Magpie', 0.9, 51.5, 0.0, 0.5, 22, 1.0, 0.0, 'm.wav')",
+                [],
+            )
+            .unwrap();
+        });
+        let names = super::observed_names(&state);
+        assert_eq!(
+            names,
+            vec![("Pica pica".to_owned(), "Eurasian Magpie".to_owned())]
+        );
+
+        // Dropped species_summary + detections tables degrade gracefully to an empty Vec.
+        state.with_db(|conn| {
+            conn.execute("DROP TABLE species_summary", []).unwrap();
+            conn.execute("DROP TABLE detections", []).unwrap();
+        });
+        assert!(super::observed_names(&state).is_empty());
+    }
+
+    #[test]
+    fn init_species_codes_and_taxonomy_parse_v3_csv_and_skip_missing_files() {
+        let tmp = tempfile::tempdir().unwrap();
+        let csv = tmp.path().join("v3_labels.csv");
+        std::fs::write(
+            &csv,
+            "idx;birdnet_id;sci_name;com_name;ebird_code;class;order;inat_id\n\
+             0;BN00001;Pica pica;Eurasian Magpie;eurmag1;Aves;Passeriformes;8232\n",
+        )
+        .unwrap();
+        let cfg = config_with(&[
+            ("LABELS_PATH", csv.to_str().unwrap()),
+            (
+                "METADATA_LABELS_PATH",
+                tmp.path().join("missing_meta.txt").to_str().unwrap(),
+            ),
+        ]);
+        let cli = default_cli();
+        let state = super::init_species_codes(test_state(), &cli, Some(&cfg));
+        assert_eq!(state.ebird_species_code("Pica pica"), Some("eurmag1"));
+        let state = super::init_taxonomy(state, &cli, Some(&cfg));
+        let taxon = state.taxon("Pica pica").expect("taxonomy loaded");
+        assert_eq!(taxon.class.as_deref(), Some("Aves"));
+        assert_eq!(taxon.order.as_deref(), Some("Passeriformes"));
+        assert_eq!(taxon.inat_id.as_deref(), Some("8232"));
+
+        // Unreadable classifier label file leaves taxonomy empty without erroring.
+        let bad_cfg =
+            config_with(&[("LABELS_PATH", tmp.path().join("nope.csv").to_str().unwrap())]);
+        let state = super::init_taxonomy(test_state(), &cli, Some(&bad_cfg));
+        assert!(state.taxon("Pica pica").is_none());
+    }
+
+    #[cfg(feature = "analytics")]
+    #[test]
+    fn build_state_with_analytics_respects_opt_out_and_explicit_path() {
+        let tmp = tempfile::tempdir().unwrap();
+        let db = tmp.path().join("birds.db");
+        let server_cfg = birdnet_web::server::ServerConfig {
+            addr: "127.0.0.1:0".parse().unwrap(),
+            db_path: db,
+        };
+
+        // 1. Empty --analytics-db opts out without creating a DuckDB file.
+        let mut opt_out_cli = default_cli();
+        opt_out_cli.analytics_db = Some(std::path::PathBuf::new());
+        let state = super::build_state_with_analytics(&opt_out_cli, None, &server_cfg)
+            .expect("opt-out succeeds");
+        assert!(!state.has_analytics());
+        assert!(!tmp.path().join("birds.duckdb").exists());
+
+        // 2. Explicit --analytics-db opens DuckDB analytics.
+        let analytics_file = tmp.path().join("custom.duckdb");
+        let mut cli = default_cli();
+        cli.analytics_db = Some(analytics_file.clone());
+        let state = super::build_state_with_analytics(&cli, None, &server_cfg)
+            .expect("explicit analytics path succeeds");
+        assert!(state.has_analytics());
+        assert!(analytics_file.exists());
+
+        // 3. run_refresh_extension refuses when no analytics path is configured.
+        let err = super::run_refresh_extension(&default_cli(), None)
+            .expect_err("unconfigured analytics path must fail");
+        assert!(err.to_string().contains("no analytics database configured"));
+    }
 }

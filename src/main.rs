@@ -232,42 +232,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     );
 
     // Load configuration (optional — may not exist on fresh installs).
-    let config = match birdnet_core::config::Config::load_from(&cli.config) {
-        Ok(c) => {
-            tracing::info!(model = c.get_or("MODEL", "unknown"), "configuration loaded");
-            // A key nothing reads is a setting the operator believes is in
-            // force and is not: say so here, where the journal is read, as
-            // well as in the doctor.
-            let unknown_keys = c.unknown_keys();
-            for unknown in &unknown_keys {
-                tracing::warn!(
-                    key = %unknown.key,
-                    config = %cli.config.display(),
-                    "{unknown}"
-                );
-            }
-            // A BirdNET-Pi file copied across as it is draws forty of those.
-            // The lines above each say what to do; this says that there is a
-            // way to do all of it at once.
-            if unknown_keys
-                .iter()
-                .filter(|u| u.birdnet_pi.is_some())
-                .count()
-                >= 5
-            {
-                tracing::info!(
-                    config = %cli.config.display(),
-                    "this looks like a BirdNET-Pi birdnet.conf: Station, Data in the browser, or \
-                     `--import-birdnet-pi-conf`, reads it and shows what each setting becomes here"
-                );
-            }
-            Some(c)
-        }
-        Err(e) => {
-            tracing::warn!(error = %e, "config not loaded, using defaults");
-            None
-        }
-    };
+    let config = inspect_startup_config(
+        &cli.config,
+        birdnet_core::config::Config::load_from(&cli.config),
+    );
 
     for unknown in helpers::env_keys::unknown_env_vars() {
         tracing::warn!(name = %unknown.name, "{unknown}");
@@ -277,22 +245,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // with no `--model`, `MODEL_PATH` or watch directory looks in its model
     // directory for the default classifier and uses a stream directory of its
     // own, instead of starting with the web page and no listening.
-    if matches!(
-        dispatch_subcommand(&cli),
-        Action::RunServer | Action::Doctor(_)
-    ) {
-        let applied = helpers::station_defaults::apply(&mut cli, config.as_ref());
-        if applied.classifier {
-            tracing::info!(
-                model = ?cli.model,
-                range_filter = applied.range_filter,
-                "no classifier is configured; using the BirdNET V2.4 installed in the model directory"
-            );
-        }
-        if let Some(dir) = &applied.watch_dir {
-            tracing::info!(dir = %dir.display(), "no watch directory is configured; capture segments go here");
-        }
-    }
+    apply_station_defaults(&mut cli, config.as_ref());
 
     // Maintenance commands and the doctor preflight each run and exit before
     // any subsystem is constructed. The decision is a pure function so its
@@ -404,6 +357,65 @@ fn restart_in_place() {
 
 #[cfg(not(unix))]
 fn restart_in_place() {}
+
+/// Log the outcome of loading `birdnet.conf` at startup, warning on unknown
+/// keys and hinting at `--import-birdnet-pi-conf` when five or more legacy
+/// BirdNET-Pi keys appear.
+fn inspect_startup_config(
+    path: &std::path::Path,
+    loaded: Result<birdnet_core::config::Config, birdnet_core::config::ConfigError>,
+) -> Option<birdnet_core::config::Config> {
+    match loaded {
+        Ok(c) => {
+            tracing::info!(model = c.get_or("MODEL", "unknown"), "configuration loaded");
+            let unknown_keys = c.unknown_keys();
+            for unknown in &unknown_keys {
+                tracing::warn!(
+                    key = %unknown.key,
+                    config = %path.display(),
+                    "{unknown}"
+                );
+            }
+            if unknown_keys
+                .iter()
+                .filter(|u| u.birdnet_pi.is_some())
+                .count()
+                >= 5
+            {
+                tracing::info!(
+                    config = %path.display(),
+                    "this looks like a BirdNET-Pi birdnet.conf: Station, Data in the browser, or \
+                     `--import-birdnet-pi-conf`, reads it and shows what each setting becomes here"
+                );
+            }
+            Some(c)
+        }
+        Err(e) => {
+            tracing::warn!(error = %e, "config not loaded, using defaults");
+            None
+        }
+    }
+}
+
+/// Apply installed station defaults when running the server or `--doctor`.
+fn apply_station_defaults(cli: &mut Cli, config: Option<&birdnet_core::config::Config>) {
+    if matches!(
+        dispatch_subcommand(cli),
+        Action::RunServer | Action::Doctor(_)
+    ) {
+        let applied = helpers::station_defaults::apply(cli, config);
+        if applied.classifier {
+            tracing::info!(
+                model = ?cli.model,
+                range_filter = applied.range_filter,
+                "no classifier is configured; using the BirdNET V2.4 installed in the model directory"
+            );
+        }
+        if let Some(dir) = &applied.watch_dir {
+            tracing::info!(dir = %dir.display(), "no watch directory is configured; capture segments go here");
+        }
+    }
+}
 
 /// The log filter a `SIGHUP` applies: the startup rule, read again.
 ///
@@ -650,5 +662,82 @@ mod tests {
                 .0
                 .starts_with("error")
         );
+    }
+
+    #[test]
+    fn dispatch_subcommand_covers_remaining_maintenance_flags() {
+        assert_eq!(
+            dispatch_subcommand(&cli(&["--apply-config", "/tmp/new.conf"])),
+            Action::ApplyConfig
+        );
+        assert_eq!(
+            dispatch_subcommand(&cli(&["--verify-extension"])),
+            Action::VerifyExtension
+        );
+        assert_eq!(
+            dispatch_subcommand(&cli(&["--channel-report"])),
+            Action::ChannelReport
+        );
+        assert_eq!(
+            dispatch_subcommand(&cli(&["--rebuild-species-summary"])),
+            Action::RebuildSpeciesSummary
+        );
+        assert_eq!(
+            dispatch_subcommand(&cli(&["--decrypt-backup", "/tmp/backup.enc"])),
+            Action::DecryptBackup
+        );
+        assert_eq!(
+            dispatch_subcommand(&cli(&["--install-model", "birdnet-v301"])),
+            Action::InstallModel
+        );
+        assert_eq!(
+            dispatch_subcommand(&cli(&["--switch-classifier", "birdnet-v301"])),
+            Action::SwitchClassifier
+        );
+        assert_eq!(
+            dispatch_subcommand(&cli(&["--support-bundle", "/tmp/bundle.tar.gz"])),
+            Action::SupportBundle
+        );
+    }
+
+    #[test]
+    fn load_startup_config_and_apply_station_defaults_handle_missing_clean_and_legacy_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("absent.conf");
+        assert!(
+            super::inspect_startup_config(
+                &missing,
+                birdnet_core::config::Config::load_from(&missing)
+            )
+            .is_none()
+        );
+
+        // Legacy BirdNET-Pi file triggers the >=5 unknown BirdNET-Pi keys hint path.
+        let legacy = dir.path().join("legacy.conf");
+        std::fs::write(
+            &legacy,
+            "EXTRACTION_LENGTH=15\n\
+             REC_CARD=default\n\
+             BIRDNET_SERVER=0\n\
+             PURGE_DB_DAYS=30\n\
+             CHANNELS=1\n\
+             MODEL=birdnet-v24\n",
+        )
+        .unwrap();
+        let cfg = super::inspect_startup_config(
+            &legacy,
+            birdnet_core::config::Config::load_from(&legacy),
+        )
+        .expect("legacy config loads");
+        assert_eq!(cfg.get("MODEL"), Some("birdnet-v24"));
+
+        // Non-server subcommand skips station defaults; server/doctor applies them cleanly.
+        let mut check_cli = cli(&["--check-db"]);
+        super::apply_station_defaults(&mut check_cli, Some(&cfg));
+        assert!(check_cli.watch_dir.is_none());
+
+        let mut server_cli = cli(&[]);
+        super::apply_station_defaults(&mut server_cli, Some(&cfg));
+        assert!(server_cli.watch_dir.is_some());
     }
 }

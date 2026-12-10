@@ -363,4 +363,39 @@ mod tests {
         let solar = schedule::parse_schedule_config(&c, None);
         log_schedule(&c, &solar);
     }
+
+    #[test]
+    fn start_capture_manager_spawns_and_stops_multi_stream_supervisor_cleanly() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cli = Cli::parse_from(["birdnet-behavior"]);
+        cli.watch_dir = Some(dir.path().to_path_buf());
+        // Two RTSP sources + an out-of-range watchdog knob exercises multi-stream
+        // startup, watchdog adjustment logging, source wrapping, and clean drop.
+        cli.rtsp_urls = vec![
+            "rtsp://127.0.0.1:1/cam1".to_owned(),
+            "rtsp://127.0.0.1:1/cam2".to_owned(),
+        ];
+        let cfg = birdnet_core::config::Config::parse(
+            "SEGMENT_DURATION=15\nWATCHDOG_CHECK_INTERVAL_SECS=1\nWATCHDOG_MAX_BACKOFF_SECS=1\n",
+        )
+        .unwrap();
+        let status = new_capture_status();
+        let control = new_capture_control();
+        let live_audio = birdnet_core::audio::capture::new_live_audio_hub();
+
+        let handle = start_capture_manager(
+            &cli,
+            Some(&cfg),
+            None,
+            SharedMetrics::default(),
+            status,
+            control,
+            Some(&live_audio),
+        )
+        .expect("configured RTSP sources must spawn a CaptureHandle");
+
+        // Give the supervisor thread a brief moment to run its first tick, then drop cleanly.
+        std::thread::sleep(Duration::from_millis(50));
+        drop(handle);
+    }
 }

@@ -105,4 +105,58 @@ mod tests {
         assert_eq!(map.len(), 1, "{map:?}");
         assert_eq!(map.get("plughw:1,0").map(String::as_str), Some("PRO"));
     }
+
+    #[test]
+    fn record_boot_tracks_clean_restarts_and_flags_vanished_history() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = dir.path().join("birdnet.conf");
+        let db = dir.path().join("birds.db");
+        let state = birdnet_web::state::AppState::new(db.clone()).unwrap();
+
+        // First boot with no pre-existing DB records cleanly with zero anomalies.
+        let first = super::record_boot(&cfg, &db, false, &state);
+        assert!(first.is_empty(), "first boot has no prior start: {first:?}");
+
+        // Seed a detection + USB ALSA audio source, then record a steady boot.
+        state.with_db(|conn| {
+            use birdnet_db::audio_sources::{AudioSourceStore as _, NewAudioSource, SourceKind};
+            conn.execute(
+                "INSERT INTO detections \
+                 (Date, Time, Sci_Name, Com_Name, Confidence, Lat, Lon, Cutoff, Week, Sens, Overlap, File_Name) \
+                 VALUES ('2026-06-01', '08:00:00', 'Pica pica', 'Eurasian Magpie', 0.9, 51.5, 0.0, 0.5, 22, 1.0, 0.0, 'm.wav')",
+                [],
+            )
+            .unwrap();
+            conn.insert(&NewAudioSource::defaults(
+                "mic1",
+                SourceKind::UsbAlsa,
+                "plughw:CARD=MINI,DEV=0",
+            ))
+            .unwrap();
+        });
+        let steady = super::record_boot(&cfg, &db, true, &state);
+        assert!(steady.is_empty(), "growing DB has no anomalies: {steady:?}");
+
+        // Simulate a wiped/unmounted volume: db_present=false after history existed.
+        let fresh_db = dir.path().join("fresh.db");
+        let fresh_state = birdnet_web::state::AppState::new(fresh_db).unwrap();
+        let vanished = super::record_boot(&cfg, &db, false, &fresh_state);
+        assert!(
+            !vanished.is_empty(),
+            "missing database after a previous boot with detections must raise an anomaly"
+        );
+    }
+
+    #[test]
+    fn record_boot_survives_unwritable_journal_path() {
+        let dir = tempfile::tempdir().unwrap();
+        // A regular file where a directory is expected makes journal write fail.
+        let blocker = dir.path().join("not_a_dir");
+        std::fs::write(&blocker, b"x").unwrap();
+        let cfg = blocker.join("birdnet.conf");
+        let db = dir.path().join("birds.db");
+        let state = birdnet_web::state::AppState::new(db.clone()).unwrap();
+        let anomalies = super::record_boot(&cfg, &db, true, &state);
+        assert!(anomalies.is_empty());
+    }
 }

@@ -198,11 +198,11 @@ handled	src/integrations/acoustic_health.rs	sample_once	match-err	match state.wi
 handled	src/integrations/acoustic_health.rs	sample_once	match-err	match state.with_db(|conn| { record_observation(conn, &date, hour, &source, &assessment.bands, broadband) }) {
 handled	src/integrations/acoustic_health.rs	spawn_acoustic_health	match-err	match pruner.with_db(|conn| birdnet_db::audio_levels::prune(conn, KEEP_DAYS)) { Err .. }
 handled	src/integrations/acoustic_health.rs	spawn_acoustic_health	match-err	match tokio::task::spawn_blocking(move || { let mut w = watch; let outcome = sample_once(&probe, &dir, &mut w)
-handled	src/integrations/deadman.rs	spawn_detection_deadman	unwrap_or	tokio::task::spawn_blocking(move || { db_state.with_db(|conn| { birdnet_db::sqlite::seconds_since_last_detecti
-handled	src/integrations/deadman.rs	spawn_detection_deadman	unwrap_or	tokio::task::spawn_blocking(move || { effort_state.with_db(|conn| { birdnet_db::sqlite::total_recording_second
-handled	src/integrations/deadman.rs	spawn_detection_deadman	unwrap_or_else	birdnet_db::sqlite::seconds_since_last_detection(conn).unwrap_or_else(|e| { tracing::debug!(error = %e, "deadm
-handled	src/integrations/deadman.rs	spawn_detection_deadman	unwrap_or_else	birdnet_db::sqlite::total_recording_seconds(conn).unwrap_or_else(|e| { tracing::debug!(error = %e, "deadman ef
-cache	src/integrations/ebird.rs	poll_loop	ok	tokio::task::spawn_blocking(move || ebird::load(&path)) .await .ok()
+handled	src/integrations/deadman.rs	poll_once	unwrap_or	tokio::task::spawn_blocking(move || { db_state.with_db(|conn| { birdnet_db::sqlite::seconds_since_last_detecti
+handled	src/integrations/deadman.rs	poll_once	unwrap_or	tokio::task::spawn_blocking(move || { effort_state.with_db(|conn| { birdnet_db::sqlite::total_recording_second
+handled	src/integrations/deadman.rs	poll_once	unwrap_or_else	birdnet_db::sqlite::seconds_since_last_detection(conn).unwrap_or_else(|e| { tracing::debug!(error = %e, "deadm
+handled	src/integrations/deadman.rs	poll_once	unwrap_or_else	birdnet_db::sqlite::total_recording_seconds(conn).unwrap_or_else(|e| { tracing::debug!(error = %e, "deadman ef
+cache	src/integrations/ebird.rs	load_cached_snapshot	ok	tokio::task::spawn_blocking(move || ebird::load(&path)) .await .ok()
 setting-default	src/integrations/email.rs	create_email_notifier	ok	ensure_settings_table(conn).ok()
 setting-default	src/integrations/email.rs	create_email_notifier	unwrap_or	s(get_or(conn, "email_cooldown_secs", "300"), "300") .parse::<u64>() .unwrap_or(300)
 setting-default	src/integrations/email.rs	create_email_notifier	unwrap_or	s(get_or(conn, "email_min_confidence", "0.80"), "0.80") .parse::<f64>() .unwrap_or(0.80)
@@ -219,10 +219,10 @@ omitted	src/integrations/station_health.rs	sample_metric	ok	birdnet_db::sqlite::
 omitted	src/integrations/station_health.rs	sample_metric	ok	birdnet_db::sqlite::seconds_since_last_detection(conn) .ok()
 handled	src/integrations/station_health.rs	spawn_station_health	let-ok	let Ok(..) = tokio::task::spawn_blocking(move || evaluate(&probe_state)).await
 handled	src/integrations/store_forward.rs	apply_disposition	match-err	match birdnet_db::outbound_queue::mark_failure(conn, id, &error, now) { Err .. }
-write-outcome	src/integrations/weather.rs	poll_loop	is_ok	conn.upsert(row).is_ok()
-write-outcome	src/integrations/weather.rs	poll_loop	unwrap_or	conn.prune_older_than_days(RETENTION_DAYS).unwrap_or(0)
-handled	src/weekly_report.rs	weekly_report_loop	match-err	match state.run_blocking(build_weekly_report).await { Err .. }
-handled	src/weekly_report.rs	weekly_report_loop	match-err	match state.run_blocking(move |s| already_sent(s, now_secs)).await { Err .. }
+write-outcome	src/integrations/weather.rs	fetch_and_store	is_ok	conn.upsert(row).is_ok()
+write-outcome	src/integrations/weather.rs	fetch_and_store	unwrap_or	conn.prune_older_than_days(RETENTION_DAYS).unwrap_or(0)
+handled	src/weekly_report.rs	weekly_report_tick	match-err	match state.run_blocking(build_weekly_report).await { Err .. }
+handled	src/weekly_report.rs	weekly_report_tick	match-err	match state.run_blocking(move |s| already_sent(s, now_secs)).await { Err .. }
 decoration	crates/birdnet-web/src/display.rs	load	ok	birdnet_db::settings::get(conn, key).ok()
 setting-default	crates/birdnet-web/src/routes/admin/migration/clip_import.rs	setup	ok	birdnet_db::settings::get_or(conn, key, "") .ok()
 handled	crates/birdnet-web/src/routes/admin/migration/clip_import.rs	run_handler	match-err	match setup_state .with_db(|conn| clips::protect_imported(conn, &setup.protected, true)) { Err .. }

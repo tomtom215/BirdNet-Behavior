@@ -45,7 +45,7 @@ fn state_with_dirty_history(dir: &std::path::Path) -> AppState {
     // range and render an empty state that this test could not tell from a
     // working one.
     let today: String = conn
-        .query_row("SELECT date('now')", [], |r| r.get(0))
+        .query_row("SELECT date('now', 'localtime')", [], |r| r.get(0))
         .expect("today");
     for back in 0..30 {
         for (hour, sci, com) in [
@@ -182,9 +182,11 @@ async fn placeable_rows_still_reach_the_dashboards() {
     // trend is of complete days: today's partial count is not a row.
     let (yesterday, today): (String, String) = rusqlite::Connection::open_in_memory()
         .unwrap()
-        .query_row("SELECT date('now','-1 day'), date('now')", [], |r| {
-            Ok((r.get(0)?, r.get(1)?))
-        })
+        .query_row(
+            "SELECT date('now', 'localtime', '-1 day'), date('now', 'localtime')",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
         .unwrap();
     assert!(
         body.contains(&yesterday),

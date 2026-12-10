@@ -593,6 +593,7 @@ mod tests {
         let leaky = "/etc/birdnet/secret/client.key: no usable private key; broker 10.1.2.3:8883";
         let errors = [
             MqttError::Connection(leaky.to_owned()),
+            MqttError::ConnAck(birdnet_integrations::mqtt::ConnAckError::Unknown(5)),
             MqttError::Io(std::io::Error::other(leaky)),
             MqttError::Encode(leaky.to_owned()),
             MqttError::Protocol(leaky.to_owned()),
@@ -611,6 +612,122 @@ mod tests {
         // learns which kind of fault it is.
         let distinct: std::collections::HashSet<_> =
             errors.iter().map(super::public_reason).collect();
-        assert!(distinct.len() >= 5, "{distinct:?}");
+        assert!(distinct.len() >= 6, "{distinct:?}");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn tick_presence_connects_keeps_alive_and_backs_off_on_failures() {
+        let state = crate::integrations::test_support::test_state();
+        let (port, _seen) = spawn_stub_broker();
+        let config = MqttConfig {
+            host: "127.0.0.1".to_owned(),
+            port,
+            topic_prefix: "garden".to_owned(),
+            client_id: "station-presence".to_owned(),
+            timeout_ms: 2_000,
+            ..MqttConfig::default()
+        };
+
+        let mut backoff = RECONNECT_MIN;
+        let mut next_attempt = Instant::now();
+
+        // Future next_attempt skips the connection attempt entirely.
+        let future_gate = Instant::now() + Duration::from_secs(60);
+        let mut gated_next = future_gate;
+        assert!(
+            tick_presence(&state, &config, None, &mut backoff, &mut gated_next)
+                .await
+                .is_none()
+        );
+        assert_eq!(gated_next, future_gate);
+
+        // Open a real presence session against the stub broker and keep it alive.
+        let session = tick_presence(&state, &config, None, &mut backoff, &mut next_attempt).await;
+        assert!(session.is_some(), "connects to stub broker");
+        assert_eq!(state.metrics().snapshot().mqtt_connected, Some(true));
+
+        let session =
+            tick_presence(&state, &config, session, &mut backoff, &mut next_attempt).await;
+        assert!(session.is_some(), "keepalive succeeds on healthy broker");
+
+        // Graceful shutdown closes the session cleanly.
+        if let Some(open) = session {
+            tokio::task::spawn_blocking(move || open.shutdown())
+                .await
+                .unwrap()
+                .expect("shutdown sends offline notice");
+        }
+
+        // Unreachable broker records disconnected + error and doubles backoff.
+        let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let closed_port = closed.local_addr().unwrap().port();
+        drop(closed);
+        let bad_cfg = MqttConfig {
+            host: "127.0.0.1".to_owned(),
+            port: closed_port,
+            timeout_ms: 500,
+            ..config
+        };
+        let mut bad_backoff = RECONNECT_MIN;
+        let mut bad_next = Instant::now();
+        let failed = tick_presence(&state, &bad_cfg, None, &mut bad_backoff, &mut bad_next).await;
+        assert!(failed.is_none());
+        assert_eq!(state.metrics().mqtt_connected(), Some(false));
+        assert!(state.metrics().mqtt_last_error().is_some());
+        assert_eq!(bad_backoff, next_backoff(RECONNECT_MIN));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn spawn_mqtt_presence_handles_none_and_clean_shutdown() {
+        let state = crate::integrations::test_support::test_state();
+        // None is an immediate no-op.
+        spawn_mqtt_presence(state.clone(), None);
+        assert_eq!(state.metrics().snapshot().mqtt_connected, None);
+
+        let (port, seen) = spawn_stub_broker();
+        let config = MqttConfig {
+            host: "127.0.0.1".to_owned(),
+            port,
+            topic_prefix: "garden".to_owned(),
+            client_id: "station".to_owned(),
+            timeout_ms: 2_000,
+            ..MqttConfig::default()
+        };
+        let handle = std::sync::Arc::new(birdnet_integrations::mqtt::MqttClient::new(config));
+        spawn_mqtt_presence(state.clone(), Some(handle));
+
+        // Wait up to 3s for the spawned task to connect and publish `online`.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        while state.metrics().snapshot().mqtt_connected != Some(true)
+            && tokio::time::Instant::now() < deadline
+        {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert_eq!(state.metrics().snapshot().mqtt_connected, Some(true));
+
+        // Trigger shutdown; the presence loop should publish `offline` and clear connected.
+        state.begin_shutdown();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        while state.metrics().snapshot().mqtt_connected != Some(false)
+            && tokio::time::Instant::now() < deadline
+        {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert_eq!(state.metrics().snapshot().mqtt_connected, Some(false));
+        let statuses: Vec<String> = seen
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(t, _, _)| t == "garden/status")
+            .map(|(_, p, _)| p.clone())
+            .collect();
+        assert!(
+            statuses.iter().any(|p| p == "online"),
+            "expected online publish: {statuses:?}"
+        );
+        assert!(
+            statuses.iter().any(|p| p == "offline"),
+            "expected offline notice on shutdown: {statuses:?}"
+        );
     }
 }

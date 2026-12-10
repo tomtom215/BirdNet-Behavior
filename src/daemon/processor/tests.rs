@@ -5264,4 +5264,217 @@ mod unit_tests {
         assert_eq!(rows[0].2, 2);
         assert!((rows[0].3 - 5.0).abs() < 1e-5);
     }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn event_processor_dispatches_apprise_birdweather_email_and_mqtt_and_logs_outcomes() {
+        use birdnet_core::audio::extraction::ExtractionConfig;
+        use birdnet_core::detection::daemon::DetectionEvent;
+        use birdnet_core::detection::types::Detection;
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        // 1. Apprise stub: first call 400 (non-retryable -> releases cooldown & logs failed), next two 200 (logs sent).
+        let apprise_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let apprise_port = apprise_listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            for status in ["400 Bad Request", "200 OK", "200 OK"] {
+                let Ok((mut sock, _)) = apprise_listener.accept().await else {
+                    return;
+                };
+                let mut buf = [0_u8; 4096];
+                let _ = sock.read(&mut buf).await;
+                let resp = format!("HTTP/1.1 {status}\r\nContent-Length: 2\r\n\r\nok");
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        // 2. BirdWeather stub: first 200 (sent), second 422 (permanent failed), third 503 (queued).
+        let bw_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let bw_port = bw_listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            for (status, body) in [
+                ("200 OK", r#"{"success":true,"detection":{"id":1}}"#),
+                ("422 Unprocessable Entity", r#"{"error":"invalid payload"}"#),
+                ("503 Service Unavailable", r#"{"error":"overloaded"}"#),
+            ] {
+                let Ok((mut sock, _)) = bw_listener.accept().await else {
+                    return;
+                };
+                let mut buf = [0_u8; 4096];
+                let _ = sock.read(&mut buf).await;
+                let resp = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        // 3. Closed loopback port for deterministic Email & MQTT failure logging.
+        let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let closed_port = closed.local_addr().unwrap().port();
+        drop(closed);
+
+        let tmp = tempfile::tempdir().unwrap();
+        let state = birdnet_web::state::AppState::new(tmp.path().join("birds.db")).unwrap();
+        let broadcast = state.detection_broadcast();
+
+        let apprise = Arc::new(tokio::sync::Mutex::new(
+            birdnet_integrations::apprise::Client::new(
+                &format!("http://127.0.0.1:{apprise_port}/notify"),
+                birdnet_integrations::apprise::NotifyConfig {
+                    min_confidence: 0.5,
+                    cooldown: std::time::Duration::from_secs(300),
+                    ..birdnet_integrations::apprise::NotifyConfig::default()
+                },
+            )
+            .unwrap(),
+        ));
+        let birdweather = birdnet_integrations::birdweather::Client::new("tok", 51.5, -0.1)
+            .unwrap()
+            .with_base_url(&format!("http://127.0.0.1:{bw_port}"));
+        let email = Arc::new(
+            birdnet_integrations::email::EmailNotifier::new(
+                birdnet_integrations::email::EmailConfig {
+                    smtp_host: "127.0.0.1".to_owned(),
+                    smtp_port: closed_port,
+                    username: String::new(),
+                    password: String::new(),
+                    from_address: "station@example.test".to_owned(),
+                    to_address: "ops@example.test".to_owned(),
+                    from_name: None,
+                    use_starttls: false,
+                    min_confidence: 0.5,
+                    cooldown_secs: 0,
+                },
+            )
+            .unwrap(),
+        );
+        let mqtt = Arc::new(birdnet_integrations::mqtt::MqttClient::new(
+            birdnet_integrations::mqtt::MqttConfig {
+                host: "127.0.0.1".to_owned(),
+                port: closed_port,
+                timeout_ms: 500,
+                ..birdnet_integrations::mqtt::MqttConfig::default()
+            },
+        ));
+
+        let now = i64::try_from(
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_secs(),
+        )
+        .unwrap();
+        let civil = birdnet_core::civil::civil_from_unix_secs(
+            now + birdnet_db::clock::local_utc_offset_secs(),
+        );
+        let date = format!("{:04}-{:02}-{:02}", civil.year, civil.month, civil.day);
+
+        let (tx, rx) = mpsc::channel();
+        for (i, (time, sci, com)) in [
+            ("10:00:00", "Pica pica", "Eurasian Magpie"),
+            ("10:01:00", "Turdus merula", "Eurasian Blackbird"),
+            ("10:02:00", "Erithacus rubecula", "European Robin"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            tx.send(DetectionEvent {
+                detection: Detection {
+                    date: date.clone(),
+                    time: time.to_owned(),
+                    scientific_name: sci.to_owned(),
+                    common_name: com.to_owned(),
+                    confidence: 0.92,
+                    start: 0.0,
+                    stop: 3.0,
+                    week: 20,
+                    file_name_extr: None,
+                    model_id: Some("birdnet-v24".into()),
+                    agreeing_models: Some(1),
+                    model_scores: Vec::new(),
+                },
+                source_file: tmp.path().join(format!("seg-{i}.wav")),
+                latency_ms: 15,
+                correlation_id: format!("fanout-{i}"),
+                lease: None,
+                out_of_range: None,
+                embedding: None,
+            })
+            .unwrap();
+        }
+        drop(tx);
+
+        let provenance = test_provenance(&state);
+        let filter = birdnet_integrations::notification::NotificationFilter {
+            trigger: birdnet_integrations::notification::TriggerMode::EachDetection,
+            species_filter: birdnet_integrations::notification::SpeciesFilter::new(None, None),
+        };
+        let state_for_proc = state.clone();
+        let rt_handle = tokio::runtime::Handle::current();
+        tokio::task::spawn_blocking(move || {
+            super::event_processor(
+                rx,
+                state_for_proc,
+                broadcast,
+                Some(apprise),
+                Some(birdweather),
+                Some(email),
+                Some(mqtt),
+                filter,
+                birdnet_integrations::notification::NotificationTemplate::default(),
+                rt_handle,
+                HashMap::new(),
+                0.25,
+                Extractor::new(ExtractionConfig::default()),
+                0,
+                crate::daemon::daylight::DaylightFilter::new(None, 60, 0, Vec::new()),
+                birdnet_core::detection::dynamic_threshold::DynamicThresholds::new(
+                    birdnet_core::detection::dynamic_threshold::DynamicThresholdConfig::default(),
+                ),
+                provenance,
+                None,
+            );
+        })
+        .await
+        .unwrap();
+
+        // Wait for async notification tasks to finish recording outcomes and queueing the 503.
+        let settled = eventually(5, || {
+            state.with_db(|conn| {
+                let notifs: i64 = conn
+                    .query_row("SELECT COUNT(*) FROM notification_log", [], |r| r.get(0))
+                    .unwrap();
+                let queued: i64 = conn
+                    .query_row("SELECT COUNT(*) FROM outbound_queue", [], |r| r.get(0))
+                    .unwrap();
+                notifs >= 12 && queued >= 1
+            })
+        })
+        .await;
+        assert!(settled, "expected notification outcomes and queued replay");
+
+        let rows: Vec<(String, String)> = state.with_db(|conn| {
+            let mut stmt = conn
+                .prepare("SELECT channel, status FROM notification_log ORDER BY id")
+                .unwrap();
+            stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+                .unwrap()
+                .map(|r| r.unwrap())
+                .collect()
+        });
+        assert!(rows.iter().any(|(c, s)| c == "apprise" && s == "failed"));
+        assert!(rows.iter().any(|(c, s)| c == "apprise" && s == "sent"));
+        assert!(rows.iter().any(|(c, s)| c == "birdweather" && s == "sent"));
+        assert!(
+            rows.iter()
+                .any(|(c, s)| c == "birdweather" && s == "failed")
+        );
+        assert!(
+            rows.iter()
+                .any(|(c, s)| c == "birdweather" && s == "queued")
+        );
+        assert!(rows.iter().any(|(c, s)| c == "email" && s == "failed"));
+        assert!(rows.iter().any(|(c, s)| c == "mqtt" && s == "failed"));
+    }
 }

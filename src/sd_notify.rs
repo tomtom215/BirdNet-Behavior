@@ -37,6 +37,14 @@ pub fn notify(message: &str) -> bool {
     let Ok(socket_path) = std::env::var("NOTIFY_SOCKET") else {
         return false;
     };
+    notify_to(&socket_path, message)
+}
+
+/// Deliver one `sd_notify` datagram to `socket_path` (filesystem path or
+/// Linux `@abstract` name). Factored out so unit tests can bind a real
+/// `UnixDatagram` socket without mutating process-global `NOTIFY_SOCKET`.
+#[cfg(unix)]
+fn notify_to(socket_path: &str, message: &str) -> bool {
     if socket_path.is_empty() {
         return false;
     }
@@ -45,7 +53,7 @@ pub fn notify(message: &str) -> bool {
     // through unchanged.
     let path_for_connect = socket_path
         .strip_prefix('@')
-        .map_or_else(|| socket_path.clone(), |rest| format!("\0{rest}"));
+        .map_or_else(|| socket_path.to_owned(), |rest| format!("\0{rest}"));
     match UnixDatagram::unbound().and_then(|sock| {
         sock.connect(Path::new(&path_for_connect))
             .and_then(|()| sock.send(message.as_bytes()).map(|_| ()))
@@ -134,21 +142,37 @@ pub fn spawn_watchdog_pinger(
         let mut last_seen = heartbeat.as_ref().map_or(0, |h| h.load(Ordering::Relaxed));
         loop {
             ticker.tick().await;
-            let (do_ping, seen) = watchdog_should_ping(heartbeat.as_deref(), last_seen);
-            last_seen = seen;
-            if do_ping {
-                if watchdog_ping()
-                    && let Some(m) = metrics.as_ref()
-                {
-                    m.inc_watchdog_pings();
-                }
-            } else {
-                tracing::error!(
-                    "detection loop heartbeat stalled; withholding watchdog ping so systemd restarts the hung daemon"
-                );
-            }
+            last_seen = watchdog_tick(
+                heartbeat.as_deref(),
+                last_seen,
+                metrics.as_ref(),
+                watchdog_ping,
+            );
         }
     });
+}
+
+/// Execute one watchdog-pinger tick using `send_ping` and return the updated
+/// `last_seen` heartbeat counter.
+fn watchdog_tick(
+    heartbeat: Option<&AtomicU64>,
+    last_seen: u64,
+    metrics: Option<&birdnet_web::metrics::SharedMetrics>,
+    send_ping: impl FnOnce() -> bool,
+) -> u64 {
+    let (do_ping, seen) = watchdog_should_ping(heartbeat, last_seen);
+    if do_ping {
+        if send_ping()
+            && let Some(m) = metrics
+        {
+            m.inc_watchdog_pings();
+        }
+    } else {
+        tracing::error!(
+            "detection loop heartbeat stalled; withholding watchdog ping so systemd restarts the hung daemon"
+        );
+    }
+    seen
 }
 
 /// Decide whether to send a watchdog ping this interval, given the optional
@@ -273,5 +297,64 @@ mod tests {
         // No NOTIFY_SOCKET → returns immediately without spawning anything, so
         // this is safe to call outside a tokio runtime.
         spawn_watchdog_pinger(None, None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn notify_to_delivers_datagram_to_real_unix_socket_and_rejects_bad_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        let sock_path = dir.path().join("notify.sock");
+        let server = UnixDatagram::bind(&sock_path).unwrap();
+        server
+            .set_read_timeout(Some(Duration::from_secs(1)))
+            .unwrap();
+
+        let path_str = sock_path.to_str().unwrap();
+        assert!(notify_to(path_str, "READY=1"));
+        let mut buf = [0_u8; 64];
+        let n = server.recv(&mut buf).unwrap();
+        assert_eq!(&buf[..n], b"READY=1");
+
+        assert!(notify_to(path_str, "WATCHDOG=1"));
+        let n = server.recv(&mut buf).unwrap();
+        assert_eq!(&buf[..n], b"WATCHDOG=1");
+
+        // Empty or nonexistent paths fail gracefully without panicking.
+        assert!(!notify_to("", "READY=1"));
+        assert!(!notify_to(
+            dir.path().join("missing.sock").to_str().unwrap(),
+            "STOPPING=1"
+        ));
+        assert!(!notify_to(
+            "@bnb-nonexistent-abstract-test-socket",
+            "READY=1"
+        ));
+    }
+
+    #[test]
+    fn watchdog_tick_increments_metric_only_when_heartbeat_advances_and_ping_succeeds() {
+        let metrics = birdnet_web::metrics::SharedMetrics::default();
+        let hb = AtomicU64::new(1);
+
+        // Heartbeat advanced (0 -> 1) and ping delivered -> metric bumps.
+        let seen = watchdog_tick(Some(&hb), 0, Some(&metrics), || true);
+        assert_eq!(seen, 1);
+        assert_eq!(metrics.snapshot().watchdog_pings, 1);
+
+        // Heartbeat stalled (1 -> 1) -> ping withheld, metric unchanged.
+        let mut called = false;
+        let seen = watchdog_tick(Some(&hb), seen, Some(&metrics), || {
+            called = true;
+            true
+        });
+        assert_eq!(seen, 1);
+        assert!(!called, "stalled heartbeat must withhold ping");
+        assert_eq!(metrics.snapshot().watchdog_pings, 1);
+
+        // Heartbeat advances (1 -> 2), but socket send fails -> metric unchanged.
+        hb.store(2, Ordering::Relaxed);
+        let seen = watchdog_tick(Some(&hb), seen, Some(&metrics), || false);
+        assert_eq!(seen, 2);
+        assert_eq!(metrics.snapshot().watchdog_pings, 1);
     }
 }
