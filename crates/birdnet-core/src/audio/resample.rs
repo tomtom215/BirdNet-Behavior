@@ -83,13 +83,21 @@ impl fmt::Display for ResampleError {
 
 impl std::error::Error for ResampleError {}
 
+/// Maximum supported sample-rate conversion factor (either upsampling or
+/// downsampling). Every legitimate bioacoustic conversion from 4 kHz to
+/// 192 kHz sits within 48x; rejecting extreme ratios like `48_000 -> 1` Hz
+/// stops a malformed WAV header (or extreme parameter) from allocating a
+/// multi-gigabyte windowed-sinc filter table and OOM-killing the process.
+const MAX_RESAMPLE_RATIO: f64 = 64.0;
+
 /// Resample mono audio samples from `from_rate` to `to_rate`.
 ///
 /// Returns the resampled samples. If rates are equal, returns input unchanged.
 ///
 /// # Errors
 ///
-/// Returns `ResampleError` if sample rates are zero or resampling fails.
+/// Returns `ResampleError` if sample rates are zero, the ratio exceeds
+/// [`MAX_RESAMPLE_RATIO`], or resampling fails.
 #[allow(
     clippy::cast_possible_truncation,
     clippy::cast_precision_loss,
@@ -111,6 +119,11 @@ pub fn resample(samples: &[f32], from_rate: u32, to_rate: u32) -> Result<Vec<f32
     }
 
     let ratio = f64::from(to_rate) / f64::from(from_rate);
+    if !ratio.is_finite() || ratio > MAX_RESAMPLE_RATIO || ratio < 1.0 / MAX_RESAMPLE_RATIO {
+        return Err(ResampleError::InvalidParams(format!(
+            "resample ratio {to_rate}/{from_rate} ({ratio:.6}) exceeds {MAX_RESAMPLE_RATIO}x bound"
+        )));
+    }
 
     let divisor = gcd(from_rate, to_rate);
     let (num, den) = (u64::from(to_rate / divisor), u64::from(from_rate / divisor));
@@ -210,6 +223,13 @@ mod tests {
         let samples = vec![0.1, 0.2];
         assert!(resample(&samples, 0, 48000).is_err());
         assert!(resample(&samples, 48000, 0).is_err());
+    }
+
+    #[test]
+    fn extreme_ratio_returns_error_without_oom() {
+        let samples = vec![0.1, 0.2, 0.3, 0.4];
+        assert!(resample(&samples, 48_000, 1).is_err());
+        assert!(resample(&samples, 1, 48_000).is_err());
     }
 
     fn tone(freq: f64, secs: f64) -> Vec<f32> {

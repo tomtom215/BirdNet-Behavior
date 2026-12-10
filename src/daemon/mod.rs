@@ -1151,17 +1151,51 @@ mod settings_tests {
         assert_eq!(privacy_rank_for_model(&cli(&[]), Some(&custom), true), 5);
         assert!(privacy_threshold_for_model(&cli(&[]), Some(&custom), true).abs() < f32::EPSILON);
 
-        // Explicit CLI flags beat config on V3.0.1.
+        // Explicit CLI flags beat config on V3.0.1 (including explicit 0.0 / default rank).
+        let tracked = |args: &[&str]| {
+            Cli::parse_tracked_from(std::iter::once("birdnet-behavior").chain(args.iter().copied()))
+        };
         assert_eq!(
-            privacy_rank_for_model(&cli(&["--privacy-rank", "3"]), Some(&custom), true),
+            privacy_rank_for_model(&tracked(&["--privacy-rank", "3"]), Some(&custom), true),
             3
+        );
+        assert_eq!(
+            privacy_rank_for_model(&tracked(&["--privacy-rank", "10"]), Some(&custom), true),
+            10
         );
         assert!(
             (privacy_threshold_for_model(
-                &cli(&["--privacy-threshold", "0.4"]),
+                &tracked(&["--privacy-threshold", "0.4"]),
                 Some(&custom),
                 true,
             ) - 0.4)
+                .abs()
+                < f32::EPSILON
+        );
+        let high_cfg = config("PRIVACY_THRESHOLD=0.5\n");
+        assert!(
+            privacy_threshold_for_model(
+                &tracked(&["--privacy-threshold", "0.0"]),
+                Some(&high_cfg),
+                true,
+            )
+            .abs()
+                < f32::EPSILON
+        );
+
+        // Non-explicit Cli overrides (e.g. programmatically constructed Cli in tests):
+        // values strictly above f32::EPSILON take effect, while values at or below
+        // f32::EPSILON are treated as unset and fall through to config/model defaults.
+        let mut struct_cli = cli(&[]);
+        struct_cli.privacy_threshold = 0.4;
+        assert!(
+            (privacy_threshold_for_model(&struct_cli, Some(&custom), true) - 0.4).abs()
+                < f32::EPSILON
+        );
+        struct_cli.privacy_threshold = f32::EPSILON;
+        assert!(
+            (privacy_threshold_for_model(&struct_cli, None, true)
+                - birdnet_core::config::DEFAULT_V3_PRIVACY_THRESHOLD)
                 .abs()
                 < f32::EPSILON
         );

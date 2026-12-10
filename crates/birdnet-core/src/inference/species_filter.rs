@@ -173,7 +173,7 @@ impl Default for SpeciesFilterConfig {
 }
 
 /// Cache key for metadata model results.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct CacheKey {
     lat: u64,
     lon: u64,
@@ -434,11 +434,12 @@ pub struct SpeciesFilter {
     config: SpeciesFilterConfig,
     cache_key: Option<CacheKey>,
     cache_result: Option<HashSet<String>>,
-    /// Cached raw probability output from the metadata ONNX model for a single
-    /// `(lat, lon, week)` key, shared across all classifiers so multi-model
+    /// Cached raw probability outputs from the metadata ONNX model keyed by
+    /// `(lat, lon, week)`, shared across all classifiers so multi-model
     /// inference and `/species/occurrence` run the geomodel once per week
-    /// instead of once per classifier.
-    raw_probs_cache: Option<(CacheKey, Vec<f32>)>,
+    /// instead of once per classifier — and so `/species/occurrence` can drop
+    /// its ~100 MiB ONNX Runtime session once a week's scores are cached.
+    raw_probs_cache: HashMap<CacheKey, Vec<f32>>,
     /// The occurrence model's last scores, by the classifiers' own scientific
     /// names, for the place and week they were made for: what
     /// [`Self::rejection`] reports a rejected species' score from (ACC-01).
@@ -498,7 +499,7 @@ impl SpeciesFilter {
             config,
             cache_key: None,
             cache_result: None,
-            raw_probs_cache: None,
+            raw_probs_cache: HashMap::new(),
             scores: None,
             meta_vocabulary: None,
             aliases: HashMap::new(),
@@ -642,7 +643,7 @@ impl SpeciesFilter {
             config,
             cache_key: None,
             cache_result: None,
-            raw_probs_cache: None,
+            raw_probs_cache: HashMap::new(),
             scores: None,
             meta_vocabulary: Some(meta_vocabulary),
             aliases: aliases.clone(),
@@ -730,6 +731,44 @@ impl SpeciesFilter {
 
     /// Run the metadata ONNX model at most once per `(lat, lon, week)` key and
     /// cache the raw probability vector across all classifiers on the station.
+    /// Drop the underlying ONNX Runtime session while keeping the vocabulary,
+    /// alignment, and cached raw per-week probabilities in memory.
+    ///
+    /// On a Raspberry Pi 4B (`MemoryMax=1G`), holding a second Geomodel V4.0
+    /// session for `/species/occurrence` pins ~100 MiB of ONNX arena memory
+    /// permanently; releasing it after populating the week cache reduces
+    /// steady-state overhead to ~68 KiB per visited week.
+    pub fn release_session(&mut self) {
+        self.session = None;
+    }
+
+    /// Ensure the ONNX session is loaded when `(location, week)` is not yet in
+    /// the raw-probability cache. No-op if the week is already cached or the
+    /// session is already resident.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`InferenceError`] if reloading the ONNX model fails.
+    pub fn ensure_session_for(
+        &mut self,
+        path: &Path,
+        location: (f64, f64),
+        week: u32,
+    ) -> Result<(), InferenceError> {
+        let key = CacheKey::new(location.0, location.1, week);
+        if self.raw_probs_cache.contains_key(&key) || self.session.is_some() {
+            return Ok(());
+        }
+        let session = Session::builder(super::model::ort_environment()?)
+            .map_err(|e| InferenceError::Model(e.to_string()))?
+            .with_intra_threads(1)
+            .map_err(|e| InferenceError::Model(e.to_string()))?
+            .commit_from_file(path)
+            .map_err(|e| InferenceError::Model(e.to_string()))?;
+        self.session = Some(session);
+        Ok(())
+    }
+
     fn raw_probabilities(
         &mut self,
         key: CacheKey,
@@ -737,9 +776,7 @@ impl SpeciesFilter {
         lon: f64,
         week: u32,
     ) -> Result<Option<Vec<f32>>, InferenceError> {
-        if let Some((ref cached_key, ref probs)) = self.raw_probs_cache
-            && *cached_key == key
-        {
+        if let Some(probs) = self.raw_probs_cache.get(&key) {
             return Ok(Some(probs.clone()));
         }
         let Some(session) = self.session.as_mut() else {
@@ -753,7 +790,12 @@ impl SpeciesFilter {
             self.expected_width,
             self.alignment.is_some(),
         )?;
-        self.raw_probs_cache = Some((key, probs.clone()));
+        // Cap at 48 weeks (one full model year at one station) so even an
+        // operator browsing every week stays bounded (~3 MiB worst case).
+        if self.raw_probs_cache.len() >= 48 {
+            self.raw_probs_cache.clear();
+        }
+        self.raw_probs_cache.insert(key, probs.clone());
         Ok(Some(probs))
     }
 
@@ -841,9 +883,12 @@ impl SpeciesFilter {
                 "the occurrence filter was not told about classifier `{id}`"
             )));
         };
-        let (Some(_), Some(meta)) = (self.session.as_ref(), self.meta_vocabulary.as_ref()) else {
+        let Some(meta) = self.meta_vocabulary.as_ref() else {
             return Ok(None);
         };
+        if self.session.is_none() && self.raw_probs_cache.is_empty() {
+            return Ok(None);
+        }
         let vocabulary = &mut self.vocabularies[at];
         if vocabulary.alignment.is_none() {
             vocabulary.alignment = Some(Alignment::build(meta, &vocabulary.labels, &self.aliases));
@@ -1954,5 +1999,52 @@ mod metadata_vocabulary_tests {
         .unwrap();
         assert!(filter.has_model());
         assert!(!SpeciesFilter::new_passthrough(config()).has_model());
+    }
+
+    #[test]
+    fn release_session_keeps_cached_week_and_reloads_on_uncached_week() {
+        let dir = tempfile::tempdir().unwrap();
+        let model_path = write_model(&dir);
+        let labels = classifier_labels();
+        let mut filter = SpeciesFilter::load_with_vocabulary(
+            &model_path,
+            Some(meta_labels()),
+            &labels,
+            &HashMap::new(),
+            config(),
+        )
+        .unwrap();
+
+        let week10 = filter
+            .occurrence_scores((52.5, 13.4), 10, &labels)
+            .unwrap()
+            .expect("week 10 scores");
+        filter.release_session();
+        assert!(!filter.has_model(), "session must be dropped to free RAM");
+
+        // Cached week must still answer with updated lists without reloading ORT.
+        filter
+            .ensure_session_for(
+                Path::new("/nonexistent/should-not-reload.onnx"),
+                (52.5, 13.4),
+                10,
+            )
+            .expect("cached week must not touch disk");
+        let week10_cached = filter
+            .occurrence_scores((52.5, 13.4), 10, &labels)
+            .unwrap()
+            .expect("cached week 10 scores");
+        assert_eq!(week10.len(), week10_cached.len());
+
+        // Uncached week reloads the ONNX session cleanly and scores.
+        filter
+            .ensure_session_for(&model_path, (52.5, 13.4), 22)
+            .expect("uncached week reloads session");
+        assert!(filter.has_model());
+        let week22 = filter
+            .occurrence_scores((52.5, 13.4), 22, &labels)
+            .unwrap()
+            .expect("week 22 scores");
+        assert_eq!(week10.len(), week22.len());
     }
 }

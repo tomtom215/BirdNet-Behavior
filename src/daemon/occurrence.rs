@@ -263,26 +263,38 @@ impl OccurrenceSource for DaemonOccurrence {
         };
         // The lists as they are now, as the daemon's loop re-reads them.
         filter.set_lists(self.lists.get());
-        let mut scores = filter
-            .occurrence_scores(location, week, &classifier)
-            .map_err(|e| Unavailable::Failed(e.to_string()))?
-            .ok_or(Unavailable::NoModel)?;
-        // Each other classifier's species the primary does not know, with the
-        // verdict the daemon gives them (MMP-25). A species two classifiers
-        // share is listed once, under the primary's names.
-        let mut seen: std::collections::HashSet<String> =
-            scores.iter().map(|s| s.scientific_name.clone()).collect();
-        for id in &others {
-            let theirs = filter
-                .occurrence_scores_of(id, location, week)
+        // Reload the ONNX session only if this week is not already cached in
+        // `raw_probs_cache`, then immediately release it after scoring so the
+        // web occurrence helper never pins ~100 MiB of ONNX Runtime arena
+        // memory permanently alongside the detection daemon's own session.
+        filter
+            .ensure_session_for(&files.model, location, week)
+            .map_err(|e| Unavailable::Failed(e.to_string()))?;
+        let scores_res = (|| -> Result<Vec<_>, Unavailable> {
+            let mut scores = filter
+                .occurrence_scores(location, week, &classifier)
                 .map_err(|e| Unavailable::Failed(e.to_string()))?
-                .unwrap_or_default();
-            for score in theirs {
-                if seen.insert(score.scientific_name.clone()) {
-                    scores.push(score);
+                .ok_or(Unavailable::NoModel)?;
+            // Each other classifier's species the primary does not know, with the
+            // verdict the daemon gives them (MMP-25). A species two classifiers
+            // share is listed once, under the primary's names.
+            let mut seen: std::collections::HashSet<String> =
+                scores.iter().map(|s| s.scientific_name.clone()).collect();
+            for id in &others {
+                let theirs = filter
+                    .occurrence_scores_of(id, location, week)
+                    .map_err(|e| Unavailable::Failed(e.to_string()))?
+                    .unwrap_or_default();
+                for score in theirs {
+                    if seen.insert(score.scientific_name.clone()) {
+                        scores.push(score);
+                    }
                 }
             }
-        }
+            Ok(scores)
+        })();
+        filter.release_session();
+        let mut scores = scores_res?;
         drop(load);
         scores.sort_by(|a, b| {
             b.probability

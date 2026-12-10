@@ -637,29 +637,28 @@ mod unit_tests {
         std::sync::Arc::new(tokio::sync::Mutex::new(client))
     }
 
-    /// Rows on the `apprise` channel, waited for rather than sampled.
+    /// Wait until every detached task holding a clone of `observer` has exited
+    /// (which in `event_processor` happens only after `log_notification_outcome`
+    /// has finished writing to SQLite), then count the logged `apprise` rows.
     ///
-    /// The notification is dispatched from a task `event_processor` spawns and
-    /// detaches, so it can still be in flight when `event_processor` returns.
-    /// Polling to a deadline is what makes this test about the decision under
-    /// test rather than about scheduling.
-    async fn apprise_rows_within(
+    /// Synchronising on task exit avoids sitting out a full 20-second deadline
+    /// when the expected count is 0 while remaining strictly deterministic when
+    /// a notification write is in flight.
+    async fn apprise_rows_after_dispatch(
         state: &birdnet_web::state::AppState,
+        observer: &crate::integrations::AppriseHandle,
         deadline: std::time::Duration,
     ) -> usize {
         let start = std::time::Instant::now();
-        loop {
-            let rows = state
-                .with_db(|conn| birdnet_db::notifications::recent_notifications(conn, 100, 0))
-                .unwrap_or_default()
-                .into_iter()
-                .filter(|r| r.channel == "apprise")
-                .count();
-            if rows > 0 || start.elapsed() >= deadline {
-                return rows;
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        while Arc::strong_count(observer) > 1 && start.elapsed() < deadline {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }
+        state
+            .with_db(|conn| birdnet_db::notifications::recent_notifications(conn, 100, 0))
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|r| r.channel == "apprise")
+            .count()
     }
 
     /// Run one accepted detection through `event_processor` with `apprise`
@@ -669,6 +668,7 @@ mod unit_tests {
         use birdnet_core::detection::daemon::DetectionEvent;
         use birdnet_core::detection::types::Detection;
 
+        let observer = Arc::clone(&apprise);
         let tmp = tempfile::tempdir().unwrap();
         let state = birdnet_web::state::AppState::new(tmp.path().join("birds.db")).unwrap();
         let broadcast = state.detection_broadcast();
@@ -736,7 +736,7 @@ mod unit_tests {
         .await
         .unwrap();
 
-        apprise_rows_within(&state, std::time::Duration::from_secs(20)).await
+        apprise_rows_after_dispatch(&state, &observer, std::time::Duration::from_secs(20)).await
     }
 
     /// Drive `events` (`time`s of Eurasian Magpie detections on one day)
@@ -1685,7 +1685,15 @@ mod unit_tests {
 
         let requests = tokio::task::spawn_blocking(move || {
             let mut got = Vec::new();
-            while let Ok(r) = seen_rx.recv_timeout(std::time::Duration::from_secs(5)) {
+            while got.len() < 2 {
+                match seen_rx.recv_timeout(std::time::Duration::from_secs(5)) {
+                    Ok(r) => got.push(r),
+                    Err(_) => break,
+                }
+            }
+            // Brief settle window to catch any unexpected extra notification
+            // without burning 5 full seconds on every run.
+            while let Ok(r) = seen_rx.recv_timeout(std::time::Duration::from_millis(150)) {
                 got.push(r);
             }
             got
