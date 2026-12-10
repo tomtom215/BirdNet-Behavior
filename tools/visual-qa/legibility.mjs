@@ -26,6 +26,7 @@
 //                were before the fitter — the case this gate exists to fail
 import { chromium } from 'playwright';
 import { ROUTES } from './qa.mjs';
+import { DEFAULT_CONCURRENCY } from './pool.mjs';
 
 const BASE = process.env.BASE || 'http://127.0.0.1:8502';
 const CHROMIUM_PATH = process.env.CHROMIUM_PATH || '';
@@ -43,43 +44,58 @@ const browser = await chromium.launch(CHROMIUM_PATH ? { executablePath: CHROMIUM
 const failures = [];
 let graded = 0;
 
-for (const vpName of VPS) {
+const perVpWorkers = Math.max(1, Math.floor(DEFAULT_CONCURRENCY / Math.max(1, VPS.length)));
+await Promise.all(VPS.map(async (vpName) => {
   const vp = VP[vpName];
   const ctx = await browser.newContext({
     viewport: { width: vp.width, height: vp.height },
     hasTouch: Boolean(vp.touch),
     isMobile: Boolean(vp.touch),
   });
-  const page = await ctx.newPage();
-  if (NO_FITTER) await page.route('**/static/chart-text.js*', (r) => r.abort());
-  for (const [name, route] of ROUTES) {
-    if (name === 'notfound' || (ONLY && !name.includes(ONLY))) continue;
-    await page.goto(BASE + route, { waitUntil: 'domcontentloaded', timeout: 25000 });
-    await page.waitForLoadState('networkidle', { timeout: 9000 }).catch(() => {});
-    // The fitter runs on a frame after layout and after each htmx swap.
-    await page.waitForTimeout(1500);
-    const r = await page.evaluate((minPx) => {
-      const small = [];
-      let n = 0;
-      for (const t of document.querySelectorAll('svg text')) {
-        const box = t.getBoundingClientRect();
-        if (box.width === 0 || box.height === 0) continue;
-        if (getComputedStyle(t).visibility === 'hidden') continue;
-        const m = t.getScreenCTM();
-        if (!m) continue;
-        const px = parseFloat(getComputedStyle(t).fontSize) * Math.min(Math.hypot(m.a, m.b), Math.hypot(m.c, m.d));
-        n += 1;
-        if (px < minPx) small.push(`${t.textContent.trim().slice(0, 16)} ${px.toFixed(1)}px`);
+  const activeRoutes = ROUTES.filter(([name]) => !(name === 'notfound' || (ONLY && !name.includes(ONLY))));
+  const pages = await Promise.all(
+    Array.from({ length: Math.min(perVpWorkers, activeRoutes.length || 1) }, async () => {
+      const p = await ctx.newPage();
+      if (NO_FITTER) await p.route('**/static/chart-text.js*', (r) => r.abort());
+      return p;
+    }),
+  );
+  let nextIdx = 0;
+  try {
+    await Promise.all(pages.map(async (page) => {
+      while (true) {
+        const idx = nextIdx++;
+        if (idx >= activeRoutes.length) return;
+        const [name, route] = activeRoutes[idx];
+        await page.goto(BASE + route, { waitUntil: 'domcontentloaded', timeout: 25000 });
+        await page.waitForLoadState('networkidle', { timeout: 9000 }).catch(() => {});
+        // The fitter runs on a frame after layout and after each htmx swap.
+        await page.waitForTimeout(1500);
+        const r = await page.evaluate((minPx) => {
+          const small = [];
+          let n = 0;
+          for (const t of document.querySelectorAll('svg text')) {
+            const box = t.getBoundingClientRect();
+            if (box.width === 0 || box.height === 0) continue;
+            if (getComputedStyle(t).visibility === 'hidden') continue;
+            const m = t.getScreenCTM();
+            if (!m) continue;
+            const px = parseFloat(getComputedStyle(t).fontSize) * Math.min(Math.hypot(m.a, m.b), Math.hypot(m.c, m.d));
+            n += 1;
+            if (px < minPx) small.push(`${t.textContent.trim().slice(0, 16)} ${px.toFixed(1)}px`);
+          }
+          return { n, small };
+        }, MIN_PX);
+        graded += r.n;
+        if (r.small.length) {
+          failures.push(`${name} @${vpName}: ${r.small.length} label(s) under ${MIN_PX}px, e.g. ${r.small.slice(0, 3).join(', ')}`);
+        }
       }
-      return { n, small };
-    }, MIN_PX);
-    graded += r.n;
-    if (r.small.length) {
-      failures.push(`${name} @${vpName}: ${r.small.length} label(s) under ${MIN_PX}px, e.g. ${r.small.slice(0, 3).join(', ')}`);
-    }
+    }));
+  } finally {
+    await ctx.close();
   }
-  await ctx.close();
-}
+}));
 await browser.close();
 
 console.log(`graded ${graded} chart labels across ${ROUTES.length} routes x ${VPS.join('+')}`);

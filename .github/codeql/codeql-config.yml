@@ -1,0 +1,8 @@
+name: "BirdNet-Behavior CodeQL Config"
+
+# Exclude vendored third-party minified JavaScript libraries from CodeQL
+# extraction so javascript-typescript analysis focuses on first-party code
+# under crates/birdnet-web/static/ and tools/visual-qa/.
+paths-ignore:
+  - "crates/birdnet-web/static/vendor/**"
+  - "crates/birdnet-web/static/htmx.min.js"

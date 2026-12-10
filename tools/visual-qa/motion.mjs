@@ -29,6 +29,7 @@
 //                                     the page reads may excuse; must go red)
 import { chromium } from 'playwright';
 import { ROUTES } from './qa.mjs';
+import { DEFAULT_CONCURRENCY, runPool } from './pool.mjs';
 
 const BASE = process.env.BASE || 'http://127.0.0.1:8502';
 const CHROMIUM_PATH = process.env.CHROMIUM_PATH || '';
@@ -48,7 +49,7 @@ const failures = [];
 const control = { pages: 0, withMotion: 0, animations: 0 };
 const summary = [];
 
-for (const mode of MODES) {
+await runPool(MODES, DEFAULT_CONCURRENCY, async (mode) => {
   const context = await browser.newContext({ viewport: { width: 1280, height: 900 }, ...mode.ctx });
   await context.addInitScript((m) => {
     try {
@@ -58,48 +59,51 @@ for (const mode of MODES) {
   const page = await context.newPage();
   let pages = 0;
   let loud = 0;
-  for (const [name, route] of ROUTES) {
-    try {
-      await page.goto(BASE + route, { waitUntil: 'domcontentloaded', timeout: 25000 });
-      await page.waitForLoadState('networkidle', { timeout: 9000 }).catch(() => {});
-      await page.waitForTimeout(700);
-      if (MUTATE) {
-        await page.evaluate(() => {
-          const sheet = document.styleSheets[0];
-          sheet.insertRule('@keyframes zz-spin { from { opacity: 1 } to { opacity: .5 } }', sheet.cssRules.length);
-          sheet.insertRule('body { animation: zz-spin 5s linear infinite !important; }', sheet.cssRules.length);
-        });
-        await page.waitForTimeout(50);
+  try {
+    for (const [name, route] of ROUTES) {
+      try {
+        await page.goto(BASE + route, { waitUntil: 'domcontentloaded', timeout: 25000 });
+        await page.waitForLoadState('networkidle', { timeout: 9000 }).catch(() => {});
+        await page.waitForTimeout(700);
+        if (MUTATE) {
+          await page.evaluate(() => {
+            const sheet = document.styleSheets[0];
+            sheet.insertRule('@keyframes zz-spin { from { opacity: 1 } to { opacity: .5 } }', sheet.cssRules.length);
+            sheet.insertRule('body { animation: zz-spin 5s linear infinite !important; }', sheet.cssRules.length);
+          });
+          await page.waitForTimeout(50);
+        }
+        const running = await page.evaluate((frame) => document.getAnimations()
+          .filter((a) => a.playState === 'running')
+          .map((a) => {
+            const t = a.effect && a.effect.getTiming ? a.effect.getTiming() : {};
+            const target = a.effect && a.effect.target;
+            return {
+              name: a.animationName || a.transitionProperty || 'anim',
+              ms: Number(t.duration) || 0,
+              iterations: t.iterations,
+              where: target ? (target.tagName.toLowerCase() + (target.className && typeof target.className === 'string' ? '.' + target.className.trim().split(/\s+/).slice(0, 2).join('.') : '')) : '?',
+            };
+          })
+          .filter((a) => a.ms > frame), FRAME_MS);
+        pages++;
+        if (running.length) loud++;
+        if (mode.name === 'control') {
+          control.pages++;
+          if (running.length) control.withMotion++;
+          control.animations += running.length;
+        } else if (mode.expectQuiet && running.length) {
+          failures.push(`${mode.name} ${name}: ${running.length} still running: ${running.slice(0, 3).map((a) => `${a.name} ${a.ms}ms on ${a.where}`).join('; ')}`);
+        }
+      } catch (e) {
+        failures.push(`${mode.name} ${name}: ${String(e).slice(0, 100)}`);
       }
-      const running = await page.evaluate((frame) => document.getAnimations()
-        .filter((a) => a.playState === 'running')
-        .map((a) => {
-          const t = a.effect && a.effect.getTiming ? a.effect.getTiming() : {};
-          const target = a.effect && a.effect.target;
-          return {
-            name: a.animationName || a.transitionProperty || 'anim',
-            ms: Number(t.duration) || 0,
-            iterations: t.iterations,
-            where: target ? (target.tagName.toLowerCase() + (target.className && typeof target.className === 'string' ? '.' + target.className.trim().split(/\s+/).slice(0, 2).join('.') : '')) : '?',
-          };
-        })
-        .filter((a) => a.ms > frame), FRAME_MS);
-      pages++;
-      if (running.length) loud++;
-      if (mode.name === 'control') {
-        control.pages++;
-        if (running.length) control.withMotion++;
-        control.animations += running.length;
-      } else if (mode.expectQuiet && running.length) {
-        failures.push(`${mode.name} ${name}: ${running.length} still running: ${running.slice(0, 3).map((a) => `${a.name} ${a.ms}ms on ${a.where}`).join('; ')}`);
-      }
-    } catch (e) {
-      failures.push(`${mode.name} ${name}: ${String(e).slice(0, 100)}`);
     }
+    summary.push(`${mode.name.padEnd(9)} ${pages} pages, ${loud} with a running animation`);
+  } finally {
+    await context.close();
   }
-  summary.push(`${mode.name.padEnd(9)} ${pages} pages, ${loud} with a running animation`);
-  await context.close();
-}
+});
 // ---- a resize does not replay a chart's entrance (UIR-33) ----------------------------
 const ENTRANCES = ['ck-grow', 'ck-reveal', 'ck-draw', 'ck-fade', 'dc-bloom'];
 const CHART_ROUTES = ['/', '/patterns', '/patterns?tab=dawn', '/patterns?tab=migration', '/reports?tab=year', '/species?view=lifelist'];

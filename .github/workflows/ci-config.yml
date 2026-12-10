@@ -1,0 +1,94 @@
+# CI configuration and workflow invariant checks (`scripts/check-ci-config.py`).
+#
+# Kept separate from `mutation.yml` so editing unrelated workflow files runs
+# this ~1-minute check without triggering 49 mutation shards (or a full main
+# mutation sweep on merge). See `scripts/check-ci-config.py` for the incident
+# behind every invariant.
+
+name: CI config
+
+on:
+  push:
+    branches: ["main", "master"]
+    paths:
+      - ".github/workflows/**"
+      - "scripts/check-ci-config.py"
+      - "tools/ci/requirements-ci.txt"
+      - "Cargo.toml"
+      - "rust-toolchain.toml"
+      - "Dockerfile"
+      - ".dockerignore"
+      - "fuzz/Cargo.toml"
+  pull_request:
+    branches: ["main", "master"]
+    paths:
+      - ".github/workflows/**"
+      - "scripts/check-ci-config.py"
+      - "tools/ci/requirements-ci.txt"
+      - "Cargo.toml"
+      - "rust-toolchain.toml"
+      - "Dockerfile"
+      - ".dockerignore"
+      - "fuzz/Cargo.toml"
+  schedule:
+    # Mondays at 09:00 UTC.
+    - cron: "0 9 * * 1"
+  workflow_dispatch:
+
+concurrency:
+  group: "${{ github.workflow }}-${{ (github.event_name == 'push' || github.event_name == 'pull_request') && github.ref || github.event_name }}"
+  cancel-in-progress: ${{ github.event_name == 'push' || github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+  # Check 4 in scripts/check-ci-config.py reads each job's recent wall-clock
+  # from the Actions API to compare it against the timeout it declares.
+  actions: read
+
+jobs:
+  config:
+    name: CI config (paths, shards, timeouts)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # A pull request is checked out as a merge commit whose first parent is
+          # its base. Checks 4 and 5 hold a pull request only to the budgets it
+          # edits, which they read from the difference to that parent
+          # (scripts/check-ci-config.py, incident 12); depth 1 has no parent, and
+          # they would fall back to every row.
+          fetch-depth: 2
+      # The check runs `cargo mutants --list`, and without this step its first
+      # `cargo` call is also where rustup installs the toolchain and the
+      # components `rust-toolchain.toml` names. When that failed, every row
+      # listed nothing and read as "matches no source". Installing here makes
+      # it its own step, which fails as itself.
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master, 2026-10-15
+        with:
+          toolchain: stable
+          components: clippy, rustfmt, rust-src
+      - name: Install cargo-mutants
+        uses: taiki-e/install-action@c509219cf42fba86913069efd0ade2458c59337b # v2.90.1
+        with:
+          tool: cargo-mutants@27.1.0
+      # By hash, not only by version: `pyyaml==6.0.3` would install whatever file
+      # PyPI serves under that number. The file lists the sha256 of each release
+      # file; `--require-hashes` makes pip refuse anything else.
+      - name: Install PyYAML
+        run: pip install --quiet --require-hashes -r tools/ci/requirements-ci.txt
+      - name: Check the CI configuration
+        # `cargo mutants --list` parses the workspace; it builds nothing, so the
+        # whole job is dominated by checkout and the tool install.
+        #
+        # GITHUB_TOKEN is not in a `run:` step's environment by default, and
+        # checks 4 and 5 need it to read run history. Without it they report
+        # themselves broken rather than passing quietly.
+        #
+        # If check 5 fails, the `# observed` annotations are stale. They are
+        # generated, not hand-written — regenerate and commit:
+        #     python3 scripts/check-ci-config.py --update-observed
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: python3 scripts/check-ci-config.py

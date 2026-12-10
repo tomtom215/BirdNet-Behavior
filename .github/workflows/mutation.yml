@@ -86,11 +86,8 @@ on:
       - "crates/birdnet-db/src/migration/**"
       - "src/daemon/**"
       - "src/capture/**"
-      # The config job checks every workflow (timeouts and their
-      # `# observed` annotations), so an edit to any of them re-runs it.
-      - ".github/workflows/**"
-      # The pip hashes the config job installs from.
-      - "tools/ci/requirements-ci.txt"
+      - ".github/workflows/mutation.yml"
+      - ".cargo/mutants.toml"
       # The ffmpeg the shards test against (the `ffmpeg` job's cache key).
       - "tools/ci/build-ffmpeg.sh"
   pull_request:
@@ -105,11 +102,8 @@ on:
       - "crates/birdnet-db/src/migration/**"
       - "src/daemon/**"
       - "src/capture/**"
-      # The config job checks every workflow (timeouts and their
-      # `# observed` annotations), so an edit to any of them re-runs it.
-      - ".github/workflows/**"
-      # The pip hashes the config job installs from.
-      - "tools/ci/requirements-ci.txt"
+      - ".github/workflows/mutation.yml"
+      - ".cargo/mutants.toml"
       # The ffmpeg the shards test against (the `ffmpeg` job's cache key).
       - "tools/ci/build-ffmpeg.sh"
   schedule:
@@ -127,74 +121,96 @@ concurrency:
 
 permissions:
   contents: read
-  # Check 4 in scripts/check-ci-config.py reads each job's recent wall-clock
-  # from the Actions API to compare it against the timeout it declares.
-  actions: read
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
 
 jobs:
-  # Config checks first: they cost about a minute and they cover the three ways
-  # this matrix has silently stopped testing things — a row aimed at a path that
-  # no longer exists, a shard that is empty by construction, and a job with no
-  # timeout. All three previously shipped and stayed broken for weeks, because
-  # each fails in a direction that looks fine from the outside. See
-  # scripts/check-ci-config.py for the incident behind every assertion.
-  config:
-    name: CI config (paths, shards, timeouts)
+  # Determine which mutation targets and package caches are actually in scope.
+  # On PRs, only shards whose `matrix.file` glob matches a changed file run
+  # (skipping untouched shards in 0s instead of booting 49 runners); pushes,
+  # weekly cron, and manual dispatches run the full 49-shard matrix.
+  scope:
+    name: Resolve active mutation shards
     runs-on: ubuntu-24.04
-    timeout-minutes: 15  # observed 1m17s
+    timeout-minutes: 10
+    outputs:
+      active_files: ${{ steps.resolve.outputs.active_files }}
+      active_pkgs: ${{ steps.resolve.outputs.active_pkgs }}
+      need_core: ${{ steps.resolve.outputs.need_core }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          # A pull request is checked out as a merge commit whose first parent is
-          # its base. Checks 4 and 5 hold a pull request only to the budgets it
-          # edits, which they read from the difference to that parent
-          # (scripts/check-ci-config.py, incident 12); depth 1 has no parent, and
-          # they would fall back to every row.
-          fetch-depth: 2
-      # The check runs `cargo mutants --list`, and without this step its first
-      # `cargo` call is also where rustup installs the toolchain and the
-      # components `rust-toolchain.toml` names. When that failed, every row
-      # listed nothing and read as "matches no source". Installing here makes
-      # it its own step, which fails as itself.
-      - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master, 2026-10-15
-        with:
-          toolchain: stable
-          components: clippy, rustfmt, rust-src
-      - name: Install cargo-mutants
-        uses: taiki-e/install-action@c509219cf42fba86913069efd0ade2458c59337b # v2.90.1
-        with:
-          tool: cargo-mutants@27.1.0
-      # By hash, not only by version: `pyyaml==6.0.3` would install whatever file
-      # PyPI serves under that number. The file lists the sha256 of each release
-      # file; `--require-hashes` makes pip refuse anything else.
-      - name: Install PyYAML
-        run: pip install --quiet --require-hashes -r tools/ci/requirements-ci.txt
-      - name: Check the CI configuration
-        # `cargo mutants --list` parses the workspace; it builds nothing, so the
-        # whole job is dominated by checkout and the tool install.
-        #
-        # GITHUB_TOKEN is not in a `run:` step's environment by default, and
-        # checks 4 and 5 need it to read run history. Without it they report
-        # themselves broken rather than passing quietly.
-        #
-        # If check 5 fails, the `# observed` annotations are stale. They are
-        # generated, not hand-written — regenerate and commit:
-        #     python3 scripts/check-ci-config.py --update-observed
+          fetch-depth: 0
+      - name: Compute active mutation files and packages
+        id: resolve
         env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: python3 scripts/check-ci-config.py
+          EVENT_NAME: ${{ github.event_name }}
+          BASE_REF: ${{ github.base_ref }}
+        run: |
+          python3 - <<'PYEOF'
+          import json, os, re, subprocess
 
-  # The ffmpeg the shards' tests run against, built once and cached. Every shard
-  # used to `apt-get install ffmpeg` from the runner's mirror; on 2026-11-24 the
-  # mirror served it at a few kB/s and every shard of two pull requests timed out
-  # in that step without running a mutant. This job builds it only when
-  # tools/ci/build-ffmpeg.sh changes (the cache key is that file's hash), and the
-  # shards restore the result. See the script for what is built and why.
+          # Map every matrix.file glob to its cache package-profile key.
+          # Only src/daemon/processor/*.rs contains #[cfg(feature = "analytics")];
+          # all other birdnet-behavior shards compile & test cleanly with
+          # --no-default-features, avoiding the 7-min bundled DuckDB build.
+          TARGETS = [
+              ("crates/birdnet-core/src/config/validate.rs", "birdnet-core"),
+              ("crates/birdnet-core/src/inference/model/*.rs", "birdnet-core"),
+              ("crates/birdnet-core/src/audio/extraction/extractor.rs", "birdnet-core"),
+              ("crates/birdnet-core/src/audio/extraction/convert.rs", "birdnet-core"),
+              ("crates/birdnet-core/src/civil.rs", "birdnet-core"),
+              ("crates/birdnet-db/src/sqlite/queries/detections/*.rs", "birdnet-db"),
+              ("crates/birdnet-db/src/migration/*.rs", "birdnet-db"),
+              ("src/capture/schedule.rs", "birdnet-behavior-slim"),
+              ("src/daemon/*.rs", "birdnet-behavior-slim"),
+              ("src/daemon/processor/*.rs", "birdnet-behavior-analytics"),
+              ("src/capture/supervisor.rs", "birdnet-behavior-slim"),
+          ]
+
+          def glob_matches(path: str, pat: str) -> bool:
+              # Single-segment `*` (matches cargo-mutants `--file` semantics so
+              # `src/daemon/*.rs` does not spuriously match `src/daemon/processor/*.rs`).
+              regex = "^" + re.escape(pat).replace(r"\*", "[^/]*") + "$"
+              return re.match(regex, path) is not None
+
+          event = os.environ["EVENT_NAME"]
+          if event != "pull_request":
+              active_files = [pat for pat, _ in TARGETS]
+              active_pkgs = sorted({pkg for _, pkg in TARGETS})
+          else:
+              base = os.environ["BASE_REF"]
+              out = subprocess.check_output(
+                  ["git", "diff", "--name-only", f"origin/{base}...HEAD"],
+                  text=True,
+              )
+              changed = [line.strip() for line in out.splitlines() if line.strip()]
+              active_files = []
+              active_pkgs_set = set()
+              for pat, pkg in TARGETS:
+                  if any(glob_matches(path, pat) for path in changed):
+                      active_files.append(pat)
+                      active_pkgs_set.add(pkg)
+              active_pkgs = sorted(active_pkgs_set)
+
+          need_core = "true" if "birdnet-core" in active_pkgs else "false"
+          print(f"event={event} active_files={active_files} active_pkgs={active_pkgs}")
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as fh:
+              fh.write(f"active_files={json.dumps(active_files)}\n")
+              fh.write(f"active_pkgs={json.dumps(active_pkgs)}\n")
+              fh.write(f"need_core={need_core}\n")
+          PYEOF
+
+  # The ffmpeg the birdnet-core shards' tests run against, built once and cached.
+  # Skipped completely when no birdnet-core shard is active on a PR.
   ffmpeg:
     name: ffmpeg (built once, cached)
+    needs: scope
+    if: needs.scope.outputs.need_core == 'true'
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    timeout-minutes: 30  # observed 4m54s
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Restore the cached ffmpeg
@@ -207,10 +223,99 @@ jobs:
         if: steps.cache.outputs.cache-hit != 'true'
         run: tools/ci/build-ffmpeg.sh "$HOME/.cache/bnb-ffmpeg"
 
+  # Warm at most 4 shared package-profile caches (instead of 49 per-shard caches
+  # that blew past GitHub Actions' 10 GiB repo cache quota and evicted every
+  # other workflow). All 49 mutation shards below restore these caches read-only.
+  warm:
+    name: Warm mutants cache (${{ matrix.key }})
+    needs: scope
+    if: needs.scope.outputs.active_pkgs != '[]'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { key: birdnet-core, package: birdnet-core, target_args: "--lib", features_args: "", needs_disk_purge: false }
+          - { key: birdnet-db, package: birdnet-db, target_args: "--lib", features_args: "", needs_disk_purge: false }
+          - { key: birdnet-behavior-slim, package: birdnet-behavior, target_args: "--bin birdnet-behavior", features_args: "--no-default-features", needs_disk_purge: false }
+          - { key: birdnet-behavior-analytics, package: birdnet-behavior, target_args: "--bin birdnet-behavior", features_args: "", needs_disk_purge: true }
+    steps:
+      - name: Check if package cache is needed
+        id: gate
+        run: |
+          if [ "${{ contains(fromJSON(needs.scope.outputs.active_pkgs), matrix.key) }}" = "true" ]; then
+            echo "run=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "run=false" >> "$GITHUB_OUTPUT"
+            echo "Package ${{ matrix.key }} not touched in this PR; skipping cache warm."
+          fi
+      - if: steps.gate.outputs.run == 'true'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Cache the mutants build tree (shared per package)
+        if: steps.gate.outputs.run == 'true'
+        id: tree-cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            target/mutants/
+          key: ${{ runner.os }}-mutants-pkg-v1-${{ matrix.key }}-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-mutants-pkg-v1-${{ matrix.key }}-
+      - name: Cache the Cargo registry
+        if: steps.gate.outputs.run == 'true' && steps.tree-cache.outputs.cache-hit != 'true'
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+          key: ${{ runner.os }}-mutants-registry-v1-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-mutants-registry-v1-
+      - name: Cache ONNX Runtime prebuilt binaries
+        if: steps.gate.outputs.run == 'true' && steps.tree-cache.outputs.cache-hit != 'true'
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/ort.pyke.io
+          key: ${{ runner.os }}-${{ runner.arch }}-ort-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-${{ runner.arch }}-ort-
+      - name: Free disk space for bundled DuckDB build
+        if: steps.gate.outputs.run == 'true' && steps.tree-cache.outputs.cache-hit != 'true' && matrix.needs_disk_purge
+        run: |
+          sudo rm -rf /usr/local/lib/android /opt/hostedtoolcache/CodeQL \
+                      /usr/share/dotnet /opt/ghc /usr/local/.ghcup /usr/share/swift
+          df -h /
+      - name: Install Rust toolchain
+        if: steps.gate.outputs.run == 'true' && steps.tree-cache.outputs.cache-hit != 'true'
+        uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master, 2026-10-15
+        with:
+          toolchain: stable
+      - name: Install cargo-nextest and mold
+        if: steps.gate.outputs.run == 'true' && steps.tree-cache.outputs.cache-hit != 'true'
+        uses: taiki-e/install-action@c509219cf42fba86913069efd0ade2458c59337b # v2.90.1
+        with:
+          tool: cargo-nextest@0.9.152,mold@3.0.0
+      - name: Compile baseline test binary into shared mutants cache
+        if: steps.gate.outputs.run == 'true' && steps.tree-cache.outputs.cache-hit != 'true'
+        env:
+          BNB_SKIP_DOCS: "1"
+          CARGO_INCREMENTAL: "0"
+          CARGO_TERM_COLOR: always
+        run: |
+          bash tools/ci/clean-duckdb-sources.sh
+          mold_dir="$(dirname "$(command -v ld.mold)")"
+          export CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS="-C link-arg=-B${mold_dir} -C link-arg=-fuse-ld=mold"
+          # shellcheck disable=SC2086
+          cargo nextest run --no-run --cargo-profile=mutants \
+            --package "${{ matrix.package }}" ${{ matrix.features_args }} ${{ matrix.target_args }}
+
   mutants:
     name: cargo-mutants on ${{ matrix.label }}
     runs-on: ubuntu-24.04
-    needs: ffmpeg
+    needs: [scope, ffmpeg, warm]
+    if: ${{ always() && needs.scope.result == 'success' && (needs.ffmpeg.result == 'success' || needs.ffmpeg.result == 'skipped') && (needs.warm.result == 'success' || needs.warm.result == 'skipped') && (github.event_name != 'pull_request' || needs.scope.outputs.active_files != '[]') }}
     permissions:
       contents: read
       pull-requests: write
@@ -646,7 +751,18 @@ jobs:
           - { label: "src/capture/supervisor.rs [2/3]", slug: src-capture-supervisor.rs-2, shard: "1/3", file: "src/capture/supervisor.rs", package: birdnet-behavior, timeout_minutes: 120, max_missed: 0 }
           - { label: "src/capture/supervisor.rs [3/3]", slug: src-capture-supervisor.rs-3, shard: "2/3", file: "src/capture/supervisor.rs", package: birdnet-behavior, timeout_minutes: 120, max_missed: 0 }
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Check if shard is in PR scope
+        id: gate
+        run: |
+          if [ "${{ github.event_name }}" != "pull_request" ] || [ "${{ contains(fromJSON(needs.scope.outputs.active_files), matrix.file) }}" = "true" ]; then
+            echo "run=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "run=false" >> "$GITHUB_OUTPUT"
+            echo "No changed files match ${{ matrix.file }}; skipping shard."
+          fi
+
+      - if: steps.gate.outputs.run == 'true'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           # Full history so the PR jobs can compute the merge-base diff that
           # scopes mutation to changed lines (`--in-diff` below). The repo is
@@ -659,26 +775,45 @@ jobs:
         # weekly cron, pushes to main, and manual dispatch skip this step and
         # run every shard's full mutant set, so whole-file coverage stays
         # enforced on a cadence while PR feedback stays fast.
-        if: github.event_name == 'pull_request'
+        if: steps.gate.outputs.run == 'true' && github.event_name == 'pull_request'
         env:
           BASE_REF: ${{ github.base_ref }}
         run: |
           git diff "origin/${BASE_REF}"...HEAD > pr.diff
           echo "diff spans $(grep -c '^+++' pr.diff) file(s)"
 
+      - name: Resolve package-profile cache key
+        if: steps.gate.outputs.run == 'true'
+        id: meta
+        run: |
+          pkg="${{ matrix.package || 'birdnet-core' }}"
+          file="${{ matrix.file }}"
+          if [ "$pkg" = "birdnet-behavior" ]; then
+            if [ "$file" = "src/daemon/processor/*.rs" ]; then
+              pkg_key="birdnet-behavior-analytics"
+              slim="false"
+            else
+              pkg_key="birdnet-behavior-slim"
+              slim="true"
+            fi
+          else
+            pkg_key="$pkg"
+            slim="false"
+          fi
+          echo "pkg=$pkg" >> "$GITHUB_OUTPUT"
+          echo "pkg_key=$pkg_key" >> "$GITHUB_OUTPUT"
+          echo "slim=$slim" >> "$GITHUB_OUTPUT"
+
       - name: Install Rust toolchain
+        if: steps.gate.outputs.run == 'true'
         uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master, 2026-10-15
         with:
           toolchain: stable
 
-      - name: Free disk space for the cache restore
-        # The cached `target/` (a debug build whose test binaries each
-        # statically link the bundled DuckDB) restores to ~15 GB. On a runner
-        # with only ~14 GB free that overran the disk mid-extraction
-        # (`tar: Wrote only N of M bytes` = ENOSPC), failing the job before
-        # cargo-mutants ever ran. Drop the large preinstalled SDKs we never use
-        # in a Rust job so the restore — and the per-mutant rebuilds on top of
-        # it — have ample headroom.
+      - name: Free disk space for bundled DuckDB cache restore
+        # Only the 4 analytics-enabled processor shards link bundled libduckdb;
+        # all other 45 shards stay under ~2 GB and skip the ~2m30s SDK purge.
+        if: steps.gate.outputs.run == 'true' && steps.meta.outputs.pkg_key == 'birdnet-behavior-analytics'
         run: |
           echo "Disk before:"; df -h /
           sudo rm -rf /usr/local/lib/android /opt/hostedtoolcache/CodeQL \
@@ -686,61 +821,23 @@ jobs:
           sudo docker image prune --all --force >/dev/null 2>&1 || true
           echo "Disk after:"; df -h /
 
-      - name: Cache the mutants build tree
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      - name: Restore the shared package mutants build tree (read-only)
+        # Shards NEVER write to the cache (the `warm` job populates one shared
+        # entry per package-profile = 4 caches total instead of 49), ending the
+        # 10 GiB repo cache eviction storm.
+        if: steps.gate.outputs.run == 'true'
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          # Cache ONLY the `mutants` profile tree — the sole build dir this
-          # job populates since the profile/scoping overhaul. The previous
-          # `target/` cache carried the legacy dev-profile artifacts (full
-          # debug info + every DuckDB-linking integration-test executable
-          # the old per-mutant loop built) and had grown past what a runner
-          # can even EXTRACT: the restore step itself died on
-          # ENOSPC before mutation testing ran. The `-v2-` key generation
-          # orphans those oversized caches (GitHub evicts them); the first
-          # run per shard pays a one-time cold dependency build, after which
-          # the no-debuginfo cache stays a fraction of the old size.
-          #
-          # Two things with different sharing rules used to live in one entry,
-          # and pooling them was actively harmful. The registry is identical
-          # for every row and worth sharing. `target/mutants/` is not: it holds
-          # compiled artifacts for one package, and the last restore-key was
-          # the bare `<os>-mutants-v2-`, so a row with no cache of its own —
-          # any row that has just been renamed or re-sharded — restored some
-          # other row's build tree. When that row builds the binary crate it is
-          # a DuckDB- and ONNX-linked tree a `birdnet-core` job cannot use, so
-          # cargo invalidated it and rebuilt from scratch, having first paid to
-          # download and extract it. Measured cost of that: eight rows at
-          # 45 minutes each, against 7-10 minutes once each had its own entry.
-          #
-          # So the build tree is keyed strictly per row now and never falls
-          # back to another one's. A renamed row starts genuinely cold, which
-          # is the honest price of renaming it and is cheaper than starting
-          # wrong.
-          #
-          # The second restore-key is the *old* combined key, still scoped to
-          # this row's label. Without it, changing the key prefix would throw
-          # away every warm cache in the repository at once and make the first
-          # run after this commit as slow as the incident it fixes — for no
-          # reason, since an archive saved under `-v2-<this label>-` holds this
-          # row's own tree. It is safe precisely because the label is in it;
-          # the registry entry below deliberately has no such fallback, because
-          # its key carries no label and `actions/cache` restores an archive's
-          # full contents, so falling back there would drag some other row's
-          # tree in and reintroduce the bug.
           path: |
             target/mutants/
-          key: ${{ runner.os }}-mutants-tree-v1-${{ matrix.label }}-${{ hashFiles('**/Cargo.lock') }}
+          key: ${{ runner.os }}-mutants-pkg-v1-${{ steps.meta.outputs.pkg_key }}-${{ hashFiles('**/Cargo.lock') }}
           restore-keys: |
-            ${{ runner.os }}-mutants-tree-v1-${{ matrix.label }}-
-            ${{ runner.os }}-mutants-v2-${{ matrix.label }}-
+            ${{ runner.os }}-mutants-pkg-v1-${{ steps.meta.outputs.pkg_key }}-
 
-      - name: Cache the Cargo registry
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      - name: Restore the Cargo registry (read-only)
+        if: steps.gate.outputs.run == 'true'
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          # Shared across every row on purpose: the dependency downloads are
-          # identical whatever file a row mutates, and pooling them is what
-          # stops 26 rows each fetching the same crates from scratch. This is
-          # the half of the old combined entry that was worth sharing.
           path: |
             ~/.cargo/registry/index/
             ~/.cargo/registry/cache/
@@ -749,26 +846,31 @@ jobs:
           restore-keys: |
             ${{ runner.os }}-mutants-registry-v1-
 
-      - name: Install cargo-mutants and mold
+      - name: Restore ONNX Runtime prebuilt binaries (read-only)
+        if: steps.gate.outputs.run == 'true'
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/ort.pyke.io
+          key: ${{ runner.os }}-${{ runner.arch }}-ort-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-${{ runner.arch }}-ort-
+
+      - name: Install cargo-mutants, cargo-nextest, and mold
+        if: steps.gate.outputs.run == 'true'
         uses: taiki-e/install-action@c509219cf42fba86913069efd0ade2458c59337b # v2.90.1
         with:
-          tool: cargo-mutants@27.1.0,mold@3.0.0
+          tool: cargo-mutants@27.1.0,cargo-nextest@0.9.152,mold@3.0.0
 
-      - name: Configure mold linker
+      - name: Configure mold linker and skip mdBook
+        if: steps.gate.outputs.run == 'true'
         run: |
           mold_dir="$(dirname "$(command -v ld.mold)")"
           echo "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS=-C link-arg=-B${mold_dir} -C link-arg=-fuse-ld=mold" >> "$GITHUB_ENV"
+          echo "BNB_SKIP_DOCS=1" >> "$GITHUB_ENV"
 
       - name: Restore ffmpeg
-        # The extractor.rs tests for the format-conversion / freq-shift
-        # branches skip themselves when neither ffmpeg nor sox is on
-        # PATH. We need the tests to actually run during mutation testing
-        # (so the surviving-mutant count for those branches stays at 0),
-        # so ffmpeg is always present: the binary the `ffmpeg` job built and
-        # cached, restored here by the same key. If GitHub Actions evicted the
-        # cache entry (e.g. during a `--failed` rerun after 60+ Rust jobs
-        # churned the 10 GiB cache quota), rebuild it in place rather than
-        # dying on `fail-on-cache-miss` while the `ffmpeg` job is skipped.
+        # Only birdnet-core unit tests (extractor/convert/eq) invoke ffmpeg.
+        if: steps.gate.outputs.run == 'true' && steps.meta.outputs.pkg == 'birdnet-core'
         id: ffmpeg_cache
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
@@ -776,59 +878,37 @@ jobs:
           key: ${{ runner.os }}-bnb-ffmpeg-${{ hashFiles('tools/ci/build-ffmpeg.sh') }}
 
       - name: Build ffmpeg on cache eviction
-        if: steps.ffmpeg_cache.outputs.cache-hit != 'true'
+        if: steps.gate.outputs.run == 'true' && steps.meta.outputs.pkg == 'birdnet-core' && steps.ffmpeg_cache.outputs.cache-hit != 'true'
         run: tools/ci/build-ffmpeg.sh "$HOME/.cache/bnb-ffmpeg"
 
       - name: Put ffmpeg on PATH
+        if: steps.gate.outputs.run == 'true' && steps.meta.outputs.pkg == 'birdnet-core'
         run: |
           echo "$HOME/.cache/bnb-ffmpeg/bin" >> "$GITHUB_PATH"
           "$HOME/.cache/bnb-ffmpeg/bin/ffmpeg" -hide_banner -version | head -1
 
       - name: Run mutation testing on ${{ matrix.file }}
-        # `--file` restricts mutation to one source file at a time so each
-        # matrix job's report stays focused. Test timeout, the debug-info-less
-        # `mutants` build profile, and the unit-test-only scoping all live in
-        # .cargo/mutants.toml so local `cargo mutants` runs share them.
-        #
-        # cargo-mutants exits 2 when any mutant survives — we don't want
-        # that to fail the step, because the per-file threshold check
-        # below is the gate that decides pass/fail. A build failure
-        # (exit 4 from cargo-mutants) still propagates, so we only
-        # swallow the specific "some mutants survived" exit code.
-        #
-        # `--package` defaults to `birdnet-core`; per-row matrix entries
-        # can override via `matrix.package` for files in other workspace
-        # crates or the binary itself.
+        if: steps.gate.outputs.run == 'true'
         run: |
           set +e
-          # Large files are split across jobs via the matrix `shard` field
-          # ("k/n", k zero-based); cargo-mutants slices the mutant list
-          # deterministically (with --no-shuffle below) so the shards partition
-          # it with no overlap or gaps. Unsharded rows leave `shard` empty and
-          # run the file's whole mutant set in one job.
+          bash tools/ci/clean-duckdb-sources.sh
           shard_args=()
           if [ -n "${{ matrix.shard }}" ]; then
             shard_args=(--shard "${{ matrix.shard }}")
           fi
-          # PRs additionally scope to the merge-base diff (see the step
-          # above): each shard then tests only its slice of the mutants on
-          # CHANGED lines. Build profile (`mutants`, no debug info) and the
-          # unit-test-only scoping live in .cargo/mutants.toml so local runs
-          # get identical economics.
           diff_args=()
           if [ "${{ github.event_name }}" = "pull_request" ]; then
             diff_args=(--in-diff pr.diff)
           fi
-          # Unit-test-only target selection, per package kind: the root
-          # binary package has no lib target (`--lib` hard-errors there),
-          # and `--bins` on a lib-only crate would select nothing. See
-          # .cargo/mutants.toml for why integration tests are excluded
-          # from the mutant loop.
-          pkg="${{ matrix.package || 'birdnet-core' }}"
+          pkg="${{ steps.meta.outputs.pkg }}"
+          extra_args=()
+          if [ "${{ steps.meta.outputs.slim }}" = "true" ]; then
+            extra_args+=(--no-default-features)
+          fi
           if [ "$pkg" = "birdnet-behavior" ]; then
-            test_target=(--bins)
+            cargo_args=(-C --bin -C birdnet-behavior)
           else
-            test_target=(--lib)
+            cargo_args=(-C --lib)
           fi
           cargo mutants \
             --workspace \
@@ -836,10 +916,12 @@ jobs:
             --file "${{ matrix.file }}" \
             --in-place \
             --no-shuffle \
+            --test-tool=nextest \
+            "${extra_args[@]}" \
+            "${cargo_args[@]}" \
             "${shard_args[@]}" \
             "${diff_args[@]}" \
-            --json \
-            -- "${test_target[@]}"
+            --json
           status=$?
           if [ "$status" -ne 0 ] && [ "$status" -ne 2 ]; then
             echo "::error::cargo-mutants exited with status $status (not the survived-mutants exit code 2)"
@@ -848,7 +930,7 @@ jobs:
           exit 0
 
       - name: Upload mutants report
-        if: always()
+        if: always() && steps.gate.outputs.run == 'true'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: mutants-report-${{ matrix.slug }}
@@ -856,7 +938,7 @@ jobs:
           retention-days: 14
 
       - name: Summarise mutants
-        if: always()
+        if: always() && steps.gate.outputs.run == 'true'
         id: summary
         run: |
           if [ ! -f mutants.out/outcomes.json ]; then
@@ -901,7 +983,7 @@ jobs:
         # shard's counts still land in the job's Step Summary (above) and its
         # artifact, and its pass/fail shows as its own check. Not on a fork's pull
         # request either: its token is read-only and the comment step would fail.
-        if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && always() && ! matrix.shard
+        if: always() && steps.gate.outputs.run == 'true' && github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && ! matrix.shard
         uses: marocchino/sticky-pull-request-comment@5770ad5eb8f42dd2c4f34da00c94c5381e49af88 # v3.0.5
         with:
           header: mutants-${{ matrix.slug }}
@@ -930,6 +1012,7 @@ jobs:
 
       - name: Fail if too many mutants survived
         # Per-file threshold from the matrix above.
+        if: steps.gate.outputs.run == 'true'
         run: |
           missed="${{ steps.summary.outputs.missed }}"
           total="${{ steps.summary.outputs.total }}"

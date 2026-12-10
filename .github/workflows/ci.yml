@@ -77,23 +77,28 @@ jobs:
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           shared-key: ci-clippy
+      - name: Cache ONNX Runtime prebuilt binaries
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/ort.pyke.io
+          key: ${{ runner.os }}-${{ runner.arch }}-ort-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-${{ runner.arch }}-ort-
       - name: Clean incomplete cached DuckDB source unpacks
         run: bash tools/ci/clean-duckdb-sources.sh
-      - name: Clippy — default features (deny warnings)
-        run: cargo clippy --workspace --all-targets -- -D warnings
-      - name: Clippy — all features incl. analytics (deny warnings)
-        # The `analytics` feature gates the entire DuckDB query-builder surface
-        # (birdnet-behavioral / birdnet-timeseries). Without --all-features that
-        # code is never linted; lint both cfg branches so an analytics-only
-        # type/signature error can't slip through (as it did before v0.5.0).
+      - name: Clippy — all features incl. analytics & profiling (deny warnings)
+        # The workspace has only two feature flags (`analytics`, on by default,
+        # and `profiling`, 4 cfg sites in birdnet-web). Linting `--all-features`
+        # plus `--no-default-features` below covers both feature-on and
+        # feature-off cfg branches without a redundant third full workspace pass.
         run: cargo clippy --workspace --all-targets --all-features -- -D warnings
       - name: Clippy — no default features (the analytics store compiled out)
-        # `analytics` is a default feature, so the two steps above both build it.
+        # `analytics` is a default feature, so the step above builds it.
         # The build without it (install-smoke builds the binary that way, and
-        # nothing lints or compiles its tests) had a web-crate test that called
-        # analytics methods the feature removes, so `cargo test --no-default-features`
-        # did not compile and nobody could have known. No libduckdb to build here,
-        # so it is the cheap leg.
+        # nothing else lints or compiles its tests) had a web-crate test that
+        # called analytics methods the feature removes, so `cargo test
+        # --no-default-features` did not compile and nobody could have known.
+        # No libduckdb to build here, so it is the cheap leg.
         run: cargo clippy --workspace --all-targets --no-default-features -- -D warnings
 
   # ── test ───────────────────────────────────────────────────────────────────
@@ -138,6 +143,7 @@ jobs:
       # the extensions above it comes from the distribution, not a CDN.
       BNB_REQUIRE_FFMPEG: "1"
       CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: -C link-arg=-fuse-ld=mold
+      NEXTEST_PROFILE: ci
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Free up runner disk space
@@ -157,10 +163,21 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends cmake g++ ffmpeg mold
+      - name: Install cargo-nextest
+        uses: taiki-e/install-action@c509219cf42fba86913069efd0ade2458c59337b # v2.90.1
+        with:
+          tool: cargo-nextest@0.9.152
       - name: Cache Cargo
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           shared-key: ci-test
+      - name: Cache ONNX Runtime prebuilt binaries
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/ort.pyke.io
+          key: ${{ runner.os }}-${{ runner.arch }}-ort-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-${{ runner.arch }}-ort-
       - name: Clean incomplete cached DuckDB source unpacks
         run: bash tools/ci/clean-duckdb-sources.sh
       - name: Embed the behavioral extension (offline-load coverage)
@@ -243,7 +260,7 @@ jobs:
             echo "::warning::could not fetch ICU; the air-gapped date-window test will skip"
           fi
       - name: Run unit tests (lib + bins, all features)
-        run: cargo test --workspace --all-features --lib --bins
+        run: cargo nextest run --workspace --all-features --lib --bins
       - name: Run integration tests (all features, incl. real-binary boot smoke test)
         # The tests/ suite links libonnxruntime and, via boot_smoke, spawns
         # the compiled binary in --web-only mode and curls GET / — exercising
@@ -251,23 +268,25 @@ jobs:
         # that the in-process router tests never touch. Running once with
         # `--all-features` exercises both the default analytics engine and the
         # profiling routes without relinking every test binary a second time.
-        run: cargo test --workspace --all-features --tests
+        # cargo-nextest schedules tests across all 77 integration binaries in
+        # parallel (with child-spawning root tests bounded by `.config/nextest.toml`)
+        # and `--test '*'` runs integration targets only instead of re-running
+        # all ~5,500 lib/bin unit tests already executed in the step above.
+        run: cargo nextest run --workspace --all-features --test '*'
       - name: Run doc tests (all features)
         run: cargo test --workspace --all-features --doc
       - name: Prove the behavioral extension loads offline (embedded)
         # Surface the offline-load result explicitly in the log. When the embed
         # step above succeeded this asserts the extension loads from the embedded
         # bytes with no network (the air-gapped guarantee); otherwise it prints a
-        # skip line. The command selects the same packages and features as the
-        # step above so that it reuses that build: `-p birdnet-behavioral
-        # --features analytics` resolved to other build units and rebuilt Arrow
-        # and DuckDB for a 0.9 s test (6m34s of run 45503657894). The filter
-        # runs across every test binary, so the last line holds it to having
-        # run a test and passed: a filter that matches nothing is not a pass.
+        # skip line. Uses `--workspace --all-features --lib` so it reuses the
+        # exact build unit from step 1 (no rebuild of Arrow/DuckDB) without
+        # re-launching the 76 integration binaries. Nextest exits non-zero by
+        # default if zero tests match, and we also assert `1 passed`.
         shell: bash
         run: |
-          cargo test --workspace --all-features embedded_extension_loads_when_bundled -- --nocapture 2>&1 | tee "$RUNNER_TEMP/embedded-extension.log"
-          grep -q '^test result: ok\. 1 passed' "$RUNNER_TEMP/embedded-extension.log"
+          cargo nextest run --workspace --all-features --lib -E 'test(embedded_extension_loads_when_bundled)' --no-capture 2>&1 | tee "$RUNNER_TEMP/embedded-extension.log"
+          grep -q '1 passed' "$RUNNER_TEMP/embedded-extension.log"
 
   # ── doc ────────────────────────────────────────────────────────────────────
   # ── inference ──────────────────────────────────────────────────────────────
@@ -276,14 +295,10 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 30  # observed 12m26s
     env:
+      BNB_SKIP_DOCS: "1"
       CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: -C link-arg=-fuse-ld=mold
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - name: Free up runner disk space
-        run: |
-          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc \
-            /usr/local/.ghcup /opt/hostedtoolcache/CodeQL /usr/share/swift
-          df -h /
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master, 2026-10-15
         with:
@@ -295,9 +310,14 @@ jobs:
       - name: Cache Cargo
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          shared-key: ci-inference
-      - name: Clean incomplete cached DuckDB source unpacks
-        run: bash tools/ci/clean-duckdb-sources.sh
+          shared-key: ci-inference-slim
+      - name: Cache ONNX Runtime prebuilt binaries
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/ort.pyke.io
+          key: ${{ runner.os }}-${{ runner.arch }}-ort-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-${{ runner.arch }}-ort-
       # The model is ~174 MB and immutable for a given release tag, so key the
       # cache on its checksum: it is fetched once and reused by every later run.
       - name: Cache the BirdNET model
@@ -425,7 +445,10 @@ jobs:
         # excluded species must never become a stored detection — skipped in
         # every CI run while reporting `10 passed`.
         run: |
-          cargo test --test inference_e2e --test pipeline_e2e --test species_filter_e2e \
+          # None of these 7 inference tests use DuckDB/analytics; passing
+          # `--no-default-features` avoids the ~7 min bundled libduckdb C++
+          # build and 7x 233 MB links without changing any model assertion.
+          cargo test --no-default-features --test inference_e2e --test pipeline_e2e --test species_filter_e2e \
             --test v301_geomodel_v4_e2e \
             --test a_lowered_species_threshold_reaches_the_model \
             --test v24_matches_birdnet_pi --test v24_range_filter_matches_birdnet_pi \
@@ -484,10 +507,22 @@ jobs:
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           shared-key: ci-build
+      - name: Cache ONNX Runtime prebuilt binaries
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/ort.pyke.io
+          key: ${{ runner.os }}-${{ runner.arch }}-ort-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-${{ runner.arch }}-ort-
       - name: Clean incomplete cached DuckDB source unpacks
         run: bash tools/ci/clean-duckdb-sources.sh
-      - name: Build workspace (debug)
-        run: cargo build --workspace
+      - name: Build workspace (debug, all features)
+        # Single link of the workspace (analytics + profiling); default-features
+        # compilation is verified cheaply via `cargo check` below without paying
+        # a second 233 MB binary link.
+        run: cargo build --workspace --all-features
+      - name: Check default features compile cleanly
+        run: cargo check --workspace
       - name: Check generated CLI help is current
         # Regenerates docs/book/_generated/cli-help.txt from the binary's
         # --help and fails if it differs from what's committed, so the docs
@@ -498,8 +533,6 @@ jobs:
             echo "::error file=docs/book/_generated/cli-help.txt::Stale CLI help — run scripts/gen-cli-help.sh and commit."
             exit 1
           fi
-      - name: Build with analytics feature
-        run: cargo build --workspace --all-features
       - name: Every internal link in the in-app manual resolves
         # `cargo build` renders `docs/book/**` into the tree `/help/*` serves,
         # from the same `book.toml` GitHub Pages builds from. Checking it here
@@ -655,6 +688,8 @@ jobs:
     name: Tests (aarch64, native)
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 60  # observed 6m35s
+    env:
+      CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUSTFLAGS: -C link-arg=-fuse-ld=mold
     # The first `cargo test` this repository has ever run on the architecture
     # it ships to (ARM-1). `cross-aarch64` above compiles for the Pi and runs
     # nothing; every test result before this job was an x86_64 result, and the
@@ -693,11 +728,22 @@ jobs:
       - name: Install native build dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends cmake g++
+          sudo apt-get install -y --no-install-recommends cmake g++ mold
+      - name: Install cargo-nextest
+        uses: taiki-e/install-action@c509219cf42fba86913069efd0ade2458c59337b # v2.90.1
+        with:
+          tool: cargo-nextest@0.9.152
       - name: Cache Cargo
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           shared-key: ci-test-aarch64
+      - name: Cache ONNX Runtime prebuilt binaries
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/ort.pyke.io
+          key: ${{ runner.os }}-${{ runner.arch }}-ort-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-${{ runner.arch }}-ort-
       - name: Clean incomplete cached DuckDB source unpacks
         run: bash tools/ci/clean-duckdb-sources.sh
       - name: Embed the ICU extension for this architecture (best effort)
@@ -720,7 +766,7 @@ jobs:
             echo "::warning::could not fetch ICU for linux_arm64; the date-window tests will skip"
           fi
       - name: Run the target-sensitive crates' tests natively
-        run: cargo test -p birdnet-core -p birdnet-scheduler -p birdnet-timeseries --lib --tests
+        run: cargo nextest run -p birdnet-core -p birdnet-scheduler -p birdnet-timeseries --lib --tests
       - name: Disk after the run
         # Recorded so the next person who widens the scope can see the margin
         # rather than guess at it; the budget above was sized on x86_64 numbers.

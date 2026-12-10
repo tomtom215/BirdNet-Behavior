@@ -47,6 +47,7 @@ jobs:
     timeout-minutes: 90  # observed 37m21s
     env:
       CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: -C link-arg=-fuse-ld=mold
+      QA_CONCURRENCY: "4"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Free up runner disk space
@@ -68,20 +69,41 @@ jobs:
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           shared-key: ci-a11y
+      - name: Cache ONNX Runtime prebuilt binaries
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/ort.pyke.io
+          key: ${{ runner.os }}-${{ runner.arch }}-ort-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-${{ runner.arch }}-ort-
       - name: Clean incomplete cached DuckDB source unpacks
         run: bash tools/ci/clean-duckdb-sources.sh
       - name: Build screenshot server (analytics fixture)
         run: cargo build -p birdnet-web --example screenshot_server --features analytics
+      - name: Cache Playwright and npm
+        id: pw-cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.npm
+            ~/.cache/ms-playwright
+          key: ${{ runner.os }}-playwright-${{ hashFiles('tools/visual-qa/package-lock.json') }}
+          restore-keys: |
+            ${{ runner.os }}-playwright-
       - name: Install QA tooling (Playwright + axe-core)
         working-directory: tools/visual-qa
         # ubuntu-24.04 runners ship Node 20+, so no setup-node action is needed.
         run: |
           npm ci
-          npx playwright install --with-deps chromium
+          if [ "${{ steps.pw-cache.outputs.cache-hit }}" = "true" ]; then
+            npx playwright install-deps chromium
+          else
+            npx playwright install --with-deps chromium
+          fi
       - name: Start screenshot server (127.0.0.1:8502)
         run: |
           set -euo pipefail
-          cargo run -p birdnet-web --example screenshot_server --features analytics \
+          ./target/debug/examples/screenshot_server \
             > "$RUNNER_TEMP/screenshot-server.log" 2>&1 &
           echo "SERVER_PID=$!" >> "$GITHUB_ENV"
           for _ in $(seq 1 60); do

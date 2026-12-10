@@ -25,6 +25,7 @@ import { chromium } from 'playwright';
 import fs from 'node:fs';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
+import { DEFAULT_CONCURRENCY, runPool } from './pool.mjs';
 
 const BASE = process.env.BASE || 'http://127.0.0.1:8502';
 const OUT = process.env.OUT || 'shots';
@@ -278,30 +279,37 @@ async function main() {
   const report = {};
   let n = 0;
 
+  const combos = [];
   for (const vp of VPS) {
     for (const theme of THEMES) {
-      const context = await browser.newContext({
-        viewport: { width: vp.width, height: vp.height },
-        hasTouch: Boolean(vp.touch),
-        isMobile: Boolean(vp.touch),
-        deviceScaleFactor: 1,
-        colorScheme: theme === 'dark' ? 'dark' : 'light',
-        reducedMotion: MOTION === 'reduced' ? 'reduce' : 'no-preference',
-        forcedColors: CONTRAST === 'high' ? 'active' : 'none',
-      });
-      await context.addInitScript(
-        ([t, d, m, c]) => {
-          try {
-            localStorage.setItem('theme', t);
-            localStorage.setItem('bnb-density', d);
-            if (m) localStorage.setItem('bnb-motion', m);
-            if (c) localStorage.setItem('bnb-contrast', c);
-          } catch (e) {}
-        },
-        [theme, DENSITY, MOTION, CONTRAST]
-      );
-      const page = await context.newPage();
+      combos.push({ vp, theme });
+    }
+  }
 
+  await runPool(combos, DEFAULT_CONCURRENCY, async ({ vp, theme }) => {
+    const context = await browser.newContext({
+      viewport: { width: vp.width, height: vp.height },
+      hasTouch: Boolean(vp.touch),
+      isMobile: Boolean(vp.touch),
+      deviceScaleFactor: 1,
+      colorScheme: theme === 'dark' ? 'dark' : 'light',
+      reducedMotion: MOTION === 'reduced' ? 'reduce' : 'no-preference',
+      forcedColors: CONTRAST === 'high' ? 'active' : 'none',
+    });
+    await context.addInitScript(
+      ([t, d, m, c]) => {
+        try {
+          localStorage.setItem('theme', t);
+          localStorage.setItem('bnb-density', d);
+          if (m) localStorage.setItem('bnb-motion', m);
+          if (c) localStorage.setItem('bnb-contrast', c);
+        } catch (e) {}
+      },
+      [theme, DENSITY, MOTION, CONTRAST]
+    );
+    const page = await context.newPage();
+
+    try {
       for (const [name, route] of ROUTES) {
         if (ONLY && !name.includes(ONLY)) continue;
         const key = `${name}__${theme}__${vp.name}`;
@@ -367,9 +375,10 @@ async function main() {
         page.off('requestfailed', onFailed);
         page.off('response', onResp);
       }
+    } finally {
       await context.close();
     }
-  }
+  });
   await browser.close();
   // CodeQL (js/http-to-file-access) flags the write below: the report holds
   // strings read from pages over HTTP (console messages cut to 200 characters,

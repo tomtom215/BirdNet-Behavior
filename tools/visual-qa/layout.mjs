@@ -72,6 +72,7 @@
 import { pathToFileURL } from 'node:url';
 import { chromium } from 'playwright';
 import { ROUTES } from './qa.mjs';
+import { DEFAULT_CONCURRENCY, runPool } from './pool.mjs';
 
 const BASE = process.env.BASE || 'http://127.0.0.1:8502';
 const CHROMIUM_PATH = process.env.CHROMIUM_PATH || '';
@@ -505,22 +506,28 @@ async function main() {
   }
   const problems = [];
   let graded = 0;
+  const combos = [];
   for (const theme of THEMES) {
     for (const vp of VPS) {
-      const context = await browser.newContext({
-        ...VP_TABLE[vp],
-        deviceScaleFactor: 1,
-        colorScheme: theme === 'dark' ? 'dark' : 'light',
-      });
-      await context.addInitScript(([t, il]) => {
-        try {
-          localStorage.setItem('theme', t);
-          if (il) localStorage.setItem('bnb-illustration', il);
-        } catch (e) {
-          /* ignore */
-        }
-      }, [theme, ILLUSTRATION]);
-      const page = await context.newPage();
+      combos.push({ theme, vp });
+    }
+  }
+  await runPool(combos, DEFAULT_CONCURRENCY, async ({ theme, vp }) => {
+    const context = await browser.newContext({
+      ...VP_TABLE[vp],
+      deviceScaleFactor: 1,
+      colorScheme: theme === 'dark' ? 'dark' : 'light',
+    });
+    await context.addInitScript(([t, il]) => {
+      try {
+        localStorage.setItem('theme', t);
+        if (il) localStorage.setItem('bnb-illustration', il);
+      } catch (e) {
+        /* ignore */
+      }
+    }, [theme, ILLUSTRATION]);
+    const page = await context.newPage();
+    try {
       for (const [name, route] of ROUTES) {
         if (ONLY && !name.includes(ONLY)) continue;
         if (route.includes('does-not-exist')) continue;
@@ -566,9 +573,10 @@ async function main() {
           problems.push(`${key}  error: ${String(err).slice(0, 160)}`);
         }
       }
+    } finally {
       await context.close();
     }
-  }
+  });
   await browser.close();
   console.log(`\nGraded ${graded} page states.`);
   if (graded < MIN_ROUTES * THEMES.length * VPS.length * (ONLY ? 0 : 1)) {

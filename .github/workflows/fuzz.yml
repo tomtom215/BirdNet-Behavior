@@ -87,7 +87,15 @@ jobs:
           workspaces: fuzz
           shared-key: fuzz
 
+      - name: Cache cargo-fuzz binary
+        id: fuzz-bin-cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cargo/bin/cargo-fuzz
+          key: ${{ runner.os }}-cargo-fuzz-0.13.2
+
       - name: Install cargo-fuzz
+        if: steps.fuzz-bin-cache.outputs.cache-hit != 'true'
         run: cargo install --locked --version 0.13.2 cargo-fuzz
 
       - name: Fuzz the dependency versions that ship

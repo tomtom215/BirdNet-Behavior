@@ -45,8 +45,21 @@ on:
     paths-ignore:
       - "docs/**"
       - "*.md"
+      - "tools/**"
+      - "scripts/**"
+      - "installer/**"
+      - "fuzz/**"
       - ".github/workflows/ci.yml"
+      - ".github/workflows/ci-config.yml"
       - ".github/workflows/release.yml"
+      - ".github/workflows/mutation.yml"
+      - ".github/workflows/a11y.yml"
+      - ".github/workflows/coverage.yml"
+      - ".github/workflows/docs.yml"
+      - ".github/workflows/fuzz.yml"
+      - ".github/workflows/osv.yml"
+      - ".github/workflows/scorecard.yml"
+      - ".github/workflows/supply-chain.yml"
   pull_request:
     paths:
       - "Dockerfile"
@@ -164,6 +177,7 @@ jobs:
 
       - name: Build and push by digest
         id: build
+        if: env.PUSH == 'true'
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: .
@@ -183,28 +197,42 @@ jobs:
             BEHAVIORAL_EXTENSION_TARGET=linux_${{ matrix.platform.arch }}
           labels: ${{ steps.meta.outputs.labels }}
           # Per-arch cache scope keeps the two platforms' caches from colliding.
+          # Only push/release builds write `mode=max` back to the GHA cache so
+          # PR builds reuse main's warm builder layers without thrashing the
+          # 10 GiB repo cache quota.
           cache-from: type=gha,scope=${{ matrix.platform.arch }}
           cache-to:   type=gha,mode=max,scope=${{ matrix.platform.arch }}
-          provenance: ${{ env.PUSH == 'true' }}
-          sbom:       ${{ env.PUSH == 'true' }}
+          provenance: true
+          sbom:       true
           # Push as a digest-only image (no tags).  The merge job consumes
           # these digests and assembles the multi-arch manifest.
           outputs: |
-            type=image,name=${{ env.REGISTRY }}/${{ env.IMAGE_NAME }},push-by-digest=true,name-canonical=true,push=${{ env.PUSH }}
+            type=image,name=${{ env.REGISTRY }}/${{ env.IMAGE_NAME }},push-by-digest=true,name-canonical=true,push=true
+
+      # On pull requests / dry runs, build and load in a single pass (reading
+      # main's GHA cache read-only) instead of exporting a ~1 GB image twice.
+      - name: Build and load locally for verification (PR / dry-run)
+        if: env.PUSH != 'true'
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          file: Dockerfile
+          platforms: linux/${{ matrix.platform.arch }}
+          build-args: |
+            BUILD_FEATURES=analytics
+            BEHAVIORAL_EXTENSION_TARGET=linux_${{ matrix.platform.arch }}
+          labels: ${{ steps.meta.outputs.labels }}
+          cache-from: type=gha,scope=${{ matrix.platform.arch }}
+          load: true
+          tags: birdnet-behavior:verify
 
       # ── Offline-load gate for the embedded behavioral extension ───────────
       #
-      # The image above pushes by digest only, so nothing is loaded into the
-      # local daemon. Re-run the same build with `load: true`: every layer is a
-      # cache hit from the step above, so this costs seconds and produces a
-      # local tag we can actually run.
-      #
-      # This exists because the Dockerfile embedded an extension built for
-      # DuckDB v1.5.3 into a v1.5.5 engine from the day it was written until
-      # 2026-08-08. Every workflow stayed green: nothing ever loaded the
-      # extension inside the built image, and a container *with* network masks
-      # the defect completely by installing from the community registry.
+      # When PUSH=true the step above pushed by digest only, so nothing is
+      # loaded into the local daemon yet. Re-run with `load: true` (every
+      # layer hits BuildKit's local cache) to produce a local tag we can run.
       - name: Load the image locally for verification
+        if: env.PUSH == 'true'
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: .

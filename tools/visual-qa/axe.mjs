@@ -21,6 +21,7 @@
 import { chromium } from 'playwright';
 import AxeModule from '@axe-core/playwright';
 import { ROUTES } from './qa.mjs';
+import { DEFAULT_CONCURRENCY, runPool } from './pool.mjs';
 
 // @axe-core/playwright ships AxeBuilder as a CJS default export; tolerate the
 // named/namespace shapes too so a minor package bump cannot break the import.
@@ -101,8 +102,13 @@ async function main() {
   const seen = new Set(); // unique "[impact] rule" pairs, for the summary
   const seenAdvisory = new Set();
 
+  const combos = [];
   for (const theme of THEMES) {
-  for (const vp of VPS) {
+    for (const vp of VPS) {
+      combos.push({ theme, vp });
+    }
+  }
+  await runPool(combos, DEFAULT_CONCURRENCY, async ({ theme, vp }) => {
     const context = await browser.newContext({
       ...VP_TABLE[vp],
       colorScheme: theme === 'dark' ? 'dark' : 'light',
@@ -117,59 +123,61 @@ async function main() {
     }, [theme, ILLUSTRATION]);
     const page = await context.newPage();
 
-    for (const [name, route] of ROUTES) {
-      if (ONLY && !name.includes(ONLY)) continue;
-      // The deliberate 404 route is an error page, not a product surface.
-      if (route.includes('does-not-exist')) continue;
-      const key = `${name}__${theme}__${vp}`;
-      try {
-        await page.goto(BASE + route, { waitUntil: 'domcontentloaded', timeout: 25000 });
-        await page.waitForLoadState('networkidle', { timeout: 9000 }).catch(() => {});
-        await sleep(700);
-        // Gate on the WCAG 2.0/2.1 A + AA success criteria — the legal/standard
-        // bar — and report the WCAG 2.2 and best-practice rules alongside.
-        const builder = new AxeBuilder({ page }).withTags([
-          ...BLOCKING_TAGS,
-          ...ADVISORY_TAGS,
-        ]);
-        if (DISABLED_RULES.length) builder.disableRules(DISABLED_RULES);
-        const results = await builder.analyze();
-        const isBlockingTier = (it) =>
-          ADVISORY_BLOCKS || it.tags.some((t) => BLOCKING_TAGS.includes(t));
-        const v = results.violations.filter(isBlockingTier);
-        const adv = results.violations.filter((it) => !isBlockingTier(it));
-        total += v.length;
-        advisory += adv.length;
-        const blk = v.filter((it) => FAIL_ON.has(it.impact));
-        blocking += blk.length;
-        for (const it of adv) seenAdvisory.add(`[${it.impact}] ${it.id}`);
-        if (v.length || adv.length) {
-          for (const it of v) {
-            const mark = FAIL_ON.has(it.impact) ? '!' : '.';
-            seen.add(`[${it.impact}] ${it.id}`);
-            console.log(`${mark} ${key} [${it.impact}] ${it.id}: ${it.help} (${it.nodes.length} node(s))`);
-            for (const node of it.nodes.slice(0, 4)) {
-              console.log(`      ${node.target.join(' ')}`);
+    try {
+      for (const [name, route] of ROUTES) {
+        if (ONLY && !name.includes(ONLY)) continue;
+        // The deliberate 404 route is an error page, not a product surface.
+        if (route.includes('does-not-exist')) continue;
+        const key = `${name}__${theme}__${vp}`;
+        try {
+          await page.goto(BASE + route, { waitUntil: 'domcontentloaded', timeout: 25000 });
+          await page.waitForLoadState('networkidle', { timeout: 9000 }).catch(() => {});
+          await sleep(700);
+          // Gate on the WCAG 2.0/2.1 A + AA success criteria — the legal/standard
+          // bar — and report the WCAG 2.2 and best-practice rules alongside.
+          const builder = new AxeBuilder({ page }).withTags([
+            ...BLOCKING_TAGS,
+            ...ADVISORY_TAGS,
+          ]);
+          if (DISABLED_RULES.length) builder.disableRules(DISABLED_RULES);
+          const results = await builder.analyze();
+          const isBlockingTier = (it) =>
+            ADVISORY_BLOCKS || it.tags.some((t) => BLOCKING_TAGS.includes(t));
+          const v = results.violations.filter(isBlockingTier);
+          const adv = results.violations.filter((it) => !isBlockingTier(it));
+          total += v.length;
+          advisory += adv.length;
+          const blk = v.filter((it) => FAIL_ON.has(it.impact));
+          blocking += blk.length;
+          for (const it of adv) seenAdvisory.add(`[${it.impact}] ${it.id}`);
+          if (v.length || adv.length) {
+            for (const it of v) {
+              const mark = FAIL_ON.has(it.impact) ? '!' : '.';
+              seen.add(`[${it.impact}] ${it.id}`);
+              console.log(`${mark} ${key} [${it.impact}] ${it.id}: ${it.help} (${it.nodes.length} node(s))`);
+              for (const node of it.nodes.slice(0, 4)) {
+                console.log(`      ${node.target.join(' ')}`);
+              }
             }
-          }
-          for (const it of adv) {
-            console.log(`~ ${key} [advisory ${it.impact}] ${it.id}: ${it.help} (${it.nodes.length} node(s))`);
-            for (const node of it.nodes.slice(0, 2)) {
-              console.log(`      ${node.target.join(' ')}`);
+            for (const it of adv) {
+              console.log(`~ ${key} [advisory ${it.impact}] ${it.id}: ${it.help} (${it.nodes.length} node(s))`);
+              for (const node of it.nodes.slice(0, 2)) {
+                console.log(`      ${node.target.join(' ')}`);
+              }
             }
+          } else {
+            console.log(`. ${key} — clean`);
           }
-        } else {
-          console.log(`. ${key} — clean`);
+        } catch (err) {
+          // A page that won't load or analyze is itself a failure.
+          console.log(`x ${key}: ${String(err).slice(0, 160)}`);
+          blocking += 1;
         }
-      } catch (err) {
-        // A page that won't load or analyze is itself a failure.
-        console.log(`x ${key}: ${String(err).slice(0, 160)}`);
-        blocking += 1;
       }
+    } finally {
+      await context.close();
     }
-    await context.close();
-  }
-  }
+  });
   await browser.close();
 
   console.log(`\n=== axe: ${total} total violation(s); ${blocking} at/above [${[...FAIL_ON].join(', ')}] ===`);

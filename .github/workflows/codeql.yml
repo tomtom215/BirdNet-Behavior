@@ -25,6 +25,15 @@ on:
     branches: ["main", "master"]
   pull_request:
     branches: ["main", "master"]
+    paths:
+      - "src/**"
+      - "crates/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "scripts/**"
+      - "tools/**"
+      - ".github/workflows/**"
+      - ".github/codeql/**"
   schedule:
     # Tuesdays, off the hour.
     - cron: "13 4 * * 2"
@@ -63,6 +72,7 @@ jobs:
           languages: ${{ matrix.language }}
           build-mode: none
           queries: security-extended
+          config-file: ./.github/codeql/codeql-config.yml
 
       - name: Analyze
         uses: github/codeql-action/analyze@33d7b85da1a04171e211befe2c739303b9a4c066 # v4.39.3

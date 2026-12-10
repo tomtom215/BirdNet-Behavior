@@ -360,6 +360,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Free up runner disk space
+        if: matrix.name == 'test'
         # The `test` entry runs `cargo test --workspace --all-features`, whose
         # debug link of the bundled DuckDB + Arrow + ONNX Runtime closure (with
         # full debuginfo, across every bin/test/example target) overruns the
@@ -367,7 +368,7 @@ jobs:
         # ("ld terminated with signal 7") writing its mmap'd output. ci.yml's
         # test job already reclaims this space; the release gate must match it
         # or green CI still ships a release that fails to link. Reclaim ~25-30
-        # GB of unused SDKs. Harmless no-op for the fmt/doc/msrv entries.
+        # GB of unused SDKs.
         run: |
           sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc \
             /usr/local/.ghcup /opt/hostedtoolcache/CodeQL /usr/share/swift
@@ -402,19 +403,27 @@ jobs:
           fi
 
       - name: Install native build dependencies
+        if: matrix.name != 'fmt'
         # cmake + a host C++ compiler build the bundled libduckdb that the
-        # --all-features gate now compiles (analytics); ffmpeg exercises the
-        # audio-conversion tests so the release commit does not silently skip them.
+        # --all-features gate compiles (analytics); ffmpeg + mold are only
+        # needed for the full test run.
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends cmake g++ ffmpeg
+          if [ "${{ matrix.name }}" = "test" ]; then
+            sudo apt-get install -y --no-install-recommends cmake g++ ffmpeg mold
+            echo "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS=-C link-arg=-fuse-ld=mold" >> "$GITHUB_ENV"
+          else
+            sudo apt-get install -y --no-install-recommends cmake g++
+          fi
 
       - name: Cache Cargo
+        if: matrix.name != 'fmt'
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           shared-key: release-ci-${{ matrix.name }}
 
       - name: Clean incomplete cached DuckDB source unpacks
+        if: matrix.name != 'fmt'
         run: bash tools/ci/clean-duckdb-sources.sh
 
       - name: ${{ matrix.name }}

@@ -39,7 +39,8 @@ const PAGES = [
 ];
 
 async function drive(page, path) {
-  await page.goto(`${BASE}${path}`, { waitUntil: 'networkidle' }).catch(() => {});
+  await page.goto(`${BASE}${path}`, { waitUntil: 'domcontentloaded', timeout: 25000 }).catch(() => {});
+  await page.waitForLoadState('networkidle', { timeout: 5000 }).catch(() => {});
   await page.waitForTimeout(300);
 }
 
