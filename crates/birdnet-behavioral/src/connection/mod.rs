@@ -301,6 +301,7 @@ fn private_extension_dir() -> Result<PathBuf, String> {
         return Ok(existing.clone());
     }
     let base = std::env::temp_dir();
+    cleanup_stale_extension_dirs(&base);
     let pid = std::process::id();
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -328,6 +329,74 @@ fn private_extension_dir() -> Result<PathBuf, String> {
         }
     }
     Err("could not allocate a unique private directory for embedded extension".to_string())
+}
+
+/// Reap leftover `bnb-ext-<pid>-<hex>-<attempt>` staging directories in `base`
+/// whose owning PID is no longer alive.
+///
+/// Outside `systemd`'s `PrivateTmp=yes` (interactive CLI runs such as
+/// `--doctor` or `--verify-extension`, containers, manual launches), every
+/// invocation staged an ~18 MiB `icu.duckdb_extension` into `/tmp` and exited
+/// without removing it — quietly filling small RAM-backed `/tmp` volumes on
+/// Raspberry Pi hosts. Checking `/proc/<pid>` on Linux ensures live sibling
+/// processes are never touched, and checking `symlink_metadata().is_dir()`
+/// ensures a symlink in `/tmp` is never followed.
+fn cleanup_stale_extension_dirs(base: &Path) {
+    let my_pid = std::process::id();
+    let Ok(entries) = std::fs::read_dir(base) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        let Some(pid) = parse_extension_dir_pid(name_str) else {
+            continue;
+        };
+        if pid == my_pid || process_is_alive(pid) {
+            continue;
+        }
+        let path = entry.path();
+        if std::fs::symlink_metadata(&path).is_ok_and(|m| m.is_dir()) {
+            let _ = std::fs::remove_dir_all(&path);
+        }
+    }
+}
+
+/// Extract `<pid>` from `bnb-ext-<pid>-<hex>-<attempt>`, rejecting any other name.
+fn parse_extension_dir_pid(name: &str) -> Option<u32> {
+    let rest = name.strip_prefix("bnb-ext-")?;
+    let mut parts = rest.split('-');
+    let pid: u32 = parts.next()?.parse().ok()?;
+    let nanos = parts.next()?;
+    let attempt = parts.next()?;
+    if parts.next().is_some()
+        || nanos.is_empty()
+        || !nanos.bytes().all(|b| b.is_ascii_hexdigit())
+        || attempt.is_empty()
+        || !attempt.bytes().all(|b| b.is_ascii_digit())
+    {
+        return None;
+    }
+    Some(pid)
+}
+
+/// Whether `pid` appears to be running on this host.
+///
+/// On Linux `/proc/<pid>` is an exact, allocation-free liveness check; on
+/// platforms without `/proc` we conservatively return `true` so we never touch
+/// another live process's staging directory.
+fn process_is_alive(pid: u32) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        Path::new(&format!("/proc/{pid}")).exists()
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = pid;
+        true
+    }
 }
 
 fn stage_extension(bytes: &[u8], file_name: &str) -> Result<PathBuf, String> {
@@ -1774,6 +1843,33 @@ mod tests {
         assert!(
             !limit.is_empty() && !limit.contains("GiB"),
             "expected a bounded sub-GiB memory_limit, got {limit:?}"
+        );
+    }
+
+    #[test]
+    fn stale_extension_dirs_are_reaped_while_live_and_unrelated_dirs_stay() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dead = tmp.path().join("bnb-ext-999999999-18efd8b0be2732db-0");
+        let live = tmp
+            .path()
+            .join(format!("bnb-ext-{}-18efd8b0be2732db-0", std::process::id()));
+        let unrelated = tmp.path().join("bnb-ext-keep-me");
+        std::fs::create_dir_all(&dead).unwrap();
+        std::fs::write(dead.join("icu.duckdb_extension"), b"stale").unwrap();
+        std::fs::create_dir_all(&live).unwrap();
+        std::fs::create_dir_all(&unrelated).unwrap();
+
+        assert_eq!(parse_extension_dir_pid("bnb-ext-1234-18ef-0"), Some(1234));
+        assert_eq!(parse_extension_dir_pid("bnb-ext-keep-me"), None);
+
+        cleanup_stale_extension_dirs(tmp.path());
+
+        assert!(live.is_dir(), "own process dir must stay");
+        assert!(unrelated.is_dir(), "unrelated dir must stay");
+        #[cfg(target_os = "linux")]
+        assert!(
+            !dead.exists(),
+            "dead-PID staging dir must be removed on Linux"
         );
     }
 }

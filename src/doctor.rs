@@ -189,17 +189,43 @@ pub fn run_with_format(cli: &Cli, config: Option<&Config>, format: Format) -> i3
 
 /// The diagnostic as a JSON document, for callers that want it in a file
 /// rather than on stdout — `--support-bundle` in particular.
+#[cfg(test)]
 #[must_use]
 pub fn collect_json(cli: &Cli, config: Option<&Config>) -> String {
-    let checks = collect(cli, config);
+    collect_json_live(cli, config, None)
+}
+
+/// Collect the diagnostic report as JSON; when `metrics` is supplied from a
+/// live running station, reuses the already-loaded ONNX classifier and
+/// occurrence filter metadata (after verifying the files on disk still match
+/// the running `analysis_runs` SHA-256) instead of allocating a second
+/// ~450 MiB ONNX Runtime session inside the live process.
+#[must_use]
+pub fn collect_json_live(
+    cli: &Cli,
+    config: Option<&Config>,
+    metrics: Option<&birdnet_web::metrics::MetricsRegistry>,
+) -> String {
+    let checks = collect_with_metrics(cli, config, metrics);
     let exit_code = render::summarise(&checks);
     render::render_json(&checks, exit_code)
 }
 
-/// The diagnostic as the same text report `--doctor` prints.
+/// Run the diagnostic once and render both its JSON and plain-text forms from
+/// the same check list (used by `--support-bundle` and `/admin/support-bundle`
+/// so models and probes are never executed twice).
 #[must_use]
-pub fn collect_text(cli: &Cli, config: Option<&Config>) -> String {
-    render::render_text(&collect(cli, config))
+pub fn collect_json_and_text_live(
+    cli: &Cli,
+    config: Option<&Config>,
+    metrics: Option<&birdnet_web::metrics::MetricsRegistry>,
+) -> (String, String) {
+    let checks = collect_with_metrics(cli, config, metrics);
+    let exit_code = render::summarise(&checks);
+    (
+        render::render_json(&checks, exit_code),
+        render::render_text(&checks),
+    )
 }
 
 /// One check family: the `module::function` it is, and the call.
@@ -295,6 +321,18 @@ const CHECK_FAMILIES: [(&str, Family); 30] = [
 /// Split out of [`run_with_format`] so the support bundle renders the same
 /// checks the operator sees rather than a second, drifting list.
 fn collect(cli: &Cli, config: Option<&Config>) -> Vec<Check> {
+    collect_with_metrics(cli, config, None)
+}
+
+/// Run every check inside a [`model::ProbeScopeGuard`] so single-classifier
+/// ONNX probes are never repeated across check families, and live web calls
+/// reuse the daemon's already-loaded models without spiking process RAM.
+fn collect_with_metrics(
+    cli: &Cli,
+    config: Option<&Config>,
+    metrics: Option<&birdnet_web::metrics::MetricsRegistry>,
+) -> Vec<Check> {
+    let _probe_scope = model::enter_probe_scope(metrics);
     let mut checks: Vec<Check> = Vec::new();
 
     // Repairs run before the checks so the subsequent diagnostics observe the

@@ -2054,6 +2054,33 @@ mod unit_tests {
         assert_eq!(human_rank(&scores, &[99]), None);
     }
 
+    #[test]
+    fn probability_model_zero_human_score_does_not_rank_via_fp16_ties() {
+        // On FP16 BirdNET+ V3.0.1, thousands of silent classes flush to 0.0.
+        // Only two birds scored > 0.0; Homo sapiens tied at 0.0 must NOT rank 2 (< 10).
+        let scores = [0.85, 0.42, 0.0, 0.0, 0.0, 0.0];
+        assert_eq!(
+            human_rank_for_scale(&scores, &[2], OutputScale::Probability),
+            None
+        );
+        // Non-zero human probability still ranks normally.
+        let active = [0.85, 0.42, 0.30, 0.0, 0.0, 0.0];
+        assert_eq!(
+            human_rank_for_scale(&active, &[2], OutputScale::Probability),
+            Some(2)
+        );
+        // Logit-scale 0.0 (sigmoid = 0.50) still ranks normally.
+        assert_eq!(
+            human_rank_for_scale(&scores, &[2], OutputScale::Logit),
+            Some(2)
+        );
+        // Non-finite probability still fails closed toward privacy (rank 0).
+        assert_eq!(
+            human_rank_for_scale(&[0.5, f32::NAN, 0.0], &[1], OutputScale::Probability),
+            Some(0)
+        );
+    }
+
     /// A damaged output must not be able to switch the privacy filter off: a
     /// human class that is not finite ranks first, as `Scoring::human_confidence`
     /// reads it as certain speech.

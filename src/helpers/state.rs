@@ -578,13 +578,33 @@ pub fn run_verify_extension(
 ) -> Result<(), Box<dyn std::error::Error>> {
     use birdnet_behavioral::connection::AnalyticsDb;
 
-    let dir = std::env::temp_dir().join("birdnet-verify-extension");
-    std::fs::create_dir_all(&dir)
-        .map_err(|e| format!("could not create {}: {e}", dir.display()))?;
-    let path = dir.join("verify.duckdb");
-    // A stale file from a previous run would still work, but starting clean
-    // keeps the check honest about what a fresh station sees.
-    let _ = std::fs::remove_file(&path);
+    /// RAII guard for `--verify-extension`'s temporary database directory so
+    /// every invocation removes its scratch files on both success and failure.
+    struct VerifyTempDir(PathBuf);
+    impl Drop for VerifyTempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    let dir_path = std::env::temp_dir().join(format!(
+        "birdnet-verify-extension-{}-{nanos:x}",
+        std::process::id()
+    ));
+    let mut builder = std::fs::DirBuilder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt as _;
+        builder.mode(0o700);
+    }
+    builder
+        .create(&dir_path)
+        .map_err(|e| format!("could not create {}: {e}", dir_path.display()))?;
+    let _guard = VerifyTempDir(dir_path.clone());
+    let path = dir_path.join("verify.duckdb");
 
     let mut adb = AnalyticsDb::open(&path).map_err(|e| format!("DuckDB error: {e}"))?;
     let engine = adb

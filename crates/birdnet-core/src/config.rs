@@ -136,6 +136,46 @@ pub const DEFAULT_NOTIFY_TRIGGER: &str = "new-species";
 /// [`crate::detection::privacy`].
 pub const DEFAULT_PRIVACY_RANK: usize = 10;
 
+/// Default human-sound privacy rank for BirdNET+ V3.0.1 (`0` = rank rule off).
+///
+/// Measured live on Raspberry Pi 4B outdoor daytime audio with `birdnet-v3.onnx`
+/// (FP16, 11 725 calibrated classes): `Homo sapiens` carries an ambient prior of
+/// ~0.004–0.012 even with no human speaking, which places it in ranks 4–9 whenever
+/// fewer than ten birds vocalise in a window. Applying V2.4's top-10 rank rule to
+/// V3.0.1 therefore masked ~99% of outdoor audio. V3.0.1 protects human-voice
+/// privacy via [`DEFAULT_V3_PRIVACY_THRESHOLD`] (calibrated probability) instead;
+/// operators can still opt into an explicit `PRIVACY_RANK` if desired.
+pub const DEFAULT_V3_PRIVACY_RANK: usize = 0;
+
+/// Default human-sound privacy confidence threshold for BirdNET+ V3.0.1 (`0.25`).
+///
+/// Sits >20× above V3.0.1's measured outdoor ambient `Homo sapiens` background
+/// (~0.004–0.012) so wild bird detections pass unimpeded while genuine speech near
+/// the microphone still suppresses the window and its neighbours.
+pub const DEFAULT_V3_PRIVACY_THRESHOLD: f32 = 0.25;
+
+/// Return the default `PRIVACY_RANK` for a station whose primary labels are (or
+/// are not) BirdNET+ V3.0.1 (`birdnet_id`-keyed).
+#[must_use]
+pub const fn default_privacy_rank_for_v301(is_v301: bool) -> usize {
+    if is_v301 {
+        DEFAULT_V3_PRIVACY_RANK
+    } else {
+        DEFAULT_PRIVACY_RANK
+    }
+}
+
+/// Return the default `PRIVACY_THRESHOLD` for a station whose primary labels are
+/// (or are not) BirdNET+ V3.0.1 (`birdnet_id`-keyed).
+#[must_use]
+pub const fn default_privacy_threshold_for_v301(is_v301: bool) -> f32 {
+    if is_v301 {
+        DEFAULT_V3_PRIVACY_THRESHOLD
+    } else {
+        0.0
+    }
+}
+
 /// Default detection sensitivity: BirdNET-Pi's default value.
 ///
 /// The value (1.25, BirdNET-Pi's `scripts/install_config.sh`) and its meaning:

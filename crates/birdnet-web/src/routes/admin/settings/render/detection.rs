@@ -16,9 +16,10 @@ pub(super) fn render(out: &mut String, s: &HashMap<String, String>, defaults: Mo
     let over = get_setting(s, "overlap");
     let sf = get_setting_with(s, defaults, "sf_thresh");
     let sf_default = super::form_default_for(defaults, "sf_thresh");
-    let priv_t = get_setting(s, "privacy_threshold");
-    let priv_rank = get_setting(s, "privacy_rank");
-    let priv_rank_default = super::form_default("privacy_rank");
+    let priv_t = get_setting_with(s, defaults, "privacy_threshold");
+    let priv_t_default = super::form_default_for(defaults, "privacy_threshold");
+    let priv_rank = get_setting_with(s, defaults, "privacy_rank");
+    let priv_rank_default = super::form_default_for(defaults, "privacy_rank");
     // Read from the validator's own constants, so the label and the hint state
     // the range the save enforces and cannot drift from it.
     let rank_min = birdnet_core::config::validate::PRIVACY_RANK_MIN;
@@ -106,15 +107,15 @@ pub(super) fn render(out: &mut String, s: &HashMap<String, String>, defaults: Mo
         <label for="privacy_threshold">Privacy Threshold (0 = disabled)</label>
         <input id="privacy_threshold" name="privacy_threshold" type="text"
                inputmode="decimal" pattern="[0-9]*[.,]?[0-9]*"
-               value="{priv_t}" placeholder="0.0" class="bnb-w-num">
-        <p class="hint">Suppress an analysis window, and its neighbours, when the model's confidence for a human class reaches this value. Lower = suppresses more. Independent of the confidence threshold above. Typical: 0.01–0.03. 0 = disabled. Same key as BirdNET-Pi's PRIVACY_THRESHOLD but a different scale (there it is a percentage of the species list), so a BirdNET-Pi value does not carry across.</p>
+               value="{priv_t}" placeholder="{priv_t_default}" class="bnb-w-num">
+        <p class="hint">Suppress an analysis window, and its neighbours, when the model's confidence for a human class reaches this value. Lower = suppresses more. Independent of the confidence threshold above. Defaults when unset: 0.25 for BirdNET+ V3.0.1 (calibrated probability), 0.0 (off; uses Privacy Rank) for BirdNET V2.4. 0 = disabled. Same key as BirdNET-Pi's PRIVACY_THRESHOLD but a different scale (there it is a percentage of the species list), so a BirdNET-Pi value does not carry across.</p>
       </div>
       <div>
         <label for="privacy_rank">Privacy Rank ({rank_min} = disabled, up to {rank_max})</label>
         <input id="privacy_rank" name="privacy_rank" type="text"
                inputmode="numeric" pattern="[0-9]*"
                value="{priv_rank}" placeholder="{priv_rank_default}" class="bnb-w-num">
-        <p class="hint">Drop an analysis window, and the windows either side of it, when a human-sound class (speech, whistling, other human noises) ranks among the model's top <em>N</em> classes for that window. Whole number: {priv_rank_default} is BirdNET-Pi's own behaviour and the default; a larger number drops more windows; {rank_min} turns this rule off. A count of classes, not a confidence: for that, use Privacy Threshold next to it. Either rule on its own drops a window. (BirdNET-Pi: derived from PRIVACY_THRESHOLD as max(10, 60 × value).)</p>
+        <p class="hint">Drop an analysis window, and the windows either side of it, when a human-sound class (speech, whistling, other human noises) ranks among the model's top <em>N</em> classes for that window. Whole number: 10 is BirdNET-Pi's default on V2.4, while V3.0.1 defaults to 0 (off) and uses Privacy Threshold instead because V3.0.1's ambient <em>Homo sapiens</em> prior (~1%) frequently ranks in the top 10 on quiet outdoor air. A larger number drops more windows; {rank_min} turns this rule off. Either rule on its own drops a window. (BirdNET-Pi: derived from PRIVACY_THRESHOLD as max(10, 60 × value).)</p>
       </div>
     </div>
     <div>
@@ -251,5 +252,7 @@ mod tests {
         assert!(out.contains(r#"value="0.50" placeholder="0.50""#), "{out}");
         assert!(out.contains(r#"value="1.00" placeholder="1.00""#), "{out}");
         assert!(out.contains(r#"value="0.10" placeholder="0.10""#), "{out}");
+        assert!(out.contains(r#"value="0.25" placeholder="0.25""#), "{out}");
+        assert!(out.contains(r#"value="0" placeholder="0""#), "{out}");
     }
 }

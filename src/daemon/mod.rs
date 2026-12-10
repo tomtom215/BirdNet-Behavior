@@ -506,12 +506,8 @@ impl Settings {
             species_aliases_path: config
                 .and_then(|c| c.get("SPECIES_ALIASES_PATH").map(PathBuf::from)),
             sf_thresh,
-            privacy_threshold: resolve_f32_with_default(
-                cli.privacy_threshold,
-                0.0,
-                config.and_then(|c| c.get_parsed::<f32>("PRIVACY_THRESHOLD").ok()),
-            ),
-            privacy_rank: privacy_rank(cli, config),
+            privacy_threshold: privacy_threshold_for_model(cli, config, is_v301),
+            privacy_rank: privacy_rank_for_model(cli, config, is_v301),
             // `0` is both the flag default and a meaningful value ("disabled"),
             // so the config key is consulted only when the flag was left alone.
             // Passing the default in rather than comparing here keeps the one
@@ -567,18 +563,46 @@ impl Settings {
     }
 }
 
-/// `PRIVACY_RANK`: `10` is the flag default and `0` ("off") is a meaningful
-/// value, so the config key is consulted only when the flag was left alone.
+/// `PRIVACY_RANK`: explicit flag wins, then `PRIVACY_RANK` in config (or the
+/// admin UI overlay), else `0` on BirdNET+ V3.0.1 (where `Homo sapiens`'s ~1%
+/// ambient prior would mask ~99% of outdoor audio under a top-10 rank rule) or
+/// `10` on BirdNET V2.4 (BirdNET-Pi parity).
+fn privacy_rank_for_model(
+    cli: &Cli,
+    config: Option<&birdnet_core::config::Config>,
+    is_v301: bool,
+) -> usize {
+    let cli_default = i64::try_from(birdnet_core::config::DEFAULT_PRIVACY_RANK).unwrap_or(10);
+    let cli_val = i64::from(cli.privacy_rank);
+    if cli.explicit.has("privacy_rank") || cli_val != cli_default {
+        return usize::try_from(cli_val.max(0)).unwrap_or(0);
+    }
+    if let Some(cfg_val) = config.and_then(|c| c.get_parsed::<i64>("PRIVACY_RANK").ok()) {
+        return usize::try_from(cfg_val.max(0)).unwrap_or(0);
+    }
+    birdnet_core::config::default_privacy_rank_for_v301(is_v301)
+}
+
+/// `PRIVACY_THRESHOLD`: explicit flag wins, then `PRIVACY_THRESHOLD` in config
+/// (or the admin UI overlay), else `0.25` on BirdNET+ V3.0.1 (calibrated
+/// probability rule replacing V2.4's top-10 rank rule) or `0.0` on V2.4.
+fn privacy_threshold_for_model(
+    cli: &Cli,
+    config: Option<&birdnet_core::config::Config>,
+    is_v301: bool,
+) -> f32 {
+    if cli.explicit.has("privacy_threshold") || cli.privacy_threshold.abs() > f32::EPSILON {
+        return cli.privacy_threshold;
+    }
+    if let Some(cfg_val) = config.and_then(|c| c.get_parsed::<f32>("PRIVACY_THRESHOLD").ok()) {
+        return cfg_val;
+    }
+    birdnet_core::config::default_privacy_threshold_for_v301(is_v301)
+}
+
+#[cfg(test)]
 fn privacy_rank(cli: &Cli, config: Option<&birdnet_core::config::Config>) -> usize {
-    usize::try_from(
-        crate::daemon::config::resolve_i64_with_default(
-            i64::from(cli.privacy_rank),
-            i64::try_from(birdnet_core::config::DEFAULT_PRIVACY_RANK).unwrap_or(10),
-            config.and_then(|c| c.get_parsed::<i64>("PRIVACY_RANK").ok()),
-        )
-        .max(0),
-    )
-    .unwrap_or(birdnet_core::config::DEFAULT_PRIVACY_RANK)
+    privacy_rank_for_model(cli, config, false)
 }
 
 /// The per-species thresholds, the operator's include/exclude lists, and the
@@ -1104,6 +1128,42 @@ mod settings_tests {
         assert_eq!(
             privacy_rank(&cli(&[]), Some(&config("PRIVACY_RANK=-4\n"))),
             0
+        );
+    }
+
+    #[test]
+    fn v301_uses_calibrated_privacy_threshold_and_disables_rank_rule_by_default() {
+        // V3.0.1 defaults: rank=0 (avoids masking 99% of outdoor windows where
+        // Homo sapiens sits at ~0.5% prior in ranks 4-9), threshold=0.25.
+        assert_eq!(privacy_rank_for_model(&cli(&[]), None, true), 0);
+        assert!(
+            (privacy_threshold_for_model(&cli(&[]), None, true)
+                - birdnet_core::config::DEFAULT_V3_PRIVACY_THRESHOLD)
+                .abs()
+                < f32::EPSILON
+        );
+        // V2.4 defaults remain BirdNET-Pi's rank=10, threshold=0.0.
+        assert_eq!(privacy_rank_for_model(&cli(&[]), None, false), 10);
+        assert!(privacy_threshold_for_model(&cli(&[]), None, false).abs() < f32::EPSILON);
+
+        // Explicit config overrides still win on V3.0.1 (including disabling privacy with 0.0).
+        let custom = config("PRIVACY_RANK=5\nPRIVACY_THRESHOLD=0.0\n");
+        assert_eq!(privacy_rank_for_model(&cli(&[]), Some(&custom), true), 5);
+        assert!(privacy_threshold_for_model(&cli(&[]), Some(&custom), true).abs() < f32::EPSILON);
+
+        // Explicit CLI flags beat config on V3.0.1.
+        assert_eq!(
+            privacy_rank_for_model(&cli(&["--privacy-rank", "3"]), Some(&custom), true),
+            3
+        );
+        assert!(
+            (privacy_threshold_for_model(
+                &cli(&["--privacy-threshold", "0.4"]),
+                Some(&custom),
+                true,
+            ) - 0.4)
+                .abs()
+                < f32::EPSILON
         );
     }
 

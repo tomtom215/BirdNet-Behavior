@@ -97,12 +97,27 @@ card 4: Device [USB Audio Device], device 0: USB Audio [USB Audio]
 EOF
 
 run_mixer() {
-    local fixture="$1" spec="$2"
+    local fixture="$1" spec="$2" sset_rc="${3:-0}"
     local bindir="${WORK}/bin.$$"
     mkdir -p "${bindir}"
+    export MIXER_LOG="${WORK}/mixer_calls.$$"
+    : > "${MIXER_LOG}"
     if [ "${fixture}" != "NONE" ]; then
-        printf '#!/usr/bin/env bash\ncat %q\n' "${WORK}/fx/${fixture}" > "${bindir}/amixer"
+        cat > "${bindir}/amixer" <<EOF
+#!/usr/bin/env bash
+printf 'amixer %s\n' "\$*" >> "${MIXER_LOG}"
+case "\$*" in
+  *scontents*) cat $(printf '%q' "${WORK}/fx/${fixture}") ;;
+  *sset*) exit ${sset_rc} ;;
+esac
+EOF
         chmod +x "${bindir}/amixer"
+        cat > "${bindir}/alsactl" <<EOF
+#!/usr/bin/env bash
+printf 'alsactl %s\n' "\$*" >> "${MIXER_LOG}"
+exit 0
+EOF
+        chmod +x "${bindir}/alsactl"
     fi
     PATH="${bindir}:${PATH}" bash -c "
         set -u
@@ -116,33 +131,126 @@ run_mixer() {
     rm -rf "${bindir}"
 }
 
-echo "=== check_audio_mixer_capture ==="
+echo "=== check_audio_mixer_capture (auto-unmute + fallback) ==="
 
-out_muted="$(run_mixer mixer_muted 'plughw:CARD=Device,DEV=0')"
+out_muted_auto="$(run_mixer mixer_muted 'plughw:CARD=Device,DEV=0' 0)"
+calls_muted="$(cat "${WORK}/mixer_calls.$$")"
+if grep -q "was muted — unmuted and set to 70%" <<<"${out_muted_auto}" \
+    && grep -q "amixer -c Device -- sset Mic cap 70%" <<<"${calls_muted}" \
+    && grep -q "alsactl store Device" <<<"${calls_muted}"; then
+    pass "muted capture control auto-unmutes to CAP_PERCENT-safe 70% and persists via alsactl store"
+else
+    fail "muted capture control did not auto-unmute as expected: out=${out_muted_auto} calls=${calls_muted}"
+fi
+
+out_movo_auto="$(run_mixer mixer_movo_zero 'plughw:CARD=MINI,DEV=0' 0)"
+calls_movo="$(cat "${WORK}/mixer_calls.$$")"
+if grep -q "was 0% capture volume — unmuted and set to 70%" <<<"${out_movo_auto}" \
+    && grep -q "amixer -c MINI -- sset Mic cap 70%" <<<"${calls_movo}" \
+    && ! grep -q "80%" <<<"${calls_movo}"; then
+    pass "MOVO X1 MINI (0..16) 0% default auto-raises to 70% (avoids 81% AboveCap in --doctor)"
+else
+    fail "MOVO X1 MINI auto-fix failed: out=${out_movo_auto} calls=${calls_movo}"
+fi
+
+out_muted="$(run_mixer mixer_muted 'plughw:CARD=Device,DEV=0' 1)"
 if grep -q "appears to be muted" <<<"${out_muted}" \
     && grep -q "amixer -c Device -- sset 'Mic' cap 70%" <<<"${out_muted}" \
     && grep -q "alsactl store" <<<"${out_muted}"; then
-    pass "muted capture control warns with CAP_PERCENT-safe 70% amixer + alsactl store command"
+    pass "muted capture control falls back to manual 70% amixer + alsactl store warning when sset fails"
 else
-    fail "muted capture control did not warn as expected: ${out_muted}"
+    fail "muted capture fallback did not warn as expected: ${out_muted}"
 fi
 
-out_zero="$(run_mixer mixer_zero 'plughw:2,0')"
+out_zero="$(run_mixer mixer_zero 'plughw:2,0' 1)"
 if grep -q "0% capture volume" <<<"${out_zero}" \
     && grep -q "amixer -c 2 -- sset 'Mic' cap 70%" <<<"${out_zero}" \
     && grep -q "alsactl store" <<<"${out_zero}"; then
-    pass "0% capture volume on positional index warns with card index and 70% cap"
+    pass "0% capture volume on positional index falls back to warning with card index and 70% cap"
 else
-    fail "0% capture volume did not warn as expected: ${out_zero}"
+    fail "0% capture volume fallback did not warn as expected: ${out_zero}"
 fi
 
-out_movo="$(run_mixer mixer_movo_zero 'plughw:CARD=MINI,DEV=0')"
+out_movo="$(run_mixer mixer_movo_zero 'plughw:CARD=MINI,DEV=0' 1)"
 if grep -q "0% capture volume" <<<"${out_movo}" \
     && grep -q "amixer -c MINI -- sset 'Mic' cap 70%" <<<"${out_movo}" \
     && ! grep -q "80%" <<<"${out_movo}"; then
-    pass "MOVO X1 MINI (0..16) 0% default warns with 70% (avoids 81% AboveCap in --doctor)"
+    pass "MOVO X1 MINI (0..16) 0% fallback warns with 70% (avoids 81% AboveCap in --doctor)"
 else
-    fail "MOVO X1 MINI fixture failed: ${out_movo}"
+    fail "MOVO X1 MINI fallback fixture failed: ${out_movo}"
+fi
+
+echo "=== detect_approximate_location ==="
+geobin="${WORK}/bin.geo"
+mkdir -p "${geobin}"
+cat > "${geobin}/curl" <<'EOF'
+#!/usr/bin/env bash
+case "$*" in
+  *ipwho.is*) printf '{"success":true,"latitude":52.520008,"longitude":13.404954,"city":"Berlin","country":"Germany"}' ;;
+  *) exit 1 ;;
+esac
+EOF
+chmod +x "${geobin}/curl"
+geo_out="$(PATH="${geobin}:${PATH}" bash -c "
+    set -u
+    . '${REPO_ROOT}/installer/lib/10-config.sh'
+    . '${REPO_ROOT}/installer/lib/70-station.sh'
+    detect_approximate_location
+")"
+if [ "${geo_out}" = $'52.5200\t13.4050\tBerlin, Germany' ]; then
+    pass "detect_approximate_location parses ipwho.is coordinates and city/country"
+else
+    fail "detect_approximate_location ipwho.is mismatch: got '${geo_out}'"
+fi
+
+cat > "${geobin}/curl" <<'EOF'
+#!/usr/bin/env bash
+case "$*" in
+  *ipwho.is*) printf '{"success":false,"message":"rate limit"}' ;;
+  *get.geojs.io*) printf '{"latitude":"48.1351","longitude":"11.5820","city":"Munich","country":"Germany"}' ;;
+  *) exit 1 ;;
+esac
+EOF
+chmod +x "${geobin}/curl"
+geo_fb="$(PATH="${geobin}:${PATH}" bash -c "
+    set -u
+    . '${REPO_ROOT}/installer/lib/10-config.sh'
+    . '${REPO_ROOT}/installer/lib/70-station.sh'
+    detect_approximate_location
+")"
+if [ "${geo_fb}" = $'48.1351\t11.5820\tMunich, Germany' ]; then
+    pass "detect_approximate_location falls back to get.geojs.io when ipwho.is fails"
+else
+    fail "detect_approximate_location fallback mismatch: got '${geo_fb}'"
+fi
+
+geo_off="$(PATH="${geobin}:${PATH}" BIRDNET_OFFLINE=1 bash -c "
+    set -u
+    . '${REPO_ROOT}/installer/lib/10-config.sh'
+    . '${REPO_ROOT}/installer/lib/70-station.sh'
+    detect_approximate_location
+")"
+if [ -z "${geo_off}" ]; then
+    pass "detect_approximate_location stays silent when BIRDNET_OFFLINE=1"
+else
+    fail "detect_approximate_location ran despite BIRDNET_OFFLINE=1: '${geo_off}'"
+fi
+
+cat > "${geobin}/curl" <<'EOF'
+#!/usr/bin/env bash
+printf '{"success":true,"latitude":52.52,"longitude":13.40,"city":"Ber\033[31mlin","country":"Germany"}'
+EOF
+chmod +x "${geobin}/curl"
+geo_ctrl="$(PATH="${geobin}:${PATH}" LC_NUMERIC=C bash -c "
+    set -u
+    . '${REPO_ROOT}/installer/lib/10-config.sh'
+    . '${REPO_ROOT}/installer/lib/70-station.sh'
+    detect_approximate_location
+")"
+if [ "${geo_ctrl}" = $'52.5200\t13.4000\tBer[31mlin, Germany' ]; then
+    pass "detect_approximate_location strips control/ESC bytes from geo labels and emits dot decimals"
+else
+    fail "detect_approximate_location control-char scrub mismatch: got '$(printf '%q' "${geo_ctrl}")'"
 fi
 
 out_healthy="$(run_mixer mixer_healthy 'plughw:CARD=Device,DEV=0')"

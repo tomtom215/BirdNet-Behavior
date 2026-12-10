@@ -1660,6 +1660,19 @@ mod tests {
                     true,
                 )),
             ),
+            (
+                "privacy_threshold",
+                f64::from(birdnet_core::config::default_privacy_threshold_for_v301(
+                    true,
+                )),
+            ),
+            (
+                "privacy_rank",
+                f64::from(
+                    u32::try_from(birdnet_core::config::default_privacy_rank_for_v301(true))
+                        .unwrap(),
+                ),
+            ),
         ];
         for &(key, runtime) in pairs {
             let shown = form_default_for(defaults, key);
@@ -1703,7 +1716,13 @@ mod tests {
         }
         let squashed: String = sources.split_whitespace().collect::<Vec<_>>().join(" ");
         let mut explicit = BTreeSet::new();
-        for marker in ["setting(", "setting_str(", "setting_bool(", "setting::<"] {
+        for marker in [
+            "setting(",
+            "setting_str(",
+            "setting_bool(",
+            "setting::<",
+            "explicit.has(",
+        ] {
             for (at, _) in squashed.match_indices(marker) {
                 let rest = &squashed[at..];
                 if let Some(q) = rest.find('"').filter(|q| *q < 80) {

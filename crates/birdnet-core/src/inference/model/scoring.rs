@@ -266,7 +266,9 @@ pub const fn logit_slope(sensitivity: f32) -> f32 {
 
 /// How many classes outscored the best human class: `0` when a human class
 /// is the model's top answer, `None` when the label set has no human class
-/// the output covers.
+/// the output covers (or, on a [`OutputScale::Probability`] model, when the
+/// best human class scored `<= 0.0` so FP16 zero-underflow ties across
+/// thousands of silent classes cannot falsely rank human speech in the top N).
 ///
 /// Compared on the raw output, which orders classes exactly as their
 /// confidences do (the sigmoid is monotonic, and a probability model's
@@ -274,7 +276,11 @@ pub const fn logit_slope(sensitivity: f32) -> f32 {
 /// sensitivity setting. A human class whose score is not finite ranks `0`,
 /// for the reason `Scoring::human_confidence` reads it as speech: a damaged output
 /// must not be able to switch the privacy filter off.
-pub(super) fn human_rank(raw_scores: &[f32], human_indices: &[usize]) -> Option<usize> {
+pub(super) fn human_rank_for_scale(
+    raw_scores: &[f32],
+    human_indices: &[usize],
+    scale: OutputScale,
+) -> Option<usize> {
     let mut best_human: Option<f32> = None;
     for &i in human_indices {
         let Some(&raw) = raw_scores.get(i) else {
@@ -286,7 +292,16 @@ pub(super) fn human_rank(raw_scores: &[f32], human_indices: &[usize]) -> Option<
         best_human = Some(best_human.map_or(raw, |cur| cur.max(raw)));
     }
     let best = best_human?;
+    if scale == OutputScale::Probability && best <= 0.0 {
+        return None;
+    }
     Some(raw_scores.iter().filter(|&&other| other > best).count())
+}
+
+/// Convenience wrapper for logit-scale [`human_rank_for_scale`] (used by unit tests).
+#[cfg(test)]
+pub(super) fn human_rank(raw_scores: &[f32], human_indices: &[usize]) -> Option<usize> {
+    human_rank_for_scale(raw_scores, human_indices, OutputScale::Logit)
 }
 
 /// Apply sigmoid function: `1 / (1 + exp(-x))`.

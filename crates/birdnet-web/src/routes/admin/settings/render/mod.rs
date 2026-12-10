@@ -161,7 +161,16 @@ pub fn form_default_for(defaults: ModelDefaults, key: &str) -> String {
             "{:.2}",
             birdnet_core::config::default_sf_thresh_for_geomodel_v4(defaults.is_geomodel_v4)
         ),
-        "privacy_rank" => birdnet_core::config::DEFAULT_PRIVACY_RANK.to_string(),
+        "privacy_rank" => {
+            birdnet_core::config::default_privacy_rank_for_v301(defaults.is_v301).to_string()
+        }
+        "privacy_threshold" => {
+            if defaults.is_v301 {
+                format!("{:.2}", birdnet_core::config::DEFAULT_V3_PRIVACY_THRESHOLD)
+            } else {
+                "0.0".to_owned()
+            }
+        }
         "notify_trigger" => birdnet_core::config::DEFAULT_NOTIFY_TRIGGER.to_owned(),
         other => fixed_form_default(other).to_owned(),
     }
@@ -186,7 +195,7 @@ fn fixed_form_default(key: &str) -> &'static str {
         "extraction_length" => "6",
         "info_site" => "ebird",
         "night_inhibit" | "raw_spectrogram" => "false",
-        "overlap" | "privacy_threshold" => "0.0",
+        "overlap" => "0.0",
         "full_disk_action" => "purge",
         "purge_threshold" => "95",
         "recording_schedule" => "all-day",

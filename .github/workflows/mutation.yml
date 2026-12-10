@@ -749,10 +749,15 @@ jobs:
           restore-keys: |
             ${{ runner.os }}-mutants-registry-v1-
 
-      - name: Install cargo-mutants
+      - name: Install cargo-mutants and mold
         uses: taiki-e/install-action@c509219cf42fba86913069efd0ade2458c59337b # v2.90.1
         with:
-          tool: cargo-mutants@27.1.0
+          tool: cargo-mutants@27.1.0,mold@3.0.0
+
+      - name: Configure mold linker
+        run: |
+          mold_dir="$(dirname "$(command -v ld.mold)")"
+          echo "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS=-C link-arg=-B${mold_dir} -C link-arg=-fuse-ld=mold" >> "$GITHUB_ENV"
 
       - name: Restore ffmpeg
         # The extractor.rs tests for the format-conversion / freq-shift

@@ -253,6 +253,35 @@ pub(super) fn check_occurrence_filter(cli: &Cli, config: Option<&Config>) -> Che
             birdnet_core::inference::vocabulary::parse_alias_file(&text).0
         });
 
+    // Live `/admin/doctor` fast path: if the running detector already loaded
+    // this exact geomodel (unchanged SHA-256 on disk vs the registered run) and
+    // both label files still parse, report active without allocating a second
+    // ONNX Runtime session inside the live process.
+    let db_path = crate::helpers::db_path_from_config(config);
+    if super::model::live_occurrence_filter_active(&model, &db_path)
+        && classifier_labels.is_some()
+        && (labels.is_none() || meta_labels.is_some())
+    {
+        let how = labels.map_or_else(
+            || " (indexed against the classifier's labels)".to_owned(),
+            |l| {
+                let mode = if birdnet_core::inference::labels::file_has_birdnet_ids(&l) {
+                    "matched by BirdNET ID"
+                } else {
+                    "matched by name"
+                };
+                format!(" ({mode} through {})", l.display())
+            },
+        );
+        return Check::pass(
+            NAME,
+            format!(
+                "active in running detector — {}{how}; loaded (reusing live session)",
+                model.display()
+            ),
+        );
+    }
+
     let mut alignment = None;
     if let Some(classifier) = classifier_labels.as_ref() {
         let probe_cfg = species_filter_probe_config(cli, config, labels.as_deref());

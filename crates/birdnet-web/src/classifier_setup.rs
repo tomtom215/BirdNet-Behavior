@@ -24,8 +24,8 @@
 //!
 //! * the primary classifier the configuration names, when it is a catalogue
 //!   model at the name an install gives it — the V3.0 model on a V3.0 station,
-//!   never V2.4 — and the default V2.4 classifier on a station that names
-//!   none;
+//!   never V2.4 — and the default classifier ([`DEFAULT_CLASSIFIER_ID`]) on a
+//!   station that names none;
 //! * each further classifier (`MODEL_2_PATH`, …) that is a catalogue model;
 //! * the occurrence filter that belongs to that primary
 //!   ([`occurrence_filter_for`]): the configured one when it is the

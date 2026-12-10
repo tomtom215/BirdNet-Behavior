@@ -148,14 +148,21 @@ impl PrivacyFilter {
 
         let flagged = self.masked_windows(chunks);
 
-        detections()
+        chunks
+            .iter()
             .zip(flagged)
             .map(|(chunk, flagged)| {
                 if flagged {
-                    tracing::debug!("privacy filter: suppressing chunk with human voice");
+                    tracing::debug!(
+                        human_score = chunk.human_score,
+                        human_rank = ?chunk.human_rank,
+                        threshold = self.threshold,
+                        rank_cutoff = self.rank_cutoff,
+                        "privacy filter: suppressing chunk with human voice"
+                    );
                     Vec::new()
                 } else {
-                    chunk
+                    chunk.detections.clone()
                 }
             })
             .collect()

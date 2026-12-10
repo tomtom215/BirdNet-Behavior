@@ -439,6 +439,23 @@ pub fn build_with_recent_log(
     dest: &Path,
     recent_log: Option<&str>,
 ) -> Result<Bundle, String> {
+    build_with_recent_log_and_metrics(cli, config, dest, recent_log, None)
+}
+
+/// Like [`build_with_recent_log`], passing the live process's metrics registry
+/// so staging `doctor.json` and `doctor.txt` reuses the already-loaded ONNX
+/// models rather than duplicating them in memory.
+///
+/// # Errors
+///
+/// As [`build`].
+pub fn build_with_recent_log_and_metrics(
+    cli: &Cli,
+    config: Option<&Config>,
+    dest: &Path,
+    recent_log: Option<&str>,
+    metrics: Option<&birdnet_web::metrics::MetricsRegistry>,
+) -> Result<Bundle, String> {
     // Staged beside the destination rather than in a temp dir: same
     // filesystem, so `tar` writes the archive without crossing a device, and
     // an operator who ran out of space sees it at the path they chose rather
@@ -458,17 +475,11 @@ pub fn build_with_recent_log(
     };
 
     // The diagnostic, both ways round: JSON for a maintainer to grep, text for
-    // a human reading the bundle without tooling.
-    push(stage(
-        &dir,
-        "doctor.json",
-        &crate::doctor::collect_json(cli, config),
-    ));
-    push(stage(
-        &dir,
-        "doctor.txt",
-        &crate::doctor::collect_text(cli, config),
-    ));
+    // a human reading the bundle without tooling. Computed once so the doctor
+    // never runs twice back-to-back.
+    let (doctor_json, doctor_txt) = crate::doctor::collect_json_and_text_live(cli, config, metrics);
+    push(stage(&dir, "doctor.json", &doctor_json));
+    push(stage(&dir, "doctor.txt", &doctor_txt));
 
     push(stage(
         &dir,

@@ -298,7 +298,7 @@ fn decode_file_inner(path: &Path, max_samples: Option<usize>) -> Result<AudioDat
             && samples.len() >= cap
         {
             samples.truncate(cap);
-            tracing::warn!(
+            tracing::debug!(
                 path = %path.display(),
                 cap,
                 "audio decode reached the sample cap; using the leading portion only"

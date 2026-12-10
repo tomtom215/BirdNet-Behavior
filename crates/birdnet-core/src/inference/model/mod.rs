@@ -35,7 +35,7 @@ pub use spec::{
     infer_sample_rate_from_shape, input_spec_from_shape, recommended_chunk_samples_from_shape,
 };
 
-use scoring::{Scoring, human_rank};
+use scoring::{Scoring, human_rank_for_scale};
 use spec::{
     expected_input_length_with_dynamic_window, input_spec_from_shape_with_dynamic_window,
     recommended_chunk_samples_from_shape_with_dynamic_window,
@@ -1285,7 +1285,7 @@ impl RowScorer<'_> {
                 })
             });
 
-        let human_rank = human_rank(flat_logits, self.human_indices);
+        let human_rank = human_rank_for_scale(flat_logits, self.human_indices, self.output_scale);
 
         ChunkPrediction {
             detections,

@@ -84,11 +84,15 @@ detect_first_audio_device() {
     printf '%s\n' "${first_row}" | awk -F '\t' '{ print $2 }'
 }
 
-# Advisory (non-fatal) ALSA capture mixer check for the chosen ALSA device.
+# ALSA capture mixer check and automatic unmute for the chosen ALSA device.
 # Fresh Raspberry Pi OS + USB mic setups frequently boot with the microphone
-# capture control muted ([off]) or at 0%, causing silent recordings with zero
-# errors from arecord. Warns with an exact amixer recovery command if every
-# capture control on the card is muted or at 0%.
+# capture control muted ([off]) or at 0% (e.g. MOVO X1 MINI defaults to 0% /
+# -31 dB), causing silent recordings with zero errors from arecord. When every
+# capture control on the card is muted or at 0%, automatically unmute and set
+# it to a CAP_PERCENT-safe 70% (landing at 69% on 0..16-step mics, below
+# `--doctor`'s 75% cap) and persist with `alsactl store`. Falls back to an
+# actionable manual `amixer` warning if automatic adjustment is disabled
+# (`BIRDNET_NO_AUTO_MIXER=1`) or fails.
 check_audio_mixer_capture() {
     local spec="${1:-}"
     [ -n "${spec}" ] || return 0
@@ -115,7 +119,7 @@ check_audio_mixer_capture() {
     [ -n "${mixer_out}" ] || return 0
 
     # Parse simple mixer controls with capture capabilities (cvolume/cswitch).
-    # Only warn when capture controls exist AND none of them is active/non-zero.
+    # Only act when capture controls exist AND none of them is active/non-zero.
     local bad_ctrl
     bad_ctrl="$(printf '%s\n' "${mixer_out}" | awk '
         function flush() {
@@ -162,15 +166,84 @@ check_audio_mixer_capture() {
 
     local ctrl_name reason
     IFS=$'\t' read -r ctrl_name reason <<<"${bad_ctrl}"
+    if [ "${BIRDNET_NO_AUTO_MIXER:-0}" != "1" ] \
+        && amixer -c "${card}" -- sset "${ctrl_name}" cap 70% >/dev/null 2>&1; then
+        if command -v alsactl &>/dev/null; then
+            alsactl store "${card}" >/dev/null 2>&1 || alsactl store >/dev/null 2>&1 || true
+        fi
+        success "ALSA capture control '${ctrl_name}' on card '${card}' was ${reason} — unmuted and set to 70% (saved with alsactl)."
+        return 0
+    fi
     warn "ALSA capture control '${ctrl_name}' on card '${card}' appears to be ${reason}."
     warn "  Recordings may be silent until you unmute / raise capture gain (kept ≤ 75% cap):"
     warn "    amixer -c ${card} -- sset '${ctrl_name}' cap 70% && sudo alsactl store   # or: alsamixer -c ${card} -V capture"
 }
 
+# Best-effort approximate location from the station's public IP over HTTPS only,
+# matching the exact two providers vetted in birdnet-web (`ipwho.is` -> fallback
+# `get.geojs.io`). Prints "<lat>\t<lon>\t<label>" (or nothing on failure/opt-out).
+# Skipped when BIRDNET_OFFLINE=1, BIRDNET_SKIP_GEO=1, or LOCAL_MODEL is set.
+detect_approximate_location() {
+    [ "${BIRDNET_OFFLINE:-0}" = "1" ] && return 0
+    [ "${BIRDNET_SKIP_GEO:-0}" = "1" ] && return 0
+    [ -n "${LOCAL_MODEL:-}" ] && return 0
+    command -v curl &>/dev/null || return 0
+
+    local body="" parsed=""
+    for url in "https://ipwho.is/" "https://get.geojs.io/v1/ip/geo.json"; do
+        body="$(curl -fsSL --proto '=https' --proto-redir '=https' \
+            --connect-timeout 3 --max-time 4 "${url}" 2>/dev/null || true)"
+        [ -n "${body}" ] || continue
+        parsed="$(printf '%s' "${body}" | LC_ALL=C awk '
+            function extract_num(s, key,   pat, tmp) {
+                pat = "\"" key "\"[[:space:]]*:[[:space:]]*\"?[-+]?[0-9]+(\\.[0-9]+)?\"?"
+                if (match(s, pat)) {
+                    tmp = substr(s, RSTART, RLENGTH)
+                    sub(/^[^:]*:[[:space:]]*"?/, "", tmp)
+                    sub(/"$/, "", tmp)
+                    return tmp
+                }
+                return ""
+            }
+            function extract_str(s, key,   pat, tmp) {
+                pat = "\"" key "\"[[:space:]]*:[[:space:]]*\"[^\"]*\""
+                if (match(s, pat)) {
+                    tmp = substr(s, RSTART, RLENGTH)
+                    sub(/^[^:]*:[[:space:]]*"/, "", tmp)
+                    sub(/"$/, "", tmp)
+                    gsub(/[[:cntrl:]]/, "", tmp)
+                    return tmp
+                }
+                return ""
+            }
+            { all = all $0 }
+            END {
+                if (all ~ /"success"[[:space:]]*:[[:space:]]*false/) exit
+                lat = extract_num(all, "latitude")
+                lon = extract_num(all, "longitude")
+                if (lat == "" || lon == "") exit
+                if (lat + 0 < -90 || lat + 0 > 90 || lon + 0 < -180 || lon + 0 > 180) exit
+                if ((lat + 0) == 0 && (lon + 0) == 0) exit
+                city = extract_str(all, "city")
+                country = extract_str(all, "country")
+                lbl = city
+                if (city != "" && country != "") lbl = city ", " country
+                else if (country != "") lbl = country
+                printf "%.4f\t%.4f\t%s\n", lat + 0, lon + 0, lbl
+            }
+        ')"
+        if [ -n "${parsed}" ]; then
+            printf '%s\n' "${parsed}"
+            return 0
+        fi
+    done
+    return 0
+}
+
 # True (0) if v is a decimal number within [lo, hi]. Used to sanity-check
 # latitude/longitude so a typo doesn't get written into the config.
 valid_coord() {
-    awk -v v="$1" -v lo="$2" -v hi="$3" \
+    LC_ALL=C awk -v v="$1" -v lo="$2" -v hi="$3" \
         'BEGIN { if (v ~ /^[-+]?([0-9]+\.?[0-9]*|\.[0-9]+)$/ && v+0 >= lo && v+0 <= hi) exit 0; exit 1 }'
 }
 
@@ -381,6 +454,17 @@ prompt_station_settings() {
         else
             warn "No ALSA device detected — set ALSA_CARD or RTSP_URL in ${CONFIG_FILE}."
         fi
+        if [ "${BIRDNET_AUTO_LOCATION:-0}" = "1" ] && [ -z "${LATITUDE_VALUE}" ]; then
+            local auto_geo auto_lat auto_lon auto_lbl
+            auto_geo="$(detect_approximate_location || true)"
+            if [ -n "${auto_geo}" ]; then
+                IFS=$'\t' read -r auto_lat auto_lon auto_lbl <<<"${auto_geo}"
+                LATITUDE_VALUE="${auto_lat}"
+                LONGITUDE_VALUE="${auto_lon}"
+                info "Auto-detected approximate location: ${LATITUDE_VALUE}, ${LONGITUDE_VALUE}${auto_lbl:+ (${auto_lbl})}"
+                warn_if_timezone_mismatches_location "${LATITUDE_VALUE}" "${LONGITUDE_VALUE}"
+            fi
+        fi
         return 0
     fi
 
@@ -472,20 +556,35 @@ prompt_station_settings() {
     # the operator answered the question, the station recorded no location, and
     # nothing said so again until the species filter silently stayed off.
     printf '\n  Where is the microphone? (so the station names only birds that live near you)\n' >/dev/tty
-    printf '  Tip: right-click your spot on https://openstreetmap.org and read off the coordinates.\n' >/dev/tty
-    printf '  Paste both at once (49.4521, 8.6724) or enter them one at a time.\n' >/dev/tty
+    local auto_geo="" auto_lat="" auto_lon="" auto_lbl="" auto_default=""
+    auto_geo="$(detect_approximate_location || true)"
+    if [ -n "${auto_geo}" ]; then
+        IFS=$'\t' read -r auto_lat auto_lon auto_lbl <<<"${auto_geo}"
+        auto_default="${auto_lat}, ${auto_lon}"
+        printf '  Approximate location from this network: %s%s\n' "${auto_default}" "${auto_lbl:+ (${auto_lbl})}" >/dev/tty
+        printf '  Press Enter to accept, paste exact coordinates (e.g. from https://openstreetmap.org), or type '\''skip'\''.\n' >/dev/tty
+    else
+        printf '  Tip: right-click your spot on https://openstreetmap.org and read off the coordinates.\n' >/dev/tty
+        printf '  Paste both at once (49.4521, 8.6724) or enter them one at a time.\n' >/dev/tty
+    fi
     printf '  A decimal comma (49,4521) is fine.\n' >/dev/tty
+    local skip_hint="press Enter to skip"
+    [ -n "${auto_default}" ] && skip_hint="type 'skip'"
     local coord_in lon_in coords
     while :; do
-        coord_in="$(ask "  Latitude — or both coordinates (Enter to skip)" "")"
-        if [ -z "${coord_in}" ]; then
+        if [ -n "${auto_default}" ]; then
+            coord_in="$(ask "  Location (Enter for ${auto_default}, or 'skip')" "${auto_default}")"
+        else
+            coord_in="$(ask "  Latitude — or both coordinates (Enter to skip)" "")"
+        fi
+        if [ -z "${coord_in}" ] || [ "${coord_in}" = "skip" ] || [ "${coord_in}" = "SKIP" ]; then
             warn "No location set — species filtering stays off until you set one."
             warn "  Add LATITUDE/LONGITUDE to ${CONFIG_FILE}, or use the dashboard's setup wizard."
             break
         fi
         coords="$(parse_coords "${coord_in}")"
         if [ -z "${coords}" ]; then
-            warn "  Could not read '${coord_in}' as coordinates — try again, or press Enter to skip."
+            warn "  Could not read '${coord_in}' as coordinates — try again, or ${skip_hint}."
             continue
         fi
         # A lone latitude: collect its other half, then re-parse the two
@@ -506,7 +605,7 @@ prompt_station_settings() {
                 break
                 ;;
             *)
-                warn "  A latitude on its own does not locate the station — try again, or press Enter to skip."
+                warn "  A latitude on its own does not locate the station — try again, or ${skip_hint}."
                 ;;
         esac
     done

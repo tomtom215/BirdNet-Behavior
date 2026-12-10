@@ -499,6 +499,7 @@ fn build_state(
     // The bundle hook wants the same ring the state streams, so the support
     // bundle an operator downloads carries the process's recent log.
     let logs_for_bundle = log_broadcaster.clone();
+    let metrics_for_diag = state.metrics();
     Ok(state
         .with_config_path(cli.config.clone())
         .with_log_broadcaster(log_broadcaster)
@@ -516,8 +517,15 @@ fn build_state(
         .with_self_restart(cfg!(unix))
         // OP-1: `--doctor` and `--support-bundle` from the browser. The hooks
         // are read-only clones of the command line and the configuration, so
-        // a GET runs the checks and never the repairs.
-        .with_diagnostics(helpers::diagnostics::hooks(cli, config, logs_for_bundle)))
+        // a GET runs the checks and never the repairs. Passing the live metrics
+        // lets `/admin/doctor` reuse the running detector's already-loaded ONNX
+        // sessions without spiking memory past `MemoryMax=1G`.
+        .with_diagnostics(helpers::diagnostics::hooks_with_metrics(
+            cli,
+            config,
+            logs_for_bundle,
+            Some(metrics_for_diag),
+        )))
 }
 
 /// Step 5: the boot journal, the admin account and the settings table laid

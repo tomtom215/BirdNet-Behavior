@@ -426,7 +426,7 @@ setup_occurrence_filter() {
         # edited label file for the geomodel we install) keeps theirs.
         BIRDNET_METADATA_LABELS="${BIRDNET_METADATA_LABELS:-${MODEL_DIR}/${GEOMODEL_LABELS_FILE}}"
         export BIRDNET_METADATA_MODEL BIRDNET_METADATA_LABELS
-        log "Species occurrence filtering: ON (set BIRDNET_SF_THRESH to tune; default 0.03)."
+        log "Species occurrence filtering: ON (BirdNET+ Geomodel V4.0; set BIRDNET_SF_THRESH to tune; default 0.10)."
     fi
 }
 setup_occurrence_filter

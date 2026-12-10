@@ -31,20 +31,37 @@ fn read_only(cli: &Cli) -> Cli {
 
 /// Build the hooks the web layer calls for `/admin/doctor.json` and
 /// `/admin/support-bundle`.
+#[cfg(test)]
 #[must_use]
 pub fn hooks(cli: &Cli, config: Option<&Config>, logs: LogBroadcaster) -> Diagnostics {
+    hooks_with_metrics(cli, config, logs, None)
+}
+
+/// Build the web diagnostic hooks with access to the live process's
+/// [`birdnet_web::metrics::MetricsRegistry`] so `/admin/doctor` and
+/// `/admin/support-bundle` reuse the running detector's already-loaded ONNX
+/// models instead of loading duplicate copies into memory.
+#[must_use]
+pub fn hooks_with_metrics(
+    cli: &Cli,
+    config: Option<&Config>,
+    logs: LogBroadcaster,
+    metrics: Option<std::sync::Arc<birdnet_web::metrics::MetricsRegistry>>,
+) -> Diagnostics {
     let cli = read_only(cli);
     let config = config.cloned();
     let (cli_for_bundle, config_for_bundle) = (cli.clone(), config.clone());
+    let metrics_for_bundle = metrics.clone();
     Diagnostics::new(
-        move || crate::doctor::collect_json(&cli, config.as_ref()),
+        move || crate::doctor::collect_json_live(&cli, config.as_ref(), metrics.as_deref()),
         move |dest: &Path| {
             let recent = recent_log_text(&logs);
-            let bundle = crate::support::build_with_recent_log(
+            let bundle = crate::support::build_with_recent_log_and_metrics(
                 &cli_for_bundle,
                 config_for_bundle.as_ref(),
                 dest,
                 Some(&recent),
+                metrics_for_bundle.as_deref(),
             )?;
             for w in bundle.warnings {
                 tracing::warn!(member = %w, "support bundle member could not be staged");

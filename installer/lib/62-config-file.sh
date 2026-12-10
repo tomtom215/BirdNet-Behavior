@@ -181,7 +181,8 @@ write_config() {
 #                          # it records every window as a detection.
 # SENSITIVITY=1.0          # 0.5–1.5, default 1.0 for V3.0.1 (1.0 = calibrated scores untouched; >1.0 more detections)
 # OVERLAP=0.0              # seconds of overlap between analysis windows
-# PRIVACY_RANK=10          # BirdNET-Pi\'s human-sound rule: drop a window (and its neighbours) when a human sound ranks in the model\'s top 10 classes; 0 = off
+# PRIVACY_THRESHOLD=0.25   # calibrated human-sound probability cutoff for V3.0.1 (replaces V2.4\'s top-10 rank rule; 0.0 = off)
+# PRIVACY_RANK=0           # top-N rank rule (off by default on V3.0.1; 10 on V2.4)
 # DATABASE_LANG=en'
     fi
 

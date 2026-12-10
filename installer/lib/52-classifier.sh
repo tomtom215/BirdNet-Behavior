@@ -17,7 +17,7 @@
 #      (a station restored from a backup of its data without its config), V3.0:
 #      the same "never switch under a history" rule, applied to the evidence
 #      that is left.
-#   4. Otherwise the default, BirdNET V2.4.
+#   4. Otherwise the default, BirdNET+ V3.0.1 (`DEFAULT_CLASSIFIER`).
 # ---------------------------------------------------------------------------
 
 # Where an operator reads how the two classifiers differ and how to move a
