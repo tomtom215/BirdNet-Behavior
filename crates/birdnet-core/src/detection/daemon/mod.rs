@@ -797,6 +797,10 @@ pub struct DaemonConfig {
     /// `None`, the lists in [`Self::species_filter`] are used as given and never
     /// change for the life of the daemon.
     pub species_lists_provider: Option<crate::inference::species_filter::SpeciesListsProvider>,
+    /// Optional raw-probability cache shared with the web layer's
+    /// `/species/occurrence` helper so a cached week never allocates a second
+    /// ~100 MiB ONNX Runtime geomodel session.
+    pub occurrence_probs_cache: Option<crate::inference::species_filter::OccurrenceProbsCache>,
     /// Called with what became of each classifier and of the occurrence
     /// filter: see [`ModelStateObserver`].
     ///
@@ -1191,6 +1195,7 @@ mod tests {
             shed: None,
             species_filter: crate::inference::species_filter::SpeciesFilterConfig::default(),
             species_lists_provider: None,
+            occurrence_probs_cache: None,
             privacy_threshold: 0.0,
             privacy_rank: 0,
             privacy_clip_reach: crate::detection::privacy::ClipReach::default(),

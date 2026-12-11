@@ -173,6 +173,25 @@ pub fn last_run_unix(conn: &Connection, job: &str) -> Result<Option<i64>, DbErro
     Ok(ts)
 }
 
+/// Read every job's persisted `last_run_unix` timestamp in a single query.
+///
+/// Lets the periodic maintenance scheduler inspect all jobs on one read-only
+/// connection instead of opening a connection per job.
+///
+/// # Errors
+///
+/// Returns `DbError` on query failure (including a missing `maintenance_runs`
+/// table).
+pub fn all_last_runs(conn: &Connection) -> Result<std::collections::HashMap<String, i64>, DbError> {
+    let mut stmt = conn.prepare("SELECT job, last_run_unix FROM maintenance_runs")?;
+    let rows = stmt
+        .query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+        })?
+        .collect::<Result<std::collections::HashMap<_, _>, _>>()?;
+    Ok(rows)
+}
+
 /// Record that `job` completed at `unix_secs`.
 ///
 /// Upserts, so the row is created on first completion and overwritten
@@ -876,5 +895,21 @@ mod job_catalogue_tests {
             .expect("f");
         assert_eq!(it.due, Some(DueReason::IntervalElapsed));
         assert_eq!(it.next_due_unix, Some(last + BACKUP_VACUUM_INTERVAL_SECS));
+    }
+
+    #[test]
+    fn all_last_runs_snapshots_every_recorded_job_on_readonly_conn() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("t.db");
+        let conn = open_or_create(&path).expect("db");
+        super::record_run(&conn, super::JOB_INTEGRITY_CHECK, 1_000).expect("rec 1");
+        super::record_run(&conn, super::JOB_SPECIES_CAP, 2_000).expect("rec 2");
+        drop(conn);
+
+        let ro = crate::sqlite::open_readonly(&path).expect("ro");
+        let runs = super::all_last_runs(&ro).expect("snapshot");
+        assert_eq!(runs.get(super::JOB_INTEGRITY_CHECK), Some(&1_000));
+        assert_eq!(runs.get(super::JOB_SPECIES_CAP), Some(&2_000));
+        assert_eq!(runs.get(super::JOB_SESSION_PRUNE), None);
     }
 }

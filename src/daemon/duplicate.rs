@@ -195,7 +195,7 @@ impl SpeciesIntervals {
     /// transient `SQLITE_BUSY` would silently record the repeats the operator
     /// asked not to see.
     fn reread(&mut self, state: &birdnet_web::state::AppState) {
-        match state.with_db(birdnet_db::sqlite::get_species_interval_map) {
+        match state.with_read_db(birdnet_db::sqlite::get_species_interval_map) {
             Ok(fresh) => self.map = fresh,
             Err(e) => tracing::warn!(
                 error = %e,

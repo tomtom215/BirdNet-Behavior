@@ -169,37 +169,38 @@ async fn run_loop(
         // elapsed, and anything overdue should not wait another half hour.
         ticker.tick().await;
 
-        if due(
-            &db_path,
+        // Snapshot all persisted `maintenance_runs` timestamps once per tick
+        // on a single read-only connection instead of opening 7 separate RW
+        // connections every 30 minutes.
+        let Some(last_runs) = snapshot_last_runs(&db_path).await else {
+            continue;
+        };
+
+        if is_due(
             JOB_INTEGRITY_CHECK,
             INTEGRITY_CHECK_INTERVAL,
+            last_runs.get(JOB_INTEGRITY_CHECK).copied(),
             &attempted,
-        )
-        .await
-        {
+        ) {
             let verdict = run_integrity_check(&db_path).await;
             halt_ingest_if_corrupt(verdict, ingest_halted);
             mark_ran_with(&db_path, JOB_INTEGRITY_CHECK, &mut attempted, verdict).await;
         }
-        if due(
-            &db_path,
+        if is_due(
             JOB_SESSION_PRUNE,
             INTEGRITY_CHECK_INTERVAL,
+            last_runs.get(JOB_SESSION_PRUNE).copied(),
             &attempted,
-        )
-        .await
-        {
+        ) {
             run_session_prune(&db_path).await;
             mark_ran(&db_path, JOB_SESSION_PRUNE, &mut attempted).await;
         }
-        if due(
-            &db_path,
+        if is_due(
             JOB_SPECIES_CAP,
             INTEGRITY_CHECK_INTERVAL,
+            last_runs.get(JOB_SPECIES_CAP).copied(),
             &attempted,
-        )
-        .await
-        {
+        ) {
             // The species cap is a *count*, not a date, so it is safe with any
             // clock. Clip retention is a date cutoff and is not.
             run_recording_species_cap(
@@ -226,31 +227,32 @@ async fn run_loop(
             }
             mark_ran(&db_path, JOB_SPECIES_CAP, &mut attempted).await;
         }
-        if due(
-            &db_path,
+        if is_due(
             JOB_LOG_RETENTION,
             INTEGRITY_CHECK_INTERVAL,
+            last_runs.get(JOB_LOG_RETENTION).copied(),
             &attempted,
-        )
-        .await
-        {
+        ) {
             if clock_is_safe_for_retention() {
                 run_log_retention(&db_path).await;
             }
             mark_ran(&db_path, JOB_LOG_RETENTION, &mut attempted).await;
         }
-        if due(
-            &db_path,
+        if is_due(
             JOB_SUMMARY_AUDIT,
             INTEGRITY_CHECK_INTERVAL,
+            last_runs.get(JOB_SUMMARY_AUDIT).copied(),
             &attempted,
-        )
-        .await
-        {
+        ) {
             run_summary_audit(&db_path).await;
             mark_ran(&db_path, JOB_SUMMARY_AUDIT, &mut attempted).await;
         }
-        if due(&db_path, JOB_BACKUP_VACUUM, backup_interval, &attempted).await {
+        if is_due(
+            JOB_BACKUP_VACUUM,
+            backup_interval,
+            last_runs.get(JOB_BACKUP_VACUUM).copied(),
+            &attempted,
+        ) {
             // The verdict, not merely the fact that the loop reached this line.
             //
             // `mark_ran` was called unconditionally here, and the station-health
@@ -284,14 +286,14 @@ async fn run_loop(
         // half. A station backing up daily should not also rewrite its
         // database file daily: on the SD card this project targets that is
         // write endurance spent for space nobody needed back yet.
-        if due(
-            &db_path,
+        if is_due(
             birdnet_db::sqlite::JOB_SPACE_RECLAIM,
             VACUUM_INTERVAL,
+            last_runs
+                .get(birdnet_db::sqlite::JOB_SPACE_RECLAIM)
+                .copied(),
             &attempted,
-        )
-        .await
-        {
+        ) {
             run_space_reclaim(&db_path).await;
             mark_ran(
                 &db_path,
@@ -579,44 +581,46 @@ fn now_unix() -> i64 {
         .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX))
 }
 
-/// Decide whether `job` is overdue, from the persisted last-run timestamp.
+/// Read every job's `last_run_unix` from `maintenance_runs` in one read-only
+/// connection per scheduler tick.
 ///
-/// Returns `false` while the database does not exist yet (fresh install with
-/// no detections), and `true` when the job has never been recorded — an
-/// upgrade or fresh install should get its first integrity check and backup
-/// promptly rather than one full period later, since an upgrade is precisely
-/// when a recoverable snapshot is most valuable.
-async fn due(
-    db_path: &Path,
-    job: &'static str,
-    interval: Duration,
-    attempted: &HashMap<&'static str, i64>,
-) -> bool {
+/// Returns `None` while the database file does not exist yet (fresh install
+/// with no detections). On a read error, returns an empty map so the in-process
+/// `attempted` fallback still gates every job without crashing the scheduler.
+async fn snapshot_last_runs(db_path: &Path) -> Option<HashMap<String, i64>> {
     if !present(db_path).await {
-        return false;
+        return None;
     }
     let owned = db_path.to_path_buf();
-    let persisted = tokio::task::spawn_blocking(move || -> Result<Option<i64>, String> {
-        let conn = birdnet_db::sqlite::open_or_create(&owned).map_err(|e| e.to_string())?;
-        birdnet_db::sqlite::last_run_unix(&conn, job).map_err(|e| e.to_string())
+    let res = tokio::task::spawn_blocking(move || -> Result<HashMap<String, i64>, String> {
+        let conn = birdnet_db::sqlite::open_readonly(&owned).map_err(|e| e.to_string())?;
+        birdnet_db::sqlite::all_last_runs(&conn).map_err(|e| e.to_string())
     })
     .await;
-
-    let last = match persisted {
-        Ok(Ok(ts)) => ts,
+    match res {
+        Ok(Ok(map)) => Some(map),
         Ok(Err(e)) => {
-            tracing::warn!(error = %e, job, "could not read maintenance schedule; using in-process fallback");
-            None
+            tracing::warn!(error = %e, "could not read maintenance schedule; using in-process fallback");
+            Some(HashMap::new())
         }
         Err(e) => {
-            tracing::warn!(error = %e, job, "maintenance schedule lookup panicked; using in-process fallback");
-            None
+            tracing::warn!(error = %e, "maintenance schedule lookup panicked; using in-process fallback");
+            Some(HashMap::new())
         }
-    };
+    }
+}
 
+/// Pure due check combining the persisted `last_run_unix` (if any) with the
+/// in-process floor `attempted`.
+fn is_due(
+    job: &'static str,
+    interval: Duration,
+    persisted: Option<i64>,
+    attempted: &HashMap<&'static str, i64>,
+) -> bool {
     // The in-process floor only ever *delays* a job, so a database that cannot
     // be written still gets at most one run per interval per process lifetime.
-    let last = match (last, attempted.get(job).copied()) {
+    let last = match (persisted, attempted.get(job).copied()) {
         (Some(a), Some(b)) => Some(a.max(b)),
         (some, None) | (None, some) => some,
     };
@@ -642,6 +646,26 @@ async fn due(
         Some(_) => true,
         None => false,
     }
+}
+
+/// Decide whether `job` is overdue, from the persisted last-run timestamp.
+///
+/// Returns `false` while the database does not exist yet (fresh install with
+/// no detections), and `true` when the job has never been recorded — an
+/// upgrade or fresh install should get its first integrity check and backup
+/// promptly rather than one full period later, since an upgrade is precisely
+/// when a recoverable snapshot is most valuable.
+#[cfg(test)]
+async fn due(
+    db_path: &Path,
+    job: &'static str,
+    interval: Duration,
+    attempted: &HashMap<&'static str, i64>,
+) -> bool {
+    let Some(runs) = snapshot_last_runs(db_path).await else {
+        return false;
+    };
+    is_due(job, interval, runs.get(job).copied(), attempted)
 }
 
 /// Persist the completion time for `job`, and record it in the in-process
@@ -852,6 +876,11 @@ pub struct Reconciliation {
     /// `.part` files older than [`STALE_PART_AGE`] removed from the recordings
     /// directory: what a kill mid-write leaves behind (S-4).
     pub stale_parts_removed: usize,
+    /// Top-level audio clip files older than [`STALE_PART_AGE`] present on disk
+    /// with no referencing row in `detections` or `quarantine`, removed safely
+    /// (excluding subdirectories such as `raw/` and guarded against empty-DB
+    /// mass deletion).
+    pub unreferenced_clips_removed: usize,
     /// Detections stamped as pruned whose clip is on disk again — the
     /// recordings drive came back after a pass that could not see it. The
     /// stamp is cleared so they play, and are managed by retention, again.
@@ -970,8 +999,8 @@ async fn run_clip_reconciliation(db_path: &Path, recordings_dir: &Path) -> Recon
                     .collect::<Result<Vec<_>, _>>()
             })
             .map_err(|e| e.to_string())?;
-        for file_name in stamped {
-            let present = Path::new(&file_name)
+        for file_name in &stamped {
+            let present = Path::new(file_name)
                 .file_name()
                 .is_some_and(|base| recordings_dir.join(base).is_file());
             if present
@@ -979,7 +1008,7 @@ async fn run_clip_reconciliation(db_path: &Path, recordings_dir: &Path) -> Recon
                     .execute(
                         "UPDATE detections SET Clip_Pruned_At = NULL \
                          WHERE File_Name = ?1 AND Clip_Pruned_At IS NOT NULL",
-                        [&file_name],
+                        [file_name],
                     )
                     .is_ok_and(|n| n > 0)
             {
@@ -987,20 +1016,90 @@ async fn run_clip_reconciliation(db_path: &Path, recordings_dir: &Path) -> Recon
             }
         }
 
+        // Collect every clip basename known to `detections` or `quarantine`
+        // so the disk→DB orphan pass below never removes a referenced file.
+        let mut known_clips: std::collections::HashSet<String> = referenced
+            .iter()
+            .chain(stamped.iter())
+            .filter_map(|f| Path::new(f).file_name().and_then(|n| n.to_str()))
+            .map(str::to_owned)
+            .collect();
+        if let Ok(mut q_stmt) = conn.prepare(
+            "SELECT DISTINCT File_Name FROM quarantine \
+             WHERE File_Name IS NOT NULL AND TRIM(File_Name) <> ''",
+        ) && let Ok(q_rows) = q_stmt.query_map([], |row| row.get::<_, String>(0))
+        {
+            for file_name in q_rows.flatten() {
+                if let Some(base) = Path::new(&file_name).file_name().and_then(|n| n.to_str()) {
+                    known_clips.insert(base.to_owned());
+                }
+            }
+        }
+
+        let mut unreferenced_candidates: Vec<PathBuf> = Vec::new();
         if let Ok(entries) = std::fs::read_dir(&recordings_dir) {
             for entry in entries.flatten() {
                 let path = entry.path();
-                if !birdnet_core::atomic_file::is_part_path(&path) {
+                if birdnet_core::atomic_file::is_part_path(&path) {
+                    let abandoned = entry
+                        .metadata()
+                        .and_then(|m| m.modified())
+                        .ok()
+                        .and_then(|t| t.elapsed().ok())
+                        .is_some_and(|age| age >= STALE_PART_AGE);
+                    if abandoned && std::fs::remove_file(&path).is_ok() {
+                        out.stale_parts_removed += 1;
+                    }
                     continue;
                 }
-                let abandoned = entry
+                if out.refused || !entry.file_type().is_ok_and(|t| t.is_file()) {
+                    continue;
+                }
+                let is_audio_clip = path
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .is_some_and(|ext| {
+                        matches!(
+                            ext.to_ascii_lowercase().as_str(),
+                            "wav" | "mp3" | "flac" | "ogg" | "oga" | "m4a" | "aac"
+                        )
+                    });
+                if !is_audio_clip {
+                    continue;
+                }
+                let Some(base) = path.file_name().and_then(|n| n.to_str()) else {
+                    continue;
+                };
+                if known_clips.contains(base) {
+                    continue;
+                }
+                let past_grace = entry
                     .metadata()
                     .and_then(|m| m.modified())
                     .ok()
                     .and_then(|t| t.elapsed().ok())
                     .is_some_and(|age| age >= STALE_PART_AGE);
-                if abandoned && std::fs::remove_file(&path).is_ok() {
-                    out.stale_parts_removed += 1;
+                if past_grace {
+                    unreferenced_candidates.push(path);
+                }
+            }
+        }
+        // Refuse bulk deletion if the database has zero known clips and the
+        // directory holds many historical audio files (for example right after
+        // a fresh DB recovery against an existing recordings archive).
+        let bulk_empty_db_guard =
+            known_clips.is_empty() && unreferenced_candidates.len() >= MASS_MISSING_MIN;
+        if bulk_empty_db_guard {
+            tracing::warn!(
+                dir = %recordings_dir.display(),
+                candidates = unreferenced_candidates.len(),
+                "clip reconciliation: database references no clips while many audio files exist \
+                 on disk; skipping unreferenced-clip removal to protect archived audio"
+            );
+        } else {
+            for path in unreferenced_candidates {
+                if std::fs::remove_file(&path).is_ok() {
+                    out.unreferenced_clips_removed += 1;
                 }
             }
         }
@@ -1011,13 +1110,17 @@ async fn run_clip_reconciliation(db_path: &Path, recordings_dir: &Path) -> Recon
         Ok(Ok(found)) => {
             if found == Reconciliation::default() {
                 tracing::debug!("clip reconciliation: every referenced clip is on disk");
-            } else if found.orphans_stamped > 0 || found.stale_parts_removed > 0 {
+            } else if found.orphans_stamped > 0
+                || found.stale_parts_removed > 0
+                || found.unreferenced_clips_removed > 0
+            {
                 tracing::warn!(
                     orphans = found.orphans_stamped,
                     stale_parts = found.stale_parts_removed,
+                    unreferenced_clips_removed = found.unreferenced_clips_removed,
                     restored = found.restored,
-                    "clip reconciliation: detections referenced clips the disk no longer had; \
-                     stamped as pruned so the clips browser stops offering them"
+                    "clip reconciliation completed: stamped missing-clip rows and cleaned \
+                     abandoned files"
                 );
             }
             found
@@ -2718,6 +2821,87 @@ mod tests {
             )
             .unwrap();
         assert_eq!(pruned, None, "a clip that is on disk must not stay stamped");
+    }
+
+    #[tokio::test]
+    async fn unreferenced_old_clips_are_reconciled_with_grace_quarantine_raw_and_empty_db_guards() {
+        let tmp = tempfile::tempdir().unwrap();
+        let db = tmp.path().join("birds.db");
+        let recs = tmp.path().join("recordings");
+        let raw_dir = recs.join("raw");
+        std::fs::create_dir_all(&raw_dir).unwrap();
+        let old = std::time::SystemTime::now() - Duration::from_secs(2 * 60 * 60);
+        let age_file = |p: &Path| {
+            std::fs::File::open(p).unwrap().set_modified(old).unwrap();
+        };
+
+        {
+            let conn = rusqlite::Connection::open(&db).unwrap();
+            birdnet_db::migration::migrate(&conn).unwrap();
+            seed_clip(&conn, &recs, "European Robin", "2026-05-01", "kept_det.wav");
+            conn.execute(
+                "INSERT INTO quarantine (Date, Time, Sci_Name, Com_Name, Confidence, File_Name, reason)
+                 VALUES ('2026-05-01', '08:00:00', 'Pica pica', 'Eurasian Magpie', 0.9, 'kept_q.wav', 'below_sf_thresh')",
+                [],
+            )
+            .unwrap();
+        }
+        let kept_q = recs.join("kept_q.wav");
+        std::fs::write(&kept_q, b"q").unwrap();
+        age_file(&kept_q);
+
+        let orphan_old = recs.join("orphan_old.wav");
+        std::fs::write(&orphan_old, b"orphan").unwrap();
+        age_file(&orphan_old);
+
+        let orphan_fresh = recs.join("orphan_fresh.wav");
+        std::fs::write(&orphan_fresh, b"fresh").unwrap();
+
+        let note = recs.join("notes.txt");
+        std::fs::write(&note, b"keep").unwrap();
+        age_file(&note);
+
+        let raw_old = raw_dir.join("2026-05-01-birdnet-08:00:00.wav");
+        std::fs::write(&raw_old, b"raw").unwrap();
+        age_file(&raw_old);
+
+        let found = run_clip_reconciliation(&db, &recs).await;
+        assert_eq!(found.unreferenced_clips_removed, 1);
+        assert!(
+            !orphan_old.exists(),
+            "old unreferenced audio clip must be removed"
+        );
+        assert!(
+            orphan_fresh.exists(),
+            "fresh clip inside 1h grace period must stay"
+        );
+        assert!(
+            recs.join("kept_det.wav").exists(),
+            "referenced detection clip must stay"
+        );
+        assert!(kept_q.exists(), "referenced quarantine clip must stay");
+        assert!(note.exists(), "non-audio file must never be touched");
+        assert!(raw_old.exists(), "raw/ subdirectory must never be touched");
+
+        // Empty-DB bulk safety guard: > MASS_MISSING_MIN old files with 0 DB rows are protected.
+        let tmp2 = tempfile::tempdir().unwrap();
+        let db2 = tmp2.path().join("empty.db");
+        let recs2 = tmp2.path().join("recs");
+        std::fs::create_dir_all(&recs2).unwrap();
+        {
+            let conn = rusqlite::Connection::open(&db2).unwrap();
+            birdnet_db::migration::migrate(&conn).unwrap();
+        }
+        for i in 0..=MASS_MISSING_MIN {
+            let p = recs2.join(format!("archive_{i}.wav"));
+            std::fs::write(&p, b"old").unwrap();
+            age_file(&p);
+        }
+        let guarded = run_clip_reconciliation(&db2, &recs2).await;
+        assert_eq!(
+            guarded.unreferenced_clips_removed, 0,
+            "empty DB must refuse bulk removal of archived clips"
+        );
     }
 
     #[tokio::test]

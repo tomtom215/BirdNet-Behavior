@@ -383,7 +383,7 @@ impl NewAudioSource {
             label: None,
             sample_rate: 48_000,
             channels: Channels::Mono,
-            bit_depth: 24,
+            bit_depth: 16,
             gain_db: 0.0,
             rtsp_transport: RtspTransport::Auto,
             media_mode: RtspMediaMode::Full,
@@ -1023,7 +1023,7 @@ mod tests {
         assert_eq!(inserted.device_id, "plughw:1,0");
         assert_eq!(inserted.sample_rate, 48_000);
         assert_eq!(inserted.channels, Channels::Mono);
-        assert_eq!(inserted.bit_depth, 24);
+        assert_eq!(inserted.bit_depth, 16);
         assert!((inserted.gain_db - 0.0).abs() < 1e-6);
         assert_eq!(inserted.rtsp_transport, RtspTransport::Auto);
         assert_eq!(inserted.pipeline, PipelineFlags::default());

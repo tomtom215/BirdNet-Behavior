@@ -2137,4 +2137,40 @@ mod unit_tests {
         assert_eq!(emb_after_delete, 0);
         assert_eq!(mem_after_delete, 0);
     }
+
+    #[test]
+    fn migration_70_aligns_legacy_24_bit_audio_sources_to_16_bit() {
+        let conn = memory_db_at_version(69);
+        conn.execute(
+            "INSERT INTO audio_sources (id, kind, device_id, bit_depth)
+             VALUES ('src_legacy', 'usb-alsa', 'hw:0,0', 24)",
+            [],
+        )
+        .unwrap();
+        migrate(&conn).unwrap();
+        let depth: i64 = conn
+            .query_row(
+                "SELECT bit_depth FROM audio_sources WHERE id = 'src_legacy'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(depth, 16);
+
+        // Fresh inserts omitting bit_depth also default to 16.
+        conn.execute(
+            "INSERT INTO audio_sources (id, kind, device_id)
+             VALUES ('src_fresh', 'usb-alsa', 'hw:1,0')",
+            [],
+        )
+        .unwrap();
+        let fresh_depth: i64 = conn
+            .query_row(
+                "SELECT bit_depth FROM audio_sources WHERE id = 'src_fresh'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(fresh_depth, 16);
+    }
 }

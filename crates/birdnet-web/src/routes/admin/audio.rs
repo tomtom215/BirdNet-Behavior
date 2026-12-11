@@ -2517,8 +2517,10 @@ mod tests {
     #[test]
     fn the_summary_line_states_the_audio_recorded() {
         let (_d, state) = fixture();
-        let mic = insert_one(&state, "src_m", SourceKind::UsbAlsa, "plughw:1,0");
-        assert_eq!(mic.bit_depth, 24, "precondition: the stored default");
+        let mut mic = insert_one(&state, "src_m", SourceKind::UsbAlsa, "plughw:1,0");
+        assert_eq!(mic.bit_depth, 16, "precondition: the stored default");
+        // Even if a row explicitly holds 24-bit metadata, capture still writes 16-bit PCM.
+        mic.bit_depth = 24;
         let detail = detail_for(&mic);
         assert!(
             detail.contains("16-bit") && !detail.contains("24-bit"),
@@ -2529,7 +2531,6 @@ mod tests {
         let detail = detail_for(&cam);
         assert!(detail.contains("48.0 kHz"), "{detail}");
         // Counterpart: a microphone is opened at its own row's rate.
-        let mut mic = mic;
         mic.sample_rate = 44_100;
         assert!(detail_for(&mic).contains("44.1 kHz"));
     }

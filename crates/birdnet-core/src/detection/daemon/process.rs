@@ -645,7 +645,7 @@ pub fn process_and_infer_filtered(
     // Only a filter that runs here reports, so a filter that start-up found
     // off (no model, or no position: MDL-04) keeps the reason it was given.
     if let Some(observer) = model_state
-        && species_filter.has_model()
+        && species_filter.is_configured()
         && lat.zip(lon).is_some()
     {
         observer.filter(&filter_state_after_file(
@@ -751,7 +751,7 @@ pub fn process_and_infer_filtered(
         privacy = chunk_filters.privacy.is_enabled(),
         noise = chunk_filters.noise.is_enabled(),
         confirmation = chunk_filters.confirmation.as_str(),
-        species_filter = species_filter.has_model(),
+        species_filter = species_filter.is_configured(),
         "filtered file processing complete"
     );
 

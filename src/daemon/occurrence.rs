@@ -47,7 +47,7 @@ use std::time::{Duration, Instant};
 
 use birdnet_core::inference::labels::LabelSet;
 use birdnet_core::inference::species_filter::{
-    SpeciesFilter, SpeciesFilterConfig, SpeciesListsProvider,
+    OccurrenceProbsCache, SpeciesFilter, SpeciesFilterConfig, SpeciesListsProvider,
 };
 use birdnet_web::occurrence::{OccurrenceReport, OccurrenceSource, Unavailable};
 
@@ -107,6 +107,9 @@ pub(super) struct DaemonOccurrence {
     config: SpeciesFilterConfig,
     /// The lists as they are now.
     lists: SpeciesListsProvider,
+    /// Shared per-week raw-probability cache populated by the detection daemon
+    /// so cached weeks are served without opening a second ONNX session.
+    shared_cache: OccurrenceProbsCache,
     /// How long a kept answer is reused ([`KEEP_FOR`]; a test shortens it).
     keep_for: Duration,
     load: Mutex<Load>,
@@ -140,6 +143,7 @@ impl DaemonOccurrence {
             other_classifiers: Vec::new(),
             config,
             lists,
+            shared_cache: OccurrenceProbsCache::new(),
             keep_for: KEEP_FOR,
             load: Mutex::new(Load::NotTried),
             kept: Mutex::new(HashMap::new()),
@@ -155,6 +159,13 @@ impl DaemonOccurrence {
     ) -> Self {
         primary_id.clone_into(&mut self.primary_id);
         self.other_classifiers = others;
+        self
+    }
+
+    /// Share the detection daemon's raw per-week probability cache so cached
+    /// weeks answer without allocating an ONNX Runtime session.
+    pub(super) fn with_shared_cache(mut self, cache: OccurrenceProbsCache) -> Self {
+        self.shared_cache = cache;
         self
     }
 
@@ -201,13 +212,34 @@ impl DaemonOccurrence {
                 }
             }
         }
-        match SpeciesFilter::load_with_vocabulary(
-            &files.model,
-            meta,
-            &classifier,
-            &aliases,
-            self.config.clone(),
-        ) {
+        let filter_res = if self.shared_cache.is_empty() {
+            SpeciesFilter::load_with_vocabulary(
+                &files.model,
+                meta,
+                &classifier,
+                &aliases,
+                self.config.clone(),
+            )
+            .map(|f| {
+                f.with_shared_cache(self.shared_cache.clone())
+                    .with_release_after_scoring(true)
+            })
+        } else {
+            // The detection daemon already validated this geomodel at startup
+            // and populated `shared_cache` with raw per-week probabilities.
+            // Build a lazy filter backed by that shared cache so cached weeks
+            // allocate zero ONNX Runtime sessions, while uncached weeks still
+            // reload from disk on demand and immediately release again.
+            Ok(SpeciesFilter::from_vocabulary_lazy(
+                &files.model,
+                meta,
+                &classifier,
+                &aliases,
+                self.config.clone(),
+                self.shared_cache.clone(),
+            ))
+        };
+        match filter_res {
             Ok(mut filter) => {
                 // Told about every classifier, as the daemon's filter is on
                 // its first file: an include list is then read against the
@@ -1017,5 +1049,70 @@ mod tests {
             Arc::ptr_eq(&first, &second),
             "second call reuses cached report"
         );
+    }
+
+    #[test]
+    fn shared_cache_from_daemon_serves_occurrence_report_without_opening_onnx() {
+        let dir = tempfile::tempdir().unwrap();
+        let write = |name: &str, bytes: &[u8]| {
+            let p = dir.path().join(name);
+            std::fs::write(&p, bytes).unwrap();
+            p
+        };
+        let primary_path = write("primary.txt", PRIMARY_LABELS.as_bytes());
+        let meta_onnx = write("meta.onnx", TINY_META);
+        let meta_labels_path = write("meta_labels.txt", TINY_META_LABELS.as_bytes());
+
+        let shared = OccurrenceProbsCache::new();
+        let classifier = LabelSet::load(&primary_path).unwrap();
+        let meta = LabelSet::load(&meta_labels_path).unwrap();
+        let mut daemon_filter = SpeciesFilter::load_with_vocabulary(
+            &meta_onnx,
+            Some(meta),
+            &classifier,
+            &HashMap::new(),
+            SpeciesFilterConfig {
+                sf_thresh: 0.5,
+                ..SpeciesFilterConfig::default()
+            },
+        )
+        .unwrap()
+        .with_shared_cache(shared.clone())
+        .with_release_after_scoring(true);
+        let daemon_admitted = daemon_filter
+            .filter_species(Some(BERLIN), JUNE, &classifier)
+            .unwrap();
+        assert!(!daemon_filter.has_model());
+
+        // Point `DaemonOccurrence` at a nonexistent ONNX path alongside the
+        // populated shared cache: serving `JUNE` must succeed without ever
+        // touching the ONNX file on disk.
+        let web_source = DaemonOccurrence::new(
+            Some(BERLIN),
+            Some(RangeModelFiles {
+                model: dir.path().join("must-not-open.onnx"),
+                labels: Some(meta_labels_path),
+                aliases: None,
+            }),
+            primary_path,
+            SpeciesFilterConfig {
+                sf_thresh: 0.5,
+                ..SpeciesFilterConfig::default()
+            },
+            SpeciesListsProvider::new(SpeciesLists::default),
+        )
+        .with_classifiers("birdnet", Vec::new())
+        .with_shared_cache(shared);
+
+        let report = web_source
+            .report(JUNE)
+            .expect("cached week must answer without loading ONNX");
+        let web_admitted: std::collections::HashSet<String> = report
+            .species
+            .iter()
+            .filter(|s| s.admitted)
+            .map(|s| s.scientific_name.clone())
+            .collect();
+        assert_eq!(web_admitted, daemon_admitted);
     }
 }

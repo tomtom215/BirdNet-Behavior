@@ -96,6 +96,16 @@ pub fn run_daemon(
     config: &DaemonConfig,
     event_tx: mpsc::SyncSender<DetectionEvent>,
 ) -> Result<DaemonHandle, DaemonError> {
+    // Load, validate, pre-score the current week, and immediately release the
+    // ~100 MiB geomodel ONNX session BEFORE loading the ~520 MiB primary
+    // classifier. That avoids overlapping both ORT arenas at startup, cutting
+    // both peak VmHWM and steady-state VmRSS by ~95–100 MiB on Raspberry Pi.
+    // The FilterState is still published only after `load_classifiers` succeeds
+    // so failure reporting on a bad classifier stays unchanged.
+    let early_occurrence = LabelSet::load(&config.labels_path)
+        .ok()
+        .map(|primary_labels| load_occurrence_filter(config, &primary_labels));
+
     let mut registry = load_classifiers(config)?;
 
     // The pipeline is fitted to the classifiers as the *registry* sees them,
@@ -104,8 +114,8 @@ pub fn run_daemon(
     let mut pipeline_config = config.pipeline.clone();
     fit_pipeline_to_classifiers(&mut pipeline_config, &registry);
 
-    let (species_filter, filter_state) =
-        load_occurrence_filter(config, registry.primary().model.labels());
+    let (species_filter, filter_state) = early_occurrence
+        .unwrap_or_else(|| load_occurrence_filter(config, registry.primary().model.labels()));
     if let Some(observer) = config.on_model_state.as_ref() {
         observer.filter(&filter_state);
     }
@@ -303,23 +313,47 @@ fn load_occurrence_filter(
         &species_aliases(config),
         config.species_filter.clone(),
     ) {
-        Ok(filter) if config.latitude.zip(config.longitude).is_some() => {
-            (filter, FilterState::Active { candidates: None })
-        }
-        Ok(filter) => {
-            tracing::warn!(
-                "the occurrence model loaded and the station has no coordinates \
-                 (LATITUDE / LONGITUDE), so species occurrence filtering is OFF: it cannot be \
-                 asked what occurs here. Set the station's position to switch it on"
-            );
-            (
-                filter,
-                FilterState::off(
-                    FilterOff::NoCoordinates,
-                    "the station has no LATITUDE and LONGITUDE, so the filter cannot be asked \
-                     what occurs here; set the station's position",
-                ),
-            )
+        Ok(mut filter) => {
+            if let Some(cache) = config.occurrence_probs_cache.clone() {
+                filter = filter.with_shared_cache(cache);
+            }
+            filter = filter.with_release_after_scoring(true);
+            if let Some((lat, lon)) = config.latitude.zip(config.longitude) {
+                // Warm the current week's raw probabilities while the geomodel
+                // session is already open, then drop the ~100 MiB ORT session
+                // before the classifier loads. A model that fails at runtime
+                // (e.g. wrong input shape) is still left configured so the
+                // per-file path reports the runtime error consistently.
+                let now_secs = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(0));
+                let civil = crate::civil::civil_from_unix_secs(now_secs);
+                let week = crate::civil::birdnet_week(civil.month, civil.day);
+                if let Err(e) = filter.filter_species(Some((lat, lon)), week, classifier_labels) {
+                    tracing::debug!(
+                        error = %e,
+                        week,
+                        "startup occurrence pre-score skipped; will report on first file"
+                    );
+                }
+                filter.release_session();
+                (filter, FilterState::Active { candidates: None })
+            } else {
+                filter.release_session();
+                tracing::warn!(
+                    "the occurrence model loaded and the station has no coordinates \
+                     (LATITUDE / LONGITUDE), so species occurrence filtering is OFF: it cannot be \
+                     asked what occurs here. Set the station's position to switch it on"
+                );
+                (
+                    filter,
+                    FilterState::off(
+                        FilterOff::NoCoordinates,
+                        "the station has no LATITUDE and LONGITUDE, so the filter cannot be asked \
+                         what occurs here; set the station's position",
+                    ),
+                )
+            }
         }
         Err(e) => {
             tracing::error!(
@@ -1287,6 +1321,7 @@ mod tests {
             shed: None,
             species_filter: crate::inference::species_filter::SpeciesFilterConfig::default(),
             species_lists_provider: None,
+            occurrence_probs_cache: None,
             privacy_threshold: 0.0,
             privacy_rank: 0,
             privacy_clip_reach: crate::detection::privacy::ClipReach::default(),
@@ -2076,5 +2111,55 @@ mod tests {
             observed.starts_with(&[2, 1, 0]),
             "3 settled backlog files should publish waiting depths [2, 1, 0, ...], got {observed:?}"
         );
+    }
+
+    #[test]
+    fn load_occurrence_filter_warms_shared_cache_and_releases_onnx_session() {
+        const TINY_META: &[u8] = include_bytes!("../../testdata/tiny_meta_test.onnx");
+        const META_LABELS: &str = "Pica pica_Eurasian Magpie\nParus major_Great Tit\n\
+            Corvus corax_Common Raven\nTurdus merula_Eurasian Blackbird\n\
+            Erithacus rubecula_European Robin\n";
+
+        let tmp = tempfile::tempdir().unwrap();
+        let mut config = tiny_config(tmp.path());
+        let meta_path = tmp.path().join("meta.onnx");
+        let meta_labels_path = tmp.path().join("meta_labels.txt");
+        std::fs::write(&meta_path, TINY_META).unwrap();
+        std::fs::write(&meta_labels_path, META_LABELS).unwrap();
+        std::fs::write(&config.labels_path, META_LABELS).unwrap();
+
+        let shared = crate::inference::species_filter::OccurrenceProbsCache::new();
+        config.metadata_model_path = Some(meta_path);
+        config.metadata_labels_path = Some(meta_labels_path);
+        config.latitude = Some(52.52);
+        config.longitude = Some(13.40);
+        config.species_filter.sf_thresh = 0.5;
+        config.occurrence_probs_cache = Some(shared.clone());
+
+        let classifier_labels = LabelSet::load(&config.labels_path).unwrap();
+        let (mut filter, state) = load_occurrence_filter(&config, &classifier_labels);
+
+        assert!(state.is_active(), "expected active filter state: {state:?}");
+        assert!(
+            !filter.has_model(),
+            "geomodel ONNX session must be released after startup pre-scoring to keep VmHWM/VmRSS low"
+        );
+        assert!(
+            filter.is_configured(),
+            "filter must stay configured after session release"
+        );
+        assert_eq!(
+            shared.len(),
+            1,
+            "current week probabilities must be warmed into the shared cache"
+        );
+
+        // Filtering an uncached week still works via lazy reload + release.
+        let passed = filter
+            .filter_species(Some((52.52, 13.40)), 22, &classifier_labels)
+            .unwrap();
+        assert!(passed.contains("Pica pica"));
+        assert!(!passed.contains("Parus major"));
+        assert!(!filter.has_model());
     }
 }

@@ -10,6 +10,18 @@ use duckdb::params;
 use super::{AnalyticsDb, AnalyticsError};
 use crate::queries;
 
+/// One daily per-source recording-effort row `(date, source, seconds)`.
+pub type RecordingEffortRow = (String, String, f64);
+
+/// Recent recording effort read from `SQLite` for lock-free hand-off to `DuckDB`.
+#[derive(Debug, Clone)]
+pub struct RecentRecordingEffort {
+    /// Inclusive lower-bound local date (`YYYY-MM-DD`).
+    pub since: String,
+    /// Effort rows dated `>= since`.
+    pub rows: Vec<RecordingEffortRow>,
+}
+
 /// Columns copied from `SQLite` into the `DuckDB` detections table, in the
 /// order the appender expects them.
 const SYNC_COLS: &str = "Date, Time, Sci_Name, Com_Name, Confidence, Lat, Lon, \
@@ -1028,12 +1040,90 @@ impl AnalyticsDb {
         &self,
         sqlite_conn: &rusqlite::Connection,
     ) -> Result<u64, AnalyticsError> {
+        let recent = Self::read_recent_recording_effort_from_sqlite(sqlite_conn)?;
+        self.replace_recent_recording_effort_rows(Some(&recent.since), &recent.rows)
+    }
+
+    /// Read the last two local days of recording effort from `SQLite` without
+    /// touching `DuckDB`, so callers can release their `SQLite` reader before
+    /// acquiring the `DuckDB` writer lock (zero nested dual-DB locks).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AnalyticsError::InvalidData`] if reading `SQLite` fails.
+    pub fn read_recent_recording_effort_from_sqlite(
+        sqlite_conn: &rusqlite::Connection,
+    ) -> Result<RecentRecordingEffort, AnalyticsError> {
+        let read_err =
+            |e: rusqlite::Error| AnalyticsError::InvalidData(format!("SQLite read error: {e}"));
         let since: String = sqlite_conn
             .query_row("SELECT date('now', 'localtime', '-1 day')", [], |r| {
                 r.get(0)
             })
-            .map_err(|e| AnalyticsError::InvalidData(format!("SQLite read error: {e}")))?;
-        self.replace_recording_effort(sqlite_conn, Some(&since))
+            .map_err(read_err)?;
+        let rows = Self::read_recording_effort_rows(sqlite_conn, Some(&since))?;
+        Ok(RecentRecordingEffort { since, rows })
+    }
+
+    fn read_recording_effort_rows(
+        sqlite_conn: &rusqlite::Connection,
+        since: Option<&str>,
+    ) -> Result<Vec<RecordingEffortRow>, AnalyticsError> {
+        let read_err =
+            |e: rusqlite::Error| AnalyticsError::InvalidData(format!("SQLite read error: {e}"));
+        let mut stmt = sqlite_conn
+            .prepare("SELECT date, source, seconds FROM recording_effort WHERE date >= ?1")
+            .map_err(read_err)?;
+        let rows: Vec<RecordingEffortRow> = stmt
+            .query_map([since.unwrap_or("")], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+            })
+            .map_err(read_err)?
+            .collect::<Result<_, _>>()
+            .map_err(read_err)?;
+        Ok(rows)
+    }
+
+    /// Replace the store's effort rows dated `since` or later (or all rows when
+    /// `since` is `None`) with pre-fetched `rows`, in a single DuckDB
+    /// transaction.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the DuckDB transaction or appender fails.
+    pub fn replace_recent_recording_effort_rows(
+        &self,
+        since: Option<&str>,
+        rows: &[RecordingEffortRow],
+    ) -> Result<u64, AnalyticsError> {
+        self.conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS recording_effort (
+                date VARCHAR NOT NULL,
+                source VARCHAR NOT NULL,
+                seconds DOUBLE NOT NULL
+            );",
+        )?;
+
+        self.conn.execute_batch("BEGIN TRANSACTION;")?;
+        let replaced = (|| -> Result<(), duckdb::Error> {
+            self.conn.execute(
+                "DELETE FROM recording_effort WHERE date >= ?",
+                params![since.unwrap_or("")],
+            )?;
+            let mut appender = self.conn.appender("recording_effort")?;
+            for (date, source, seconds) in rows {
+                appender.append_row(params![date, source, seconds])?;
+            }
+            appender.flush()
+        })();
+        match replaced {
+            Ok(()) => self.conn.execute_batch("COMMIT;")?,
+            Err(e) => {
+                let _ = self.conn.execute_batch("ROLLBACK;");
+                return Err(AnalyticsError::from(e));
+            }
+        }
+        Ok(rows.len() as u64)
     }
 
     /// Replace the store's effort rows with `SQLite`'s — all of them, or those
@@ -1051,47 +1141,8 @@ impl AnalyticsDb {
         sqlite_conn: &rusqlite::Connection,
         since: Option<&str>,
     ) -> Result<u64, AnalyticsError> {
-        self.conn.execute_batch(
-            "CREATE TABLE IF NOT EXISTS recording_effort (
-                date VARCHAR NOT NULL,
-                source VARCHAR NOT NULL,
-                seconds DOUBLE NOT NULL
-            );",
-        )?;
-
-        let read_err =
-            |e: rusqlite::Error| AnalyticsError::InvalidData(format!("SQLite read error: {e}"));
-        let mut stmt = sqlite_conn
-            .prepare("SELECT date, source, seconds FROM recording_effort WHERE date >= ?1")
-            .map_err(read_err)?;
-        let rows: Vec<(String, String, f64)> = stmt
-            .query_map([since.unwrap_or("")], |r| {
-                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
-            })
-            .map_err(read_err)?
-            .collect::<Result<_, _>>()
-            .map_err(read_err)?;
-
-        self.conn.execute_batch("BEGIN TRANSACTION;")?;
-        let replaced = (|| -> Result<(), duckdb::Error> {
-            self.conn.execute(
-                "DELETE FROM recording_effort WHERE date >= ?",
-                params![since.unwrap_or("")],
-            )?;
-            let mut appender = self.conn.appender("recording_effort")?;
-            for (date, source, seconds) in &rows {
-                appender.append_row(params![date, source, seconds])?;
-            }
-            appender.flush()
-        })();
-        match replaced {
-            Ok(()) => self.conn.execute_batch("COMMIT;")?,
-            Err(e) => {
-                let _ = self.conn.execute_batch("ROLLBACK;");
-                return Err(AnalyticsError::from(e));
-            }
-        }
-        Ok(rows.len() as u64)
+        let rows = Self::read_recording_effort_rows(sqlite_conn, since)?;
+        self.replace_recent_recording_effort_rows(since, &rows)
     }
 
     /// Mirror a reviewer's verdict onto the OLAP copy.

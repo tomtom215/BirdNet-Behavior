@@ -26,6 +26,7 @@ use crate::helpers::db_path_from_config;
 struct LiveModelsSnapshot {
     models_state: birdnet_core::inference::model_state::ModelsState,
     model_info: Vec<birdnet_core::inference::registry::ModelInfo>,
+    live_geomodel: Option<(PathBuf, String)>,
 }
 
 /// Cached outcome of probing the primary ONNX model once during a single
@@ -79,6 +80,7 @@ pub(super) fn enter_probe_scope(
     let live = metrics.map(|m| LiveModelsSnapshot {
         models_state: m.models_state(),
         model_info: m.model_info(),
+        live_geomodel: m.live_geomodel(),
     });
     let next = ProbeScope {
         live,
@@ -166,24 +168,32 @@ fn live_primary_if_unchanged(
     (run.model_sha256 == disk.sha256).then_some(candidate)
 }
 
-/// Whether the live running detector already has an active occurrence filter
-/// whose file on disk matches `model` and the latest registered run's
-/// `geomodel_sha256`.
+/// Whether the live running detector already validated `model` as its active
+/// occurrence filter and the file on disk still has the exact same SHA-256.
+///
+/// Checks the live identity published synchronously at startup first so an
+/// `/admin/doctor` request immediately after boot cannot race async
+/// `register_run`, then falls back to `analysis_runs.geomodel_sha256`.
 pub(super) fn live_occurrence_filter_active(model: &Path, db_path: &Path) -> bool {
-    let live_active = PROBE_SCOPE.with(|cell| {
+    let live_info = PROBE_SCOPE.with(|cell| {
         let borrow = cell.borrow();
-        let Some(live) = borrow.as_ref().and_then(|s| s.live.as_ref()) else {
-            return false;
-        };
-        live.models_state.detector == DetectorState::Running
-            && live.models_state.occurrence_filter.is_active()
+        let live = borrow.as_ref().and_then(|s| s.live.as_ref())?;
+        if live.models_state.detector != DetectorState::Running
+            || !live.models_state.occurrence_filter.is_active()
+        {
+            return None;
+        }
+        Some(live.live_geomodel.clone())
     });
-    if !live_active {
+    let Some(live_geomodel) = live_info else {
         return false;
-    }
+    };
     let Ok(disk) = cached_file_digest(model) else {
         return false;
     };
+    if let Some((loaded_path, loaded_sha)) = live_geomodel {
+        return loaded_path == model && loaded_sha == disk.sha256;
+    }
     let Some(run) = birdnet_db::sqlite::open_readonly(db_path)
         .ok()
         .and_then(|conn| {
@@ -1483,5 +1493,46 @@ mod tests {
             loads, 1,
             "CLI --doctor must load the primary ONNX model once, not twice"
         );
+    }
+
+    #[test]
+    fn live_occurrence_filter_eliminates_startup_race_and_detects_tampering() {
+        let dir = tempfile::tempdir().unwrap();
+        let geo = dir.path().join("geomodel.onnx");
+        std::fs::write(&geo, b"validated geomodel payload").unwrap();
+        let digest = birdnet_core::inference::identity::file_digest(&geo).unwrap();
+        // Empty DB with NO analysis_runs row yet (async `register_run` still hashing).
+        let db = dir.path().join("birds.db");
+        let _conn = birdnet_db::sqlite::open_or_create(&db).unwrap();
+
+        let metrics = birdnet_web::metrics::MetricsRegistry::new();
+        metrics.set_detector_state(DetectorState::Running);
+        metrics.set_occurrence_filter(birdnet_core::inference::model_state::FilterState::Active {
+            candidates: None,
+        });
+        metrics.set_live_geomodel(Some((geo.clone(), digest.sha256)));
+
+        {
+            let _scope = enter_probe_scope(Some(&metrics));
+            assert!(
+                live_occurrence_filter_active(&geo, &db),
+                "must reuse live geomodel before async register_run finishes"
+            );
+            assert!(
+                !live_occurrence_filter_active(&dir.path().join("other.onnx"), &db),
+                "different path must not hit the live fast path"
+            );
+        }
+
+        // Overwriting the file on disk must invalidate the fast path so doctor
+        // probes the replaced file from disk.
+        std::fs::write(&geo, b"tampered replacement bytes").unwrap();
+        {
+            let _scope = enter_probe_scope(Some(&metrics));
+            assert!(
+                !live_occurrence_filter_active(&geo, &db),
+                "tampered geomodel on disk must fall back to real disk load"
+            );
+        }
     }
 }

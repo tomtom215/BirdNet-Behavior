@@ -19,7 +19,7 @@ pub(super) struct PriorDetections<'a> {
 impl PriorDetections<'_> {
     fn before_this_one(&self, from: &str, sci_name: &str) -> u64 {
         self.state
-            .with_db(|conn| {
+            .with_read_db(|conn| {
                 birdnet_db::sqlite::species_detection_count_between(conn, sci_name, from, self.date)
             })
             .map_or(u64::MAX, |n| {
