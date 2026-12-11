@@ -14,13 +14,28 @@ use birdnet_core::inference::identity::{IdentityError, ModelIdentity};
 use birdnet_core::inference::labels::{LabelError, LabelSet};
 use birdnet_web::state::AppState;
 
+/// An extra classifier participating in an analysis run (`analysis_run_models`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct ExtraClassifierManifest {
+    /// Classifier id (`perch`, ...), matching `detections.model_id`.
+    pub id: String,
+    /// Model ONNX path.
+    pub model_path: PathBuf,
+    /// Labels file path.
+    pub labels_path: PathBuf,
+}
+
 /// Everything a run is registered with that is known before any file is read.
 #[derive(Debug, Clone, PartialEq)]
 pub(super) struct RunManifest {
+    /// Primary classifier id (`MODEL_ID`; `"birdnet"` when unset).
+    pub primary_id: String,
     /// The classifier.
     pub model_path: PathBuf,
     /// Its labels.
     pub labels_path: PathBuf,
+    /// Additional classifiers loaded alongside the primary (MMP-08).
+    pub extra_classifiers: Vec<ExtraClassifierManifest>,
     /// The occurrence-filter model, when one is configured.
     pub geomodel_path: Option<PathBuf>,
     /// The binary's version.
@@ -47,10 +62,16 @@ pub(super) struct RunManifest {
 pub(super) struct RegisteredRun {
     /// `analysis_runs.id`.
     pub id: i64,
-    /// What was hashed.
+    /// What was hashed for the primary classifier.
     pub identity: ModelIdentity,
-    /// How many labels the labels file parsed to.
+    /// How many labels the primary labels file parsed to.
     pub label_count: usize,
+    /// Per-classifier `model_id -> model_name`, including the primary and any
+    /// extra classifiers registered into `analysis_run_models`.
+    pub model_names: std::collections::HashMap<String, String>,
+    /// Per-classifier `model_id -> model_sha256`, including the primary and any
+    /// extra classifiers registered into `analysis_run_models`.
+    pub model_sha256s: std::collections::HashMap<String, String>,
 }
 
 /// Why a run could not be registered.
@@ -118,6 +139,64 @@ pub(super) fn register_run(
     let id = state
         .with_db(|conn| birdnet_db::sqlite::insert_analysis_run(conn, &new))
         .map_err(RunError::Db)?;
+
+    // Record the primary and every extra classifier into `analysis_run_models`
+    // so exports and BirdWeather can resolve each detection's true model
+    // identity even when an extra classifier wins a chunk (MMP-08).
+    let mut model_names = std::collections::HashMap::new();
+    let mut model_sha256s = std::collections::HashMap::new();
+    model_names.insert(manifest.primary_id.clone(), identity.model_name.clone());
+    model_sha256s.insert(manifest.primary_id.clone(), identity.model.sha256.clone());
+    let primary_row = birdnet_db::sqlite::NewAnalysisRunModel {
+        model_id: &manifest.primary_id,
+        model_name: &identity.model_name,
+        model_path: &path_text(&identity.model_path),
+        model_sha256: &identity.model.sha256,
+        model_bytes: i64::try_from(identity.model.bytes).unwrap_or(i64::MAX),
+        labels_path: &path_text(&identity.labels_path),
+        labels_sha256: &identity.labels.sha256,
+        label_count: i64::try_from(label_count).unwrap_or(i64::MAX),
+    };
+    state
+        .with_db(|conn| birdnet_db::sqlite::insert_analysis_run_model(conn, id, &primary_row))
+        .map_err(RunError::Db)?;
+
+    for extra in &manifest.extra_classifiers {
+        let extra_id = match ModelIdentity::resolve(&extra.model_path, &extra.labels_path, None) {
+            Ok(id_info) => id_info,
+            Err(e) => {
+                tracing::warn!(
+                    model_id = %extra.id,
+                    error = %e,
+                    "could not hash extra classifier for analysis_run_models"
+                );
+                continue;
+            }
+        };
+        let extra_labels = LabelSet::load(&extra.labels_path).map_or(0, |l| l.len());
+        model_names.insert(extra.id.clone(), extra_id.model_name.clone());
+        model_sha256s.insert(extra.id.clone(), extra_id.model.sha256.clone());
+        let row = birdnet_db::sqlite::NewAnalysisRunModel {
+            model_id: &extra.id,
+            model_name: &extra_id.model_name,
+            model_path: &path_text(&extra_id.model_path),
+            model_sha256: &extra_id.model.sha256,
+            model_bytes: i64::try_from(extra_id.model.bytes).unwrap_or(i64::MAX),
+            labels_path: &path_text(&extra_id.labels_path),
+            labels_sha256: &extra_id.labels.sha256,
+            label_count: i64::try_from(extra_labels).unwrap_or(i64::MAX),
+        };
+        if let Err(e) =
+            state.with_db(|conn| birdnet_db::sqlite::insert_analysis_run_model(conn, id, &row))
+        {
+            tracing::warn!(
+                model_id = %extra.id,
+                error = %e,
+                "could not record extra classifier in analysis_run_models"
+            );
+        }
+    }
+
     tracing::info!(
         run_id = id,
         model = %identity.model_name,
@@ -132,6 +211,8 @@ pub(super) fn register_run(
         id,
         identity,
         label_count,
+        model_names,
+        model_sha256s,
     })
 }
 
@@ -145,17 +226,32 @@ pub(super) fn provenance_for(
     manifest: &RunManifest,
 ) -> Option<super::processor::RunProvenance> {
     match register_run(state, manifest) {
-        Ok(run) => Some(super::processor::RunProvenance {
-            run_id: run.id,
-            algorithm: birdnet_integrations::birdweather::algorithm_for_model(
-                &run.identity.model_name,
-            ),
-            lat: manifest.lat,
-            lon: manifest.lon,
-            sensitivity: manifest.sensitivity,
-            overlap: manifest.overlap,
-            model_thresholds: manifest.model_thresholds.clone(),
-        }),
+        Ok(run) => {
+            let model_algorithms = run
+                .model_names
+                .iter()
+                .map(|(id, name)| {
+                    (
+                        id.clone(),
+                        birdnet_integrations::birdweather::algorithm_for_model(name),
+                    )
+                })
+                .collect();
+            Some(super::processor::RunProvenance {
+                run_id: run.id,
+                model_sha256: Some(run.identity.model.sha256),
+                model_sha256s: run.model_sha256s,
+                algorithm: birdnet_integrations::birdweather::algorithm_for_model(
+                    &run.identity.model_name,
+                ),
+                model_algorithms,
+                lat: manifest.lat,
+                lon: manifest.lon,
+                sensitivity: manifest.sensitivity,
+                overlap: manifest.overlap,
+                model_thresholds: manifest.model_thresholds.clone(),
+            })
+        }
         Err(e) => {
             tracing::error!(
                 error = %e,
@@ -177,8 +273,10 @@ mod tests {
 
     fn manifest(dir: &Path) -> RunManifest {
         RunManifest {
+            primary_id: "birdnet".into(),
             model_path: dir.join("BirdNET+_V3.0-preview3_Global_11K_FP32.onnx"),
             labels_path: dir.join("labels.txt"),
+            extra_classifiers: Vec::new(),
             geomodel_path: None,
             app_version: "0.0.0-test",
             confidence: 0.7,

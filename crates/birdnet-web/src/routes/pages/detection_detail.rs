@@ -120,13 +120,25 @@ async fn detection_detail_page(
                     None
                 }
             };
-            Ok::<_, birdnet_db::sqlite::DbError>(Some((det, verdict, corroboration, floor, models)))
+            let similar = super::acoustic_discovery::load_similar_clips(
+                conn,
+                det.file_name.as_deref(),
+                &det.sci_name,
+            );
+            Ok::<_, birdnet_db::sqlite::DbError>(Some((
+                det,
+                verdict,
+                corroboration,
+                floor,
+                models,
+                similar,
+            )))
         })
     })
     .await
     .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
 
-    let (det, verdict, corroboration, floor, models) = match found {
+    let (det, verdict, corroboration, floor, models, similar) = match found {
         Ok(Some(found)) => found,
         Ok(None) => {
             return Ok((
@@ -155,6 +167,7 @@ async fn detection_detail_page(
         &names,
         floor,
         models.as_ref(),
+        &similar,
     )
     .into_response())
 }
@@ -186,6 +199,10 @@ fn find_detection(
 // Rendering
 // ---------------------------------------------------------------------------
 
+#[allow(
+    clippy::too_many_arguments,
+    reason = "detection detail assembles independent pre-loaded sections (verdict, corroboration, eBird, models, similar clips) in one pure render pass"
+)]
 fn render_detail_page(
     det: &birdnet_db::sqlite::DetectionRow,
     verdict: Option<&str>,
@@ -195,6 +212,7 @@ fn render_detail_page(
     names: &birdnet_core::i18n::NameLocalizer,
     floor: f64,
     models: Option<&super::model_evidence::ModelEvidence>,
+    similar: &super::acoustic_discovery::SimilarLoad,
 ) -> Html<String> {
     let enc_name = simple_url_encode(&det.com_name);
     let enc_sci = simple_url_encode(&det.sci_name);
@@ -210,6 +228,11 @@ fn render_detail_page(
     let meta = build_meta_rows(det);
     let correlation_section = build_correlation_section(det);
     let models_section = super::model_evidence::card(models, det.cutoff);
+    let similar_section = super::acoustic_discovery::render_similar_card(
+        similar,
+        det.file_name.as_deref(),
+        &det.sci_name,
+    );
     let corroboration_section = build_corroboration_section(corroboration);
     let nearby_section = build_nearby_section(nearby, &det.sci_name, ebird::now_unix());
     let conf = conf_bar(det.confidence, floor);
@@ -264,6 +287,7 @@ fn render_detail_page(
       </table>
     </div>
     {models_section}
+    {similar_section}
     {corroboration_section}
     {nearby_section}
     {review_widget}

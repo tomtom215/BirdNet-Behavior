@@ -595,6 +595,7 @@ impl DaemonLoop {
         let running = Arc::new(AtomicBool::new(true));
         let running_guard = super::RunningGuard(Arc::clone(&running));
         let heartbeat = Arc::clone(&self.heartbeat);
+        let primary_sensitivity = self.registry.primary().model.config().sensitivity;
         // The `RecommendedWatcher` MUST live for the lifetime of the spawned
         // thread: dropping it stops delivery and closes the channel, and
         // `file_rx` then reports `Disconnected` — silently breaking the watch
@@ -613,6 +614,7 @@ impl DaemonLoop {
             stop_tx,
             heartbeat,
             running,
+            primary_sensitivity,
         })
     }
 
@@ -633,7 +635,7 @@ impl DaemonLoop {
         // backpressure instead of dead-locking an undrained queue.
         if process_existing {
             self.apply_threshold_floor();
-            self.process_existing_files(watch_dir);
+            self.process_existing_files(watch_dir, stop_rx);
         }
         loop {
             self.heartbeat.fetch_add(1, Ordering::Relaxed);
@@ -903,7 +905,7 @@ impl DaemonLoop {
     /// decoded part-written and then again by the watcher when the recorder
     /// finished it. Each file read here is claimed in `in_flight` like the
     /// loop's, and its events carry the claim.
-    fn process_existing_files(&mut self, dir: &Path) {
+    fn process_existing_files(&mut self, dir: &Path, stop_rx: &mpsc::Receiver<()>) {
         let entries = match std::fs::read_dir(dir) {
             Ok(entries) => entries,
             Err(e) => {
@@ -916,22 +918,42 @@ impl DaemonLoop {
             }
         };
 
+        // Sort chronologically by filename so corroboration, duplicate and
+        // noise memory see backlog files in the order they were recorded, and
+        // check `stop_rx` + bump `heartbeat` on each file so a large backlog
+        // neither ignores shutdown nor trips the systemd watchdog.
+        let mut paths: Vec<(PathBuf, bool)> = entries
+            .flatten()
+            .filter_map(|entry| {
+                let path = entry.path();
+                if !path.is_file() || !is_audio_file(&path) {
+                    return None;
+                }
+                let recently_written = entry
+                    .metadata()
+                    .and_then(|m| m.modified())
+                    .ok()
+                    .and_then(|t| t.elapsed().ok())
+                    .is_none_or(|age| age < FILE_SETTLE);
+                Some((path, recently_written))
+            })
+            .collect();
+        paths.sort_by(|a, b| a.0.cmp(&b.0));
+
         let mut count = 0_u32;
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if !path.is_file() || !is_audio_file(&path) {
-                continue;
+        for (path, recently_written) in paths {
+            if stop_rx.try_recv().is_ok() {
+                tracing::info!(
+                    count,
+                    "stopping existing-file backlog early on shutdown signal"
+                );
+                return;
             }
-            let recently_written = entry
-                .metadata()
-                .and_then(|m| m.modified())
-                .ok()
-                .and_then(|t| t.elapsed().ok())
-                .is_none_or(|age| age < FILE_SETTLE);
             if recently_written {
                 self.pending.note(path, Instant::now());
                 continue;
             }
+            self.heartbeat.fetch_add(1, Ordering::Relaxed);
             let correlation_id = new_event_correlation_id();
             // As in the live loop: a backlog the station restarts into is read
             // by the same classifiers, and one failing them is no less broken.
@@ -1029,19 +1051,6 @@ pub fn fit_pipeline_to_classifiers(
         );
         pipeline_config.target_sample_rate = model_sample_rate;
     }
-    // Asked of the model rather than guessed from its sample rate (`G-10`
-    // Stage 1). The guess here was `infer_sample_rate() == 32_000`, which read
-    // "32 kHz" as "waveform" — true of V3.0 by coincidence, and false of V2.4,
-    // which is a 48 kHz waveform model that was therefore sent a mel
-    // spectrogram zero-padded to three-quarters of its input tensor.
-    let raw_mode = spec.is_waveform();
-    if raw_mode != pipeline_config.raw_audio_input {
-        tracing::info!(
-            raw_audio_input = raw_mode,
-            "adjusting pipeline input mode to match model"
-        );
-        pipeline_config.raw_audio_input = raw_mode;
-    }
 
     // A classifier at another rate is fed its own resample of each recording
     // (MMP-01): one more resample per file and per rate, logged because on a
@@ -1076,15 +1085,20 @@ pub fn fit_pipeline_to_classifiers(
     if longest != shortest {
         #[allow(clippy::cast_precision_loss)]
         let ratio = longest as f32 / shortest as f32;
+        // Preserve the operator's configured overlap relative to the shortest
+        // classifier window instead of silently discarding `chunk_overlap_secs`.
+        let step_secs = (shortest_secs - pipeline_config.chunk_overlap_secs).max(0.1);
         tracing::info!(
             longest_window_secs = longest_secs,
             shortest_window_secs = shortest_secs,
+            step_secs,
+            overlap_secs = pipeline_config.chunk_overlap_secs,
             extra_inference_ratio = ratio,
             "classifiers want different windows: chunking to the longest and stepping by the \
-             shortest, so no classifier sees less than it would alone. Classifiers with the \
-             longer window run proportionally more inferences"
+             shortest (minus configured overlap), so no classifier sees less than it would alone. \
+             Classifiers with the longer window run proportionally more inferences"
         );
-        pipeline_config.chunk_step_secs = Some(shortest_secs);
+        pipeline_config.chunk_step_secs = Some(step_secs);
     }
 
     // The longest window across the loaded classifiers. For the one classifier
@@ -1349,7 +1363,6 @@ mod tests {
             "144 000 samples at 32 kHz is 4.5 s, got {}",
             pipeline_config.chunk_duration_secs
         );
-        assert!(pipeline_config.raw_audio_input);
 
         // Counterpart: without a declaration the shape-derived 48 kHz / 3.0 s
         // stands, so the assertion above is about the declaration.

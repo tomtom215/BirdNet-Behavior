@@ -604,7 +604,7 @@ impl AnalyticsDb {
             RowFilter::All => format!("SELECT {cols} FROM detections ORDER BY Date, Time"),
             RowFilter::AtOrAfter(_) => format!(
                 "SELECT {cols} FROM detections \
-                 WHERE (Date || ' ' || Time) >= ? ORDER BY Date, Time"
+                 WHERE Date > ?1 OR (Date = ?1 AND Time >= ?2) ORDER BY Date, Time"
             ),
             RowFilter::OnDate(_) => {
                 format!("SELECT {cols} FROM detections WHERE Date = ? ORDER BY Date, Time")
@@ -613,9 +613,11 @@ impl AnalyticsDb {
 
         let mut stmt = sqlite_conn.prepare(&sql).map_err(read_err)?;
         let mut rows = match filter {
-            RowFilter::AtOrAfter(ts) | RowFilter::OnDate(ts) => {
-                stmt.query(rusqlite::params![ts]).map_err(read_err)?
+            RowFilter::AtOrAfter(ts) => {
+                let (d, t) = ts.split_once(' ').unwrap_or((ts, ""));
+                stmt.query(rusqlite::params![d, t]).map_err(read_err)?
             }
+            RowFilter::OnDate(ts) => stmt.query(rusqlite::params![ts]).map_err(read_err)?,
             RowFilter::All => stmt.query([]).map_err(read_err)?,
         };
 

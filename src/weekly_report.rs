@@ -72,52 +72,72 @@ async fn weekly_report_loop(
         tokio::time::sleep(std::time::Duration::from_secs(3600)).await;
 
         let (today_str, weekday) = today_weekday();
+        weekly_report_tick(
+            target_weekday,
+            &today_str,
+            weekday,
+            unix_now(),
+            &mut last_sent_date,
+            &apprise,
+            &state,
+        )
+        .await;
+    }
+}
 
-        // Only send on the target weekday and only once per day.
-        if weekday != target_weekday {
-            continue;
+/// One hourly decision pass of [`weekly_report_loop`].
+async fn weekly_report_tick(
+    target_weekday: u8,
+    today_str: &str,
+    weekday: u8,
+    now_secs: i64,
+    last_sent_date: &mut Option<String>,
+    apprise: &Arc<Mutex<AppriseClient>>,
+    state: &birdnet_web::state::AppState,
+) {
+    // Only send on the target weekday and only once per day.
+    if weekday != target_weekday {
+        return;
+    }
+
+    if last_sent_date.as_deref() == Some(today_str) {
+        return; // Already sent today.
+    }
+    match state.run_blocking(move |s| already_sent(s, now_secs)).await {
+        Ok(true) => return,
+        Ok(false) => {}
+        Err(e) => {
+            // Unknown is not "not sent": try again next hour rather than
+            // risk a duplicate.
+            tracing::warn!(error = %e, "could not read when the weekly report was last sent");
+            return;
         }
+    }
 
-        if last_sent_date.as_deref() == Some(&today_str) {
-            continue; // Already sent today.
-        }
-        let now_secs = unix_now();
-        match state.run_blocking(move |s| already_sent(s, now_secs)).await {
-            Ok(true) => continue,
-            Ok(false) => {}
-            Err(e) => {
-                // Unknown is not "not sent": try again next hour rather than
-                // risk a duplicate.
-                tracing::warn!(error = %e, "could not read when the weekly report was last sent");
-                continue;
-            }
-        }
+    tracing::info!(date = %today_str, "sending weekly detection report");
 
-        tracing::info!(date = %today_str, "sending weekly detection report");
-
-        match state.run_blocking(build_weekly_report).await {
-            Ok((title, body)) => {
-                let mut client = apprise.lock().await;
-                // Operational, not routine: a report sent once a week must not
-                // lose the minute's send budget to a dawn chorus. It used to,
-                // and the skip came back as `Ok(())`, so `last_sent_date` was
-                // stamped and that week's report was never attempted again.
-                if let Err(e) = client
-                    .send_operational_alert(&title, &body, NotifyType::Info)
-                    .await
-                {
-                    tracing::warn!(error = %e, "weekly report notification failed");
-                } else {
-                    tracing::info!("weekly report sent");
-                    if let Err(e) = state.run_blocking(move |s| record_sent(s, now_secs)).await {
-                        tracing::warn!(error = %e, "weekly report sent but not recorded; a restart today would send it again");
-                    }
-                    last_sent_date = Some(today_str);
+    match state.run_blocking(build_weekly_report).await {
+        Ok((title, body)) => {
+            let mut client = apprise.lock().await;
+            // Operational, not routine: a report sent once a week must not
+            // lose the minute's send budget to a dawn chorus. It used to,
+            // and the skip came back as `Ok(())`, so `last_sent_date` was
+            // stamped and that week's report was never attempted again.
+            if let Err(e) = client
+                .send_operational_alert(&title, &body, NotifyType::Info)
+                .await
+            {
+                tracing::warn!(error = %e, "weekly report notification failed");
+            } else {
+                tracing::info!("weekly report sent");
+                if let Err(e) = state.run_blocking(move |s| record_sent(s, now_secs)).await {
+                    tracing::warn!(error = %e, "weekly report sent but not recorded; a restart today would send it again");
                 }
+                *last_sent_date = Some(today_str.to_owned());
             }
-            Err(e) => {
-                tracing::warn!(error = %e, "failed to build weekly report");
-            }
+        }
+        Err(e) => {
+            tracing::warn!(error = %e, "failed to build weekly report");
         }
     }
 }
@@ -357,5 +377,114 @@ mod tests {
         let (title, body) = build_weekly_report(&state).unwrap();
         assert!(title.contains("0 detections"));
         assert!(body.contains("Top species"));
+    }
+
+    #[tokio::test]
+    async fn start_scheduler_ignores_disabled_and_unknown_schedules() {
+        let state = seeded_state(&[]);
+        let apprise = Arc::new(Mutex::new(
+            AppriseClient::new(
+                "http://127.0.0.1:9/notify",
+                birdnet_integrations::apprise::NotifyConfig::default(),
+            )
+            .unwrap(),
+        ));
+        start_weekly_report_scheduler("disabled", Arc::clone(&apprise), state.clone());
+        start_weekly_report_scheduler("funday", apprise, state);
+    }
+
+    #[tokio::test]
+    async fn weekly_report_tick_handles_weekday_send_dedup_and_failures() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_bg = Arc::clone(&hits);
+        // First request fails with 400 (non-retryable), second succeeds with 200.
+        let stub = tokio::spawn(async move {
+            for status in ["400 Bad Request", "200 OK"] {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    return;
+                };
+                let mut buf = [0_u8; 4096];
+                let _ = sock.read(&mut buf).await;
+                hits_bg.fetch_add(1, Ordering::SeqCst);
+                let resp = format!("HTTP/1.1 {status}\r\nContent-Length: 2\r\n\r\nok");
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let state = seeded_state(&[("Pica pica", "Eurasian Magpie")]);
+        let apprise = Arc::new(Mutex::new(
+            AppriseClient::new(
+                &format!("http://127.0.0.1:{port}/notify"),
+                birdnet_integrations::apprise::NotifyConfig::default(),
+            )
+            .unwrap(),
+        ));
+        let now = 1_789_950_600;
+        let mut last_sent = None;
+
+        // Wrong weekday: does nothing.
+        weekly_report_tick(0, "2026-09-20", 6, now, &mut last_sent, &apprise, &state).await;
+        assert_eq!(hits.load(Ordering::SeqCst), 0);
+        assert!(last_sent.is_none());
+
+        // Matching weekday, first attempt gets 500: must not stamp last_sent or DB.
+        weekly_report_tick(6, "2026-09-20", 6, now, &mut last_sent, &apprise, &state).await;
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+        assert!(last_sent.is_none());
+        assert!(!already_sent(&state, now).unwrap());
+
+        // Retry gets 200 OK: stamps last_sent and DB.
+        weekly_report_tick(6, "2026-09-20", 6, now, &mut last_sent, &apprise, &state).await;
+        assert_eq!(hits.load(Ordering::SeqCst), 2);
+        assert_eq!(last_sent.as_deref(), Some("2026-09-20"));
+        assert!(already_sent(&state, now + 60).unwrap());
+
+        // Repeat same day skipped via in-memory guard.
+        weekly_report_tick(
+            6,
+            "2026-09-20",
+            6,
+            now + 60,
+            &mut last_sent,
+            &apprise,
+            &state,
+        )
+        .await;
+        assert_eq!(hits.load(Ordering::SeqCst), 2);
+
+        // Simulated restart (fresh last_sent = None) skipped via DB record.
+        let mut restarted = None;
+        weekly_report_tick(
+            6,
+            "2026-09-20",
+            6,
+            now + 120,
+            &mut restarted,
+            &apprise,
+            &state,
+        )
+        .await;
+        assert_eq!(hits.load(Ordering::SeqCst), 2);
+        assert!(restarted.is_none());
+
+        // Unreadable DB skips safely without trying to send.
+        state.with_db(|c| c.execute("DROP TABLE maintenance_runs", []).unwrap());
+        weekly_report_tick(
+            6,
+            "2026-09-27",
+            6,
+            now + 7 * 86_400,
+            &mut restarted,
+            &apprise,
+            &state,
+        )
+        .await;
+        assert_eq!(hits.load(Ordering::SeqCst), 2);
+        stub.await.unwrap();
     }
 }

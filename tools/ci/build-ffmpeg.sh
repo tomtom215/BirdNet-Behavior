@@ -53,9 +53,11 @@ make -j"$(nproc)"
 make install
 
 "$prefix/bin/ffmpeg" -hide_banner -version | head -1
+encoders=$("$prefix/bin/ffmpeg" -hide_banner -encoders)
 for encoder in libmp3lame libvorbis flac; do
-  "$prefix/bin/ffmpeg" -hide_banner -encoders | grep -qw "$encoder" \
+  grep -qw "$encoder" <<<"$encoders" \
     || { echo "ffmpeg was built without the $encoder encoder" >&2; exit 1; }
 done
-"$prefix/bin/ffmpeg" -hide_banner -filters | grep -qw afreqshift \
+filters=$("$prefix/bin/ffmpeg" -hide_banner -filters)
+grep -qw afreqshift <<<"$filters" \
   || { echo "ffmpeg was built without the afreqshift filter" >&2; exit 1; }

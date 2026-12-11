@@ -1,0 +1,25 @@
+# cargo-nextest configuration shared by local runs and CI.
+#
+# Most crates' tests are lightweight in-process checks that scale linearly across
+# all cores. The root `birdnet-behavior` integration tests (`tests/`), however,
+# spawn real `birdnet-behavior` child processes that each open a bundled DuckDB
+# catalog, load ONNX Runtime, and bind TCP sockets; launching 20+ of them at once
+# causes severe DuckDB catalog contention and spurious startup timeouts.
+# Bounding those child-spawning tests keeps the suite fast and deterministic.
+
+[test-groups.station-spawn]
+max-threads = 4
+
+[test-groups.station-spawn-ci]
+max-threads = 2
+
+[[profile.default.overrides]]
+filter = 'package(birdnet-behavior) & kind(test)'
+test-group = 'station-spawn'
+
+[profile.ci]
+fail-fast = false
+
+[[profile.ci.overrides]]
+filter = 'package(birdnet-behavior) & kind(test)'
+test-group = 'station-spawn-ci'

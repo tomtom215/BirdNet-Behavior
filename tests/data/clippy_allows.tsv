@@ -43,7 +43,6 @@ crates/birdnet-core/src/detection/dynamic_threshold/mod.rs	1
 crates/birdnet-core/src/detection/pipeline.rs	8
 crates/birdnet-core/src/detection/privacy.rs	1
 crates/birdnet-core/src/detection/types.rs	1
-crates/birdnet-core/src/inference/model.rs	5
 crates/birdnet-core/src/inference/species_filter.rs	1
 crates/birdnet-core/tests/clips_span_segment_boundaries.rs	4
 crates/birdnet-core/tests/soundlevel_accuracy.rs	1
@@ -168,9 +167,9 @@ crates/birdnet-web/src/routes/spectrogram_ws.rs	1
 crates/birdnet-web/src/routes/websocket.rs	1
 crates/birdnet-web/src/session.rs	2
 crates/birdnet-web/src/system_info.rs	5
-crates/birdnet-web/tests/every_route_the_api_serves_is_in_the_openapi_document.rs	1
-crates/birdnet-web/tests/the_api_can_change_the_station.rs	1
-crates/birdnet-web/tests/the_chart_palette_can_be_told_apart.rs	1
+crates/birdnet-web/tests/suite/every_route_the_api_serves_is_in_the_openapi_document.rs	1
+crates/birdnet-web/tests/suite/the_api_can_change_the_station.rs	1
+crates/birdnet-web/tests/suite/the_chart_palette_can_be_told_apart.rs	1
 src/capture/uptime.rs	1
 src/doctor/clock.rs	2
 src/doctor/config.rs	1

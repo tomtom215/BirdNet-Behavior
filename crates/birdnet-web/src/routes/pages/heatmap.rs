@@ -665,4 +665,23 @@ mod tests {
         assert!(svg.contains("Detections&#9;20"), "{svg}");
         assert!(svg.contains("sunrise 06:30"), "{svg}");
     }
+
+    /// Regression for the Pi 4B SIGABRT crash: a station with recorded
+    /// listening effort and zero detections has `n_days == 0`, which used to
+    /// call `first_date(today, 0) -> tomorrow` and panic `BTreeMap::range`.
+    #[test]
+    fn streamgraph_handles_zero_detections_with_recording_effort() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = AppState::new(dir.path().join("birds.db")).unwrap();
+        state.with_db(|conn| {
+            conn.execute(
+                "INSERT INTO recording_effort (date, source, seconds)
+                 VALUES (date('now','localtime'), 'src_seed_1', 300.0)",
+                [],
+            )
+            .unwrap();
+        });
+        let html = compute_streamgraph(&state, 30).expect("renders without panicking");
+        assert!(!html.is_empty());
+    }
 }

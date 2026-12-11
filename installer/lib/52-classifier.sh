@@ -17,7 +17,7 @@
 #      (a station restored from a backup of its data without its config), V3.0:
 #      the same "never switch under a history" rule, applied to the evidence
 #      that is left.
-#   4. Otherwise the default, BirdNET V2.4.
+#   4. Otherwise the default, BirdNET+ V3.0.1 (`DEFAULT_CLASSIFIER`).
 # ---------------------------------------------------------------------------
 
 # Where an operator reads how the two classifiers differ and how to move a
@@ -50,15 +50,15 @@ select_classifier() {
             ;;
         birdnet-v3)
             CLASSIFIER="${V3_MODEL_ID}"
-            CLASSIFIER_NAME="BirdNET+ V3.0"
+            CLASSIFIER_NAME="BirdNET+ V3.0.1"
             MODEL_FILE="${V3_MODEL_FILE}"
             LABELS_FILE="${V3_LABELS_FILE}"
             FILTER_ID="${V3_GEOMODEL_ID}"
-            MODEL_SIZE_HINT="~541 MB"
-            REQUIRED_FREE_MB=1100
+            MODEL_SIZE_HINT="~174 MB"
+            REQUIRED_FREE_MB=750
             ;;
         *)
-            fatal "Unknown classifier '$1'. Choose ${CLASSIFIER_V24} (the default) or ${CLASSIFIER_V3}."
+            fatal "Unknown classifier '$1'. Choose ${CLASSIFIER_V3} (the default) or ${CLASSIFIER_V24}."
             ;;
     esac
 }
@@ -84,7 +84,7 @@ config_value() {
 resolve_classifier() {
     local requested="${CLASSIFIER_REQUEST}"
     if [ -n "${requested}" ] && ! valid_classifier_id "${requested}"; then
-        fatal "Unknown classifier '${requested}'. Choose ${CLASSIFIER_V24} (the default) or ${CLASSIFIER_V3}."
+        fatal "Unknown classifier '${requested}'. Choose ${CLASSIFIER_V3} (the default) or ${CLASSIFIER_V24}."
     fi
 
     local chosen how kept_model=""
@@ -102,6 +102,9 @@ resolve_classifier() {
     elif [ -f "${MODEL_DIR}/${V3_MODEL_FILE}" ] || [ -f "${MODEL_DIR}/${V3_LEGACY_MODEL_FILE}" ]; then
         how="v3-files"
         chosen="${CLASSIFIER_V3}"
+    elif [ -f "${MODEL_DIR}/${V24_MODEL_FILE}" ]; then
+        how="v24-files"
+        chosen="${CLASSIFIER_V24}"
     else
         how="default"
         chosen="${DEFAULT_CLASSIFIER}"
@@ -139,10 +142,17 @@ resolve_classifier() {
             info "  a station restored from a backup must not change networks under its history."
             info "  Pass --classifier ${CLASSIFIER_V24} to use BirdNET V2.4 instead."
             ;;
+        v24-files)
+            CLASSIFIER_SUMMARY="$(classifier_summary "${chosen}")"
+            info "Classifier: ${CLASSIFIER_SUMMARY}."
+            info "  The BirdNET V2.4 model is already in ${MODEL_DIR} and there is no ${CONFIG_FILE}, so this keeps it:"
+            info "  a station restored from a backup must not change networks under its history."
+            info "  Pass --classifier ${CLASSIFIER_V3} to use BirdNET+ V3.0.1 instead."
+            ;;
         default)
             CLASSIFIER_SUMMARY="$(classifier_summary "${chosen}")"
             info "Classifier: ${CLASSIFIER_SUMMARY}."
-            info "  (the default; pass --classifier ${CLASSIFIER_V3} on a new install for the BirdNET+ V3.0 preview.)"
+            info "  (the default; pass --classifier ${CLASSIFIER_V24} on a new install for BirdNET-Pi V2.4 parity.)"
             ;;
     esac
 }
@@ -151,7 +161,7 @@ resolve_classifier() {
 classifier_summary() {
     case "$1" in
         birdnet-v24) printf '%s' "BirdNET V2.4 + range filter v2 — the network BirdNET-Pi and birdnet-go run" ;;
-        *)           printf '%s' "BirdNET+ V3.0 preview — a different network from BirdNET-Pi's; its detections differ by design" ;;
+        *)           printf '%s' "BirdNET+ V3.0.1 + Geomodel V4.0 (Apache-2.0, 12K species)" ;;
     esac
 }
 

@@ -228,7 +228,15 @@ pub fn hourly(o: &Hourly<'_>) -> String {
 
     // Room above the plot for the "now" pill and a note beside the busiest bar; under it, the hour
     // labels and (with a location) the rail the sun travels along and its two captions.
-    let head = HOURLY_HEAD;
+    // Desktop-only drawings (`.viz-chart--wide`, hidden below 640 px) keep `HOURLY_HEAD` so
+    // Today's 960x272 placeholder aspect ratio and narrow-vs-wide height ordering stay intact;
+    // single-drawing charts shown on phones reserve room for `chart-text.js` enlarging the
+    // peak note (`ck-note`, baseline at `tip_y - 12`, authored 13 px) inside `div.viz-scroll`.
+    let head = if o.class.contains("viz-chart--wide") {
+        HOURLY_HEAD
+    } else {
+        kit::top_headroom(12.0, 13.0, w, 300.0).max(HOURLY_HEAD)
+    };
     let axis_rows = if o.solar.is_some() {
         HOURLY_AXIS_SOLAR
     } else {
@@ -760,7 +768,17 @@ pub fn daily(o: &Daily<'_>) -> String {
     let slot = plot_w / n as f64;
     let bar_w = (slot * 0.66).min(24.0);
     let y = Linear::new((0.0, top), (plot_h, 0.0));
-    let head = 14.0;
+    // Room above `y = 0` for the peak count (`y - 5`) and the mean-line
+    // fallback label (`y = -3`). Single-drawing charts shown on mobile need
+    // headroom for `chart-text.js` enlarging 10-unit labels to 9.5 CSS px on a
+    // ~300 px card; desktop-only `.viz-chart--wide` drawings are hidden below
+    // 640 px so their minimum rendered width is ~600 px.
+    let min_card_px = if o.class.contains("viz-chart--wide") {
+        600.0
+    } else {
+        300.0
+    };
+    let head = kit::top_headroom(5.0, 10.0, w, min_card_px).max(18.0);
     let h_total = head + plot_h + 22.0;
     let counted: Vec<i64> = o
         .days
@@ -1239,7 +1257,10 @@ mod tests {
     /// the hours around the sun and the temperature line are `ck-cink`, not `ck-c1` and
     /// `ck-c5` (before it: `(13278, 16_920_649_687_254_706_049)`). Then UIC-26: with this sun the
     /// evening hours in the stronger ink are 17-20 and not 18-21, and the key under the chart names them
-    /// (before it: `(13292, 861_900_518_338_093_380)`).
+    /// (before it: `(13292, 861_900_518_338_093_380)`). Then mobile headroom: single-drawing hour charts
+    /// reserve viewBox headroom above `y = 0` via `kit::top_headroom` so `chart-text.js` enlarging the peak
+    /// note on a 390 px phone never clips it against `div.viz-scroll` (`viewBox="0 -42 720 314"` instead of
+    /// `0 -30 720 302`; before it: `(13728, 14_811_197_866_716_694_081)`).
     #[test]
     fn the_hour_chart_is_pinned() {
         let temps = [
@@ -1256,7 +1277,7 @@ mod tests {
         let svg = hourly(&o);
         assert_eq!(
             super::super::kit::pin("hour-chart", &svg),
-            (13728, 14_811_197_866_716_694_081),
+            (13728, 8_078_429_047_127_342_691),
             "the hour chart changed"
         );
     }
@@ -1537,5 +1558,72 @@ mod tests {
             "{svg}"
         );
         assert!(!svg.contains("<b>Evil"), "{svg}");
+    }
+
+    /// On a mobile card (~310 px), `chart-text.js` enlarges 10-unit SVG text
+    /// up to 9.5 CSS px (`want = w * 9.5 / 310` viewBox units). When the peak
+    /// bar reaches the axis ceiling (e.g. 49 against a ceiling of 50 on the
+    /// 560-unit weekly report chart), the viewBox headroom above `y = 0` must
+    /// hold the enlarged peak label without clipping above `div.viz-scroll`.
+    #[test]
+    fn daily_chart_headroom_fits_mobile_enlarged_peak_label() {
+        let days: Vec<(String, i64)> = vec![
+            ("2026-12-07".into(), 12),
+            ("2026-12-08".into(), 49),
+            ("2026-12-09".into(), 0),
+            ("2026-12-10".into(), 0),
+            ("2026-12-11".into(), 0),
+            ("2026-12-12".into(), 0),
+            ("2026-12-13".into(), 0),
+        ];
+        let svg = daily(&Daily {
+            id: "weekly-days",
+            name: "Detections per day this week",
+            desc: "Weekly counts",
+            unit: "detections",
+            days: &days,
+            width: 560.0,
+            plot_h: 120.0,
+            listened: None,
+            mean_line: true,
+            future_from: Some(2),
+            weekday_labels: true,
+            table: false,
+            class: "",
+        });
+        // Extract viewBox="0 -{head} 560 {h_total}" and verify headroom >= 26.
+        let marker = r#"viewBox="0 -"#;
+        let start = svg.find(marker).expect("viewBox with negative top") + marker.len();
+        let end = svg[start..].find(' ').expect("space after head") + start;
+        let head: f64 = svg[start..end].parse().expect("numeric head");
+        assert!(
+            head >= 28.0,
+            "560-unit daily chart needs >= 28 viewBox units of headroom for mobile-scaled peak labels, got {head}"
+        );
+        assert!(svg.contains(">49</text>"), "{svg}");
+    }
+
+    /// Single-drawing wide hourly charts (like heatmap's 760-unit chart) scale down on mobile
+    /// inside `div.viz-scroll`, so they reserve headroom for the enlarged peak note (`y = -12`
+    /// when `max == top`); desktop-only `.viz-chart--wide` charts stay at `HOURLY_HEAD`.
+    #[test]
+    fn hourly_chart_headroom_scales_for_single_drawing_and_preserves_wide_pair() {
+        let mut counts = [0_i64; 24];
+        counts[6] = 100;
+        let mut single = opts(counts);
+        single.width = 760.0;
+        let svg_single = hourly(&single);
+        assert!(
+            svg_single.contains(r#"viewBox="0 -44 760 "#),
+            "760-unit mobile-visible hourly chart should reserve 44 units above y=0: {svg_single}"
+        );
+        let mut desktop_only = opts(counts);
+        desktop_only.width = 960.0;
+        desktop_only.class = " viz-chart--wide";
+        let svg_wide = hourly(&desktop_only);
+        assert!(
+            svg_wide.contains(r#"viewBox="0 -30 960 "#),
+            "desktop-only wide hourly chart keeps HOURLY_HEAD=30: {svg_wide}"
+        );
     }
 }

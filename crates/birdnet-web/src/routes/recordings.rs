@@ -49,7 +49,7 @@ pub(crate) async fn serve_recording(
     Path(filename): Path<String>,
     headers: HeaderMap,
 ) -> Response {
-    if !is_safe_filename(&filename) {
+    if !is_safe_filename(&filename) || !is_audio_extension(&filename) {
         return (StatusCode::BAD_REQUEST, "invalid filename").into_response();
     }
 
@@ -68,11 +68,15 @@ pub(crate) async fn serve_recording(
         return (StatusCode::FORBIDDEN, "access denied").into_response();
     }
 
-    let Ok(file) = File::open(&canonical).await else {
+    let Ok(meta) = tokio::fs::metadata(&canonical).await else {
         return (StatusCode::NOT_FOUND, "recording not found").into_response();
     };
-    let Ok(meta) = file.metadata().await else {
-        return (StatusCode::INTERNAL_SERVER_ERROR, "cannot stat recording").into_response();
+    // Inspect the already-awaited `Metadata` in memory (no filesystem stat).
+    if !std::fs::Metadata::is_file(&meta) {
+        return (StatusCode::FORBIDDEN, "access denied").into_response();
+    }
+    let Ok(file) = File::open(&canonical).await else {
+        return (StatusCode::NOT_FOUND, "recording not found").into_response();
     };
     let total = meta.len();
     let content_type = content_type_for(&filename);

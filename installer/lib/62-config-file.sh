@@ -127,12 +127,13 @@ write_config() {
     # and its labels. The two are not interchangeable (see 10-config.sh).
     local geo_model_line="# METADATA_MODEL_PATH="
     local geo_labels_line="# METADATA_LABELS_PATH="
-    local filter_lines occurrence_prose detection_prose
+    local filter_lines occurrence_prose detection_prose sf_thresh_line
     if [ "${CLASSIFIER:-}" = "${CLASSIFIER_V24}" ]; then
         if [ "${RANGE_FILTER_INSTALLED:-0}" = "1" ]; then
             geo_model_line="METADATA_MODEL_PATH=${MODEL_DIR}/${V24_RANGE_FILE}"
         fi
         filter_lines="${geo_model_line}"
+        sf_thresh_line="# SF_THRESH=0.03           # occurrence threshold; no effect while the filter is off"
         occurrence_prose=$'# Drops species that do not occur near this station at this time of year. Needs
 # both of the following; the installer fetches the second for you, and the
 # setting below is live when it succeeded, commented out when it did not.
@@ -159,25 +160,29 @@ write_config() {
             geo_labels_line="METADATA_LABELS_PATH=${MODEL_DIR}/${GEOMODEL_LABELS_FILE}"
         fi
         filter_lines="${geo_model_line}"$'\n'"${geo_labels_line}"
+        sf_thresh_line="# SF_THRESH=0.10           # occurrence threshold (default 0.10 for Geomodel V4.0); no effect while the filter is off"
         occurrence_prose=$'# Drops species that do not occur near this station at this time of year. Needs
 # all three of the following; the installer fetches the last two for you, and
 # the two settings below are live when it succeeded, commented out when it did
 # not.
 #   1. station coordinates (set above, or on the dashboard)
-#   2. METADATA_MODEL_PATH   — the BirdNET geomodel (ONNX)
+#   2. METADATA_MODEL_PATH   — the BirdNET+ Geomodel V4.0 (ONNX)
 #   3. METADATA_LABELS_PATH  — that model\'s own label file
-# The geomodel scores a different species list from the classifier (12 012
-# against 11 560), so the label file is what maps one onto the other; omit it
-# only for a metadata model indexed identically to the classifier, which the
-# station verifies at startup and refuses if it does not hold.
+# The geomodel scores a different species list from the classifier (17 612
+# against 11 725), joined deterministically by birdnet_id via its label file;
+# omit METADATA_LABELS_PATH only for a metadata model indexed identically to
+# the classifier, which the station verifies at startup.
 # Run `birdnet-behavior --doctor` to see which of the three is missing.'
-        detection_prose=$'# CONFIDENCE=0.70          # 0.0–1.0, default 0.70 (detections below this are discarded).
+        detection_prose=$'# BirdNET+ V3.0.1 defaults, shown commented because they are what you get when
+# you set nothing.
+# CONFIDENCE=0.50          # 0.0–1.0, default 0.50 for V3.0.1 (detections below this are discarded).
 #                          # The setup wizard asks for this on first login; note
 #                          # that unlike SF_THRESH, 0 does not mean "disabled" —
 #                          # it records every window as a detection.
-# SENSITIVITY=1.25         # 0.5–1.5, default 1.25 (V2.4 models only; V3.0 ignores it)
+# SENSITIVITY=1.0          # 0.5–1.5, default 1.0 for V3.0.1 (1.0 = calibrated scores untouched; >1.0 more detections)
 # OVERLAP=0.0              # seconds of overlap between analysis windows
-# PRIVACY_RANK=10          # BirdNET-Pi\'s human-sound rule: drop a window (and its neighbours) when a human sound ranks in the model\'s top 10 classes; 0 = off
+# PRIVACY_THRESHOLD=0.25   # calibrated human-sound probability cutoff for V3.0.1 (replaces V2.4\'s top-10 rank rule; 0.0 = off)
+# PRIVACY_RANK=0           # top-N rank rule (off by default on V3.0.1; 10 on V2.4)
 # DATABASE_LANG=en'
     fi
 
@@ -235,7 +240,7 @@ ${detection_prose}
 # --- Species occurrence filtering ---
 ${occurrence_prose}
 ${filter_lines}
-# SF_THRESH=0.03           # occurrence threshold; no effect while the filter is off
+${sf_thresh_line}
 
 # --- Disk management ---
 # MAX_FILES_SPECIES=0      # 0 = keep all recordings per species; set e.g. 100 to cap
@@ -289,7 +294,9 @@ EOF
     # the names an earlier installer gave them; the binary adopted them, and
     # nothing names the old ones now.
     move_config_off_legacy_names
-    if [ "${GEOMODEL_INSTALLED:-0}" = "1" ] || [ "${RANGE_FILTER_INSTALLED:-0}" = "1" ]; then
+    if [ "${GEOMODEL_INSTALLED:-0}" = "1" ]; then
+        success "Species occurrence filtering is ON (threshold SF_THRESH, default 0.10)."
+    elif [ "${RANGE_FILTER_INSTALLED:-0}" = "1" ]; then
         success "Species occurrence filtering is ON (threshold SF_THRESH, default 0.03)."
     fi
 }

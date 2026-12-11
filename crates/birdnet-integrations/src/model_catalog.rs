@@ -85,13 +85,16 @@ pub use policy::{
 };
 pub use record::{FileState, InstallState, Rehash};
 
-/// The catalogue id of the classifier a new station runs: BirdNET V2.4, the
-/// network BirdNET-Pi and birdnet-go run.
-pub const DEFAULT_CLASSIFIER_ID: &str = "birdnet-v24";
+/// The catalogue id of the classifier a new station runs: BirdNET+ V3.0.1
+/// Global 12K FP16.
+///
+/// BirdNET V2.4 (`birdnet-v24`) remains available for BirdNET-Pi parity and
+/// existing stations.
+pub const DEFAULT_CLASSIFIER_ID: &str = "birdnet-v3";
 
 /// The catalogue id of the species-occurrence ("range") filter that pairs with
-/// [`DEFAULT_CLASSIFIER_ID`].
-pub const DEFAULT_RANGE_FILTER_ID: &str = "birdnet-v24-range-v2";
+/// [`DEFAULT_CLASSIFIER_ID`]: BirdNET+ Geomodel V4.0 Global 17K FP16.
+pub const DEFAULT_RANGE_FILTER_ID: &str = "birdnet-v3-geomodel";
 
 /// The catalogue id of the BirdNET+ V3.0 classifier.
 pub const V3_CLASSIFIER_ID: &str = "birdnet-v3";
@@ -242,88 +245,149 @@ impl CatalogEntry {
 pub const CATALOG: &[CatalogEntry] = &[
     CatalogEntry {
         id: "birdnet-v3",
-        name: "BirdNET+ V3.0 preview3 (global, 11K species)",
-        model_url: "https://zenodo.org/api/records/18247420/files/\
-                    BirdNET+_V3.0-preview3_Global_11K_FP32.onnx/content",
-        mirror_urls: &[
-            "https://github.com/tomtom215/BirdNet-Behavior/releases/download/\
-                        models-v3.0-preview3/BirdNET%2B_V3.0-preview3_Global_11K_FP32.onnx",
-        ],
-        source: "BirdNET+ V3.0 developer preview 3 (Lasseck, Eibl, Klinck, Kahl; K. Lisa Yang \
-                 Center for Conservation Bioacoustics), published on Zenodo (record 18247420); \
-                 mirrored in this project's models-v3.0-preview3 release",
-        licence: Some("CC BY-SA 4.0"),
-        licence_cited_from: "the models-v3.0-preview3 release notes written by \
-                             .github/workflows/publish-model.yml (\"licensed CC-BY-SA-4.0\", \
-                             pointing to the upstream record's TERMS_OF_USE.txt), and \
-                             docs/book/reference/taxonomy-overlap.md for its labels",
-        model_sha256: "2a0f9efba1a98e3193ad3dfcb8323116a7de88e39545f3619a7ea46e3bb7d743",
-        model_bytes: 541_391_777,
-        legacy_model_name: Some("BirdNET+_V3.0-preview3_Global_11K_FP32.onnx"),
+        name: "BirdNET+ V3.0.1 (global, 12K species, FP16)",
+        model_url: "https://zenodo.org/api/records/24362980/files/\
+                    BirdNET+_V3.0_Global_12K_FP16.onnx/content",
+        mirror_urls: &[],
+        source: "BirdNET+ V3.0.1 Global 12K (Lasseck, Eibl, Klinck, Kahl; K. Lisa Yang \
+                 Center for Conservation Bioacoustics), published on Zenodo (DOI \
+                 10.5281/zenodo.24362980)",
+        licence: Some("Apache-2.0"),
+        licence_cited_from: "Zenodo record 24362980 metadata (license: apache2.0, \
+                             MODEL_LICENSE.txt) and ACCEPTABLE_USE.txt (guidance only), \
+                             read 2026-12-06",
+        model_sha256: "ae9c42ae50e39f4d70fb1e5a90549456f8357a183450b60afb88d3f1061f8928",
+        model_bytes: 173_871_766,
+        legacy_model_name: Some("BirdNET+_V3.0_Global_12K_FP16.onnx"),
         labels_url: Some(
-            "https://zenodo.org/api/records/18247420/files/\
-             BirdNET+_V3.0-preview3_Global_11K_Labels.csv/content",
+            "https://zenodo.org/api/records/24362980/files/\
+             BirdNET+_V3.0_Global_12K_Labels.csv/content",
         ),
-        labels_mirror_urls: &[
-            "https://github.com/tomtom215/BirdNet-Behavior/releases/download/\
-                               models-v3.0-preview3/BirdNET%2B_V3.0-preview3_Global_11K_Labels.csv",
-        ],
+        labels_mirror_urls: &[],
         labels_embedded: None,
-        labels_sha256: Some("8124b0ea2d187104c5e2cd95a0f937165647e20349c8fd34d4d5ef991821f8f0"),
-        labels_bytes: 809_172,
+        labels_sha256: Some("88d976477fac81127ac8ac4c215c37749d0a6537944112ea606d321317cb7640"),
+        labels_bytes: 8_007_144,
         labels_ext: "csv",
-        legacy_labels_name: Some("BirdNET+_V3.0-preview3_Global_11K_Labels.csv"),
+        legacy_labels_name: Some("BirdNET+_V3.0_Global_12K_Labels.csv"),
         labels_also_accepted: &[],
         sample_rate: 32_000,
         usage: Use::Classifier,
         pairs_with: None,
-        notes: "Preview release. Reports a dynamic input shape, which resolves \
-                to 4.5 s windows at 32 kHz. Pair it with birdnet-v3-geomodel.",
+        notes: "Default classifier (BirdNET+ V3.0.1 Global 12K, FP16 mixed-precision with \
+                f32 I/O). Runs 3.0 s windows at 32 kHz over 11 725 classes (9 788 birds, \
+                insects, amphibians, mammals, and 16 non-animal sound classes excluded \
+                from wildlife detections). Pair it with birdnet-v3-geomodel.",
     },
     CatalogEntry {
         id: "birdnet-v3-geomodel",
-        name: "BirdNET+ Geomodel V3.0.2 species-occurrence filter (global, 12K species)",
-        model_url: "https://github.com/birdnet-team/geomodel/releases/download/v3.0.2/\
-                    BirdNET+_Geomodel_V3.0.2_Global_12K_FP32.onnx",
-        mirror_urls: &[
-            "https://github.com/tomtom215/BirdNet-Behavior/releases/download/\
-                        models-v3.0-preview3/BirdNET%2B_Geomodel_V3.0.2_Global_12K_FP32.onnx",
-        ],
-        source: "The BirdNET geomodel V3.0.2 (Stefan Kahl, K. Lisa Yang Center for Conservation \
-                 Bioacoustics), published in the v3.0.2 release of \
-                 github.com/birdnet-team/geomodel; mirrored in this project's \
-                 models-v3.0-preview3 release",
-        licence: Some("CC BY-SA 4.0, with prohibited uses (poaching; any military purpose)"),
-        licence_cited_from: "MODEL_LICENSE.txt in the v3.0.2 release of \
-                             github.com/birdnet-team/geomodel, read 2026-11-25 (\"licensed under \
-                             Creative Commons Attribution-ShareAlike 4.0 International\", and its \
-                             PROHIBITED USES section)",
-        model_sha256: "b151f680a47de5371f39b3df129aea5946ac6baa039582274f833b42eaf992ea",
-        model_bytes: 14_700_313,
-        legacy_model_name: Some("BirdNET+_Geomodel_V3.0.2_Global_12K_FP32.onnx"),
+        name: "BirdNET+ Geomodel V4.0 species-occurrence filter (global, 17K species, FP16)",
+        model_url: "https://github.com/birdnet-team/geomodel/releases/download/v4.0/\
+                    BirdNET+_Geomodel_V4.0_Global_17K_FP16.onnx",
+        mirror_urls: &[],
+        source: "The BirdNET+ Geomodel V4.0 Global 17K (Stefan Kahl, K. Lisa Yang Center for \
+                 Conservation Bioacoustics), published in release v4.0 of \
+                 github.com/birdnet-team/geomodel",
+        licence: Some("Apache-2.0"),
+        licence_cited_from: "LICENSE-MODELS.md in release v4.0 of \
+                             github.com/birdnet-team/geomodel, read 2026-12-06 (\"Apache \
+                             License 2.0 — Model Weights and Artifacts\"; ACCEPTABLE_USE.md \
+                             is non-binding guidance)",
+        model_sha256: "ba77c7e49da88e8aa9874edd9e414e10917e250073b1870d989fa50969be5496",
+        model_bytes: 18_997_413,
+        legacy_model_name: Some("BirdNET+_Geomodel_V4.0_Global_17K_FP16.onnx"),
         labels_url: Some(
-            "https://github.com/birdnet-team/geomodel/releases/download/v3.0.2/\
-             BirdNET+_Geomodel_V3.0.2_Global_12K_Labels.txt",
+            "https://github.com/birdnet-team/geomodel/releases/download/v4.0/\
+             BirdNET+_Geomodel_V4.0_Global_17K_Labels.txt",
         ),
-        labels_mirror_urls: &[
-            "https://github.com/tomtom215/BirdNet-Behavior/releases/download/\
-                               models-v3.0-preview3/BirdNET%2B_Geomodel_V3.0.2_Global_12K_Labels.txt",
-        ],
+        labels_mirror_urls: &[],
         labels_embedded: None,
-        labels_sha256: Some("c15818db07e55978d909a9bcd916cd0615b0183f789227d9516059151787c784"),
-        labels_bytes: 571_793,
+        labels_sha256: Some("d29ac5169565bc26c89ec406bc969937622f0e41500ef9a40b959a1ec5e83615"),
+        labels_bytes: 851_671,
         labels_ext: "txt",
-        legacy_labels_name: Some("BirdNET+_Geomodel_V3.0.2_Global_12K_Labels.txt"),
+        legacy_labels_name: Some("BirdNET+_Geomodel_V4.0_Global_17K_Labels.txt"),
         labels_also_accepted: &[],
         sample_rate: 0,
         usage: Use::RangeFilter,
         pairs_with: Some("birdnet-v3"),
-        notes: "Takes latitude, longitude and the week and returns, for each of 12 012 \
-                species, how likely it is to occur there. It scores a different list \
-                from the V3.0 classifier's, so its own labels file is what maps one \
-                onto the other: set METADATA_LABELS_PATH to it as well. FP32 rather \
-                than FP16: upstream's recommended variant, and twice as fast to load. \
+        notes: "Takes latitude, longitude and week (1-48; week 0 evaluates all 48 weeks \
+                and takes elementwise max) and returns encounter probabilities for 17 612 \
+                BirdNET taxonomy v0.5 species. Joins to birdnet-v3 deterministically by \
+                birdnet_id (11 655 exact matches): set METADATA_LABELS_PATH to it as well. \
+                FP16 stores weights in float16 and computes in float32 I/O (~19 MB). \
                 Do not pair it with BirdNET V2.4; that has its own range filter.",
+    },
+    CatalogEntry {
+        id: "birdnet-v3-pruned",
+        name: "BirdNET+ V3.0.1 pruned (global, 12K species, FP16 — low RAM)",
+        model_url: "https://zenodo.org/api/records/24362980/files/\
+                    BirdNET+_V3.0_Global_12K_FP16_pruned.onnx/content",
+        mirror_urls: &[],
+        source: "BirdNET+ V3.0.1 Global 12K pruned (Lasseck, Eibl, Klinck, Kahl; K. Lisa Yang \
+                 Center for Conservation Bioacoustics), published on Zenodo (DOI \
+                 10.5281/zenodo.24362980)",
+        licence: Some("Apache-2.0"),
+        licence_cited_from: "Zenodo record 24362980 metadata (license: apache2.0, \
+                             MODEL_LICENSE.txt) and ACCEPTABLE_USE.txt (guidance only), \
+                             read 2026-12-06",
+        model_sha256: "feadeccc84feb021aeb9c51ec5288f6f5bd7065fe3773e2d48a69ea8a26b412a",
+        model_bytes: 72_317_224,
+        legacy_model_name: Some("BirdNET+_V3.0_Global_12K_FP16_pruned.onnx"),
+        labels_url: Some(
+            "https://zenodo.org/api/records/24362980/files/\
+             BirdNET+_V3.0_Global_12K_Labels.csv/content",
+        ),
+        labels_mirror_urls: &[],
+        labels_embedded: None,
+        labels_sha256: Some("88d976477fac81127ac8ac4c215c37749d0a6537944112ea606d321317cb7640"),
+        labels_bytes: 8_007_144,
+        labels_ext: "csv",
+        legacy_labels_name: Some("BirdNET+_V3.0_Global_12K_Labels.csv"),
+        labels_also_accepted: &[],
+        sample_rate: 32_000,
+        usage: Use::PrimaryReplacement,
+        pairs_with: None,
+        notes: "Low-RAM build of BirdNET+ V3.0.1 Global 12K (~72 MB on disk, ~324 MiB peak \
+                RSS vs ~578 MiB for full FP16, ~18% faster CPU inference) suited to 1 GB \
+                boards (Raspberry Pi 3B+, Pi Zero 2 W). Same 11 725 classes, 3.0 s @ 32 kHz \
+                windows, and 1 280-dim embeddings. Pure digital silence can score up to ~0.25, \
+                so keep CONFIDENCE >= 0.35 (default 0.50). Pair with birdnet-v3-geomodel-int8 \
+                or birdnet-v3-geomodel.",
+    },
+    CatalogEntry {
+        id: "birdnet-v3-geomodel-int8",
+        name: "BirdNET+ Geomodel V4.0 species-occurrence filter (global, 17K species, INT8 — low RAM)",
+        model_url: "https://github.com/birdnet-team/geomodel/releases/download/v4.0/\
+                    BirdNET+_Geomodel_V4.0_Global_17K_INT8.onnx",
+        mirror_urls: &[],
+        source: "The BirdNET+ Geomodel V4.0 Global 17K INT8 (Stefan Kahl, K. Lisa Yang Center \
+                 for Conservation Bioacoustics), published in release v4.0 of \
+                 github.com/birdnet-team/geomodel",
+        licence: Some("Apache-2.0"),
+        licence_cited_from: "LICENSE-MODELS.md in release v4.0 of \
+                             github.com/birdnet-team/geomodel, read 2026-12-06 (\"Apache \
+                             License 2.0 — Model Weights and Artifacts\"; ACCEPTABLE_USE.md \
+                             is non-binding guidance)",
+        model_sha256: "2fb2e30c276dbc67015d1b89e2daf8726525a3bc834ee9d641650846e15b6641",
+        model_bytes: 9_891_358,
+        legacy_model_name: Some("BirdNET+_Geomodel_V4.0_Global_17K_INT8.onnx"),
+        labels_url: Some(
+            "https://github.com/birdnet-team/geomodel/releases/download/v4.0/\
+             BirdNET+_Geomodel_V4.0_Global_17K_Labels.txt",
+        ),
+        labels_mirror_urls: &[],
+        labels_embedded: None,
+        labels_sha256: Some("d29ac5169565bc26c89ec406bc969937622f0e41500ef9a40b959a1ec5e83615"),
+        labels_bytes: 851_671,
+        labels_ext: "txt",
+        legacy_labels_name: Some("BirdNET+_Geomodel_V4.0_Global_17K_Labels.txt"),
+        labels_also_accepted: &[],
+        sample_rate: 0,
+        usage: Use::RangeFilter,
+        pairs_with: Some("birdnet-v3-pruned"),
+        notes: "INT8 quantized BirdNET+ Geomodel V4.0 (~9.9 MB on disk, mean abs diff 0.00008 \
+                vs FP16 across 11 655 aligned species). Designed for 1 GB boards alongside \
+                birdnet-v3-pruned (combined peak RSS ~324 MiB). Joins deterministically by \
+                birdnet_id: set METADATA_LABELS_PATH to it as well.",
     },
     CatalogEntry {
         id: "perch-v2",
@@ -369,7 +433,7 @@ pub const CATALOG: &[CatalogEntry] = &[
         usage: Use::Classifier,
         pairs_with: None,
         notes: "Materially better than BirdNET in the tropics. Wants 5 s windows \
-                at 32 kHz where BirdNET wants 4.5 s; the two run together, the chunk \
+                at 32 kHz where BirdNET wants 3 s; the two run together, the chunk \
                 cut to the longer window and stepped by the shorter. Beside the \
                 48 kHz BirdNET V2.4 each recording is also resampled to 32 kHz for \
                 it, which costs one more resample per recording. Set \
@@ -519,13 +583,28 @@ pub struct TaxonomyEdition {
 /// Every other label file's is not recorded: BirdNET V2.4's (neither its model
 /// card nor the BirdNET-Analyzer README, read 2026-11-25, names one), BirdNET+
 /// V3.0's and the geomodel's (nothing in this repository names one).
-pub const TAXONOMY_EDITIONS: &[TaxonomyEdition] = &[TaxonomyEdition {
-    labels_sha256: birdnet_core::inference::labels::PERCH_V2_LABELS_SHA256,
-    edition: "iNaturalist 2024 taxa (Google's label set inat2024_fsd50k), plus 200 FSD50K \
-              sound classes; English names from BirdNET V2.4's, then IOC World Bird List 15.2",
-    cited_from: "crates/birdnet-core/data/labels/README.md (the label set's first line, and \
-                 \"14,595 classes are Latin binomials (iNaturalist 2024 taxa ...)\")",
-}];
+pub const TAXONOMY_EDITIONS: &[TaxonomyEdition] = &[
+    TaxonomyEdition {
+        labels_sha256: birdnet_core::inference::labels::PERCH_V2_LABELS_SHA256,
+        edition: "iNaturalist 2024 taxa (Google's label set inat2024_fsd50k), plus 200 FSD50K \
+                  sound classes; English names from BirdNET V2.4's, then IOC World Bird List 15.2",
+        cited_from: "crates/birdnet-core/data/labels/README.md (the label set's first line, and \
+                     \"14,595 classes are Latin binomials (iNaturalist 2024 taxa ...)\")",
+    },
+    TaxonomyEdition {
+        labels_sha256: "88d976477fac81127ac8ac4c215c37749d0a6537944112ea606d321317cb7640",
+        edition: "BirdNET+ Taxonomy v0.5-Nov2026 (11 725 classes: 9 788 Aves, 1 921 non-avian \
+                  wildlife taxa, and 16 non-animal sound classes keyed by BN IDs)",
+        cited_from: "Zenodo record 24362980 (BirdNET+_Taxonomy_v0.5-Nov2026.zip alongside \
+                     BirdNET+_V3.0_Global_12K_Labels.csv, read 2026-12-06)",
+    },
+    TaxonomyEdition {
+        labels_sha256: "d29ac5169565bc26c89ec406bc969937622f0e41500ef9a40b959a1ec5e83615",
+        edition: "BirdNET+ Taxonomy v0.5-Nov2026 (17 612 species keyed by BN IDs)",
+        cited_from: "github.com/birdnet-team/geomodel release v4.0 \
+                     (BirdNET+_Geomodel_V4.0_Global_17K_Labels.txt, read 2026-12-06)",
+    },
+];
 
 /// The taxonomy edition a labels file follows, by its sha256, when it can be
 /// cited; `None` when it is not recorded.

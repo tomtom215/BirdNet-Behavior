@@ -309,8 +309,12 @@ fn load_thresholds_and_suggestions(
 > {
     state.with_read_db(|conn| {
         let thresholds = birdnet_db::sqlite::get_species_thresholds(conn)?;
+        // Only station-wide (unscoped) overrides represent the station-wide
+        // configured threshold shown beside review-derived suggestions; never
+        // let a classifier-scoped row (e.g. Perch softmax) overwrite it.
         let configured: std::collections::HashMap<&str, f64> = thresholds
             .iter()
+            .filter(|t| t.model_id.is_none())
             .map(|t| (t.sci_name.as_str(), t.confidence_threshold))
             .collect();
         let reviewed = birdnet_db::sqlite::reviewed_detections_by_species(conn)
@@ -367,6 +371,10 @@ pub struct ThresholdForm {
     /// Confidence threshold as a decimal string (e.g. `"0.75"`); accepts either `.` or `,`
     /// as the decimal separator.
     pub threshold: String,
+    /// Optional classifier id (e.g. `"perch-v2"`, `"birdnet-v3"`) to scope this
+    /// override to one model's score scale; blank or omitted applies station-wide.
+    #[serde(default)]
+    pub model_id: Option<String>,
 }
 
 /// Set a per-species confidence threshold and return the updated thresholds partial.
@@ -402,9 +410,20 @@ pub async fn set_threshold(
             ));
         }
     };
-    if let Err(e) =
-        state.with_db(|conn| birdnet_db::sqlite::set_species_threshold(conn, &sci_name, threshold))
-    {
+    let model_id = form
+        .model_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
+    if let Err(e) = state.with_db(|conn| {
+        birdnet_db::sqlite::set_species_threshold_for_model(
+            conn,
+            &sci_name,
+            model_id.as_deref(),
+            threshold,
+        )
+    }) {
         tracing::warn!(error = %e, species = %sci_name, "species threshold not saved");
         return not_applied(&Toast::error(format!(
             "The threshold for {sci_name} was not saved: the database refused the write."
@@ -413,12 +432,16 @@ pub async fn set_threshold(
     // The threshold *is* the metadata here, unlike a settings value: it is a
     // number that changes which detections are kept, and reconstructing "what
     // was it set to in April?" from anything else is impossible.
+    let meta = model_id.as_deref().map_or_else(
+        || format!("threshold={threshold}"),
+        |m| format!("threshold={threshold}, model_id={m}"),
+    );
     crate::audit::audit(
         state,
         Some(&request_user),
         "species.threshold.set",
         Some(&sci_name),
-        Some(&format!("threshold={threshold}")),
+        Some(&meta),
     );
     thresholds_response(state)
 })
@@ -430,6 +453,10 @@ pub async fn set_threshold(
 pub struct ThresholdDeleteForm {
     /// Scientific name of the species whose threshold entry is to be deleted.
     pub sci_name: String,
+    /// Optional classifier scope; when omitted, removes the station-wide row
+    /// (or matching scoped row when supplied).
+    #[serde(default)]
+    pub model_id: Option<String>,
 }
 
 /// Delete a per-species confidence threshold and return the updated thresholds partial.
@@ -443,21 +470,27 @@ pub async fn delete_threshold(
 ) -> axum::response::Response {
     state.run_blocking(move |state| {
     use crate::routes::pages::toast::{Toast, not_applied};
-    if let Err(e) =
-        state.with_db(|conn| birdnet_db::sqlite::delete_species_threshold(conn, &form.sci_name))
-    {
+    let model_id = form
+        .model_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    if let Err(e) = state.with_db(|conn| {
+        birdnet_db::sqlite::delete_species_threshold_for_model(conn, &form.sci_name, model_id)
+    }) {
         tracing::warn!(error = %e, species = %form.sci_name, "species threshold not removed");
         return not_applied(&Toast::error(format!(
             "The threshold for {} was not removed: the database refused the write.",
             form.sci_name
         )));
     }
+    let meta = model_id.map(|m| format!("model_id={m}"));
     crate::audit::audit(
         state,
         Some(&request_user),
         "species.threshold.delete",
         Some(&form.sci_name),
-        None,
+        meta.as_deref(),
     );
     thresholds_response(state)
 })

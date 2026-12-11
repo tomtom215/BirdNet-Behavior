@@ -238,7 +238,6 @@ fn pipeline_for(
     let mut pipeline = birdnet_core::detection::pipeline::PipelineConfig::default();
     let rate = model.infer_sample_rate();
     pipeline.target_sample_rate = rate;
-    pipeline.raw_audio_input = rate == 32_000;
     pipeline.chunk_duration_secs = model.recommended_chunk_secs();
     pipeline
 }

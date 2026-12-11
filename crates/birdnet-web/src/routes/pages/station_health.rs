@@ -268,8 +268,8 @@ async fn gather(state: &AppState) -> Snapshot {
             scratch_critical: scratch
                 .as_ref()
                 .is_some_and(birdnet_core::audio::capture::DiskUsage::is_critical),
-            data_on_container_layer: crate::data_volume::on_container_layer(
-                &super::station_issues::data_dir_of(state.db_path()),
+            data_on_container_layer: super::station_issues::on_container_layer_for_db(
+                state.db_path(),
             ),
             service_uptime: system_info::process_uptime_secs(),
             acoustic,

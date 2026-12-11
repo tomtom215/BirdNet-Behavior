@@ -11,6 +11,7 @@ pub mod audio_sources;
 pub mod clock;
 pub mod detection_comments;
 pub mod dynamic_thresholds;
+pub mod embeddings;
 pub mod metric_rules;
 pub mod migration;
 pub mod notifications;

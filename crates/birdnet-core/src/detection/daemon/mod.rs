@@ -1046,6 +1046,10 @@ pub struct DetectionEvent {
     /// (ACC-01): not a detection, but a record for the "Unlikely here"
     /// quarantine. `None` for every detection the filters admitted.
     pub out_of_range: Option<f32>,
+    /// Optional feature embedding captured in the same forward pass when
+    /// `ModelConfig::capture_embeddings` is enabled (`None` by default), tagged
+    /// with its producing classifier id so multi-model provenance stays exact.
+    pub embedding: Option<crate::detection::types::CapturedEmbedding>,
 }
 
 /// What the daemon made of one file: the events to process, and what its
@@ -1068,6 +1072,10 @@ pub struct DaemonHandle {
     /// `true` while the loop thread is alive; cleared by the thread itself as
     /// it returns, whichever way it returns. See [`RunningGuard`].
     running: Arc<AtomicBool>,
+    /// Effective sensitivity executed by the primary classifier (after
+    /// probability-output normalization for BirdNET+ V3.0.1 when no explicit
+    /// `SENSITIVITY` was supplied).
+    primary_sensitivity: f32,
 }
 
 /// Clears a [`DaemonHandle`]'s `running` flag when dropped.
@@ -1114,6 +1122,12 @@ impl DaemonHandle {
     #[must_use]
     pub fn is_running(&self) -> bool {
         self.running.load(Ordering::Acquire)
+    }
+
+    /// Effective sensitivity executed by the loaded primary classifier.
+    #[must_use]
+    pub const fn primary_sensitivity(&self) -> f32 {
+        self.primary_sensitivity
     }
 
     /// A shared counter the detection loop increments on every iteration.
@@ -1203,6 +1217,7 @@ mod tests {
             stop_tx,
             heartbeat: Arc::new(AtomicU64::new(0)),
             running: Arc::new(AtomicBool::new(true)),
+            primary_sensitivity: 1.0,
         };
         handle.stop(); // Should not panic even if receiver is alive
     }
@@ -1215,6 +1230,7 @@ mod tests {
             stop_tx,
             heartbeat: Arc::clone(&heartbeat),
             running: Arc::new(AtomicBool::new(true)),
+            primary_sensitivity: 1.0,
         };
         // The accessor returns a handle onto the *same* counter, so a watchdog
         // observes the loop's increments.
@@ -1254,6 +1270,7 @@ mod tests {
             stop_tx,
             heartbeat: Arc::new(AtomicU64::new(0)),
             running: Arc::clone(&running),
+            primary_sensitivity: 1.0,
         };
         assert!(!handle.is_running());
         assert!(!handle.running_flag().load(Ordering::Acquire));
@@ -1313,6 +1330,7 @@ mod tests {
             correlation_id: "e-12345-0001".to_owned(),
             lease: None,
             out_of_range: None,
+            embedding: None,
         };
         // Use the clone path even though we drop the original immediately —
         // the clippy::redundant_clone flag will fire, but pinning Clone is

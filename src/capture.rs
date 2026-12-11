@@ -271,3 +271,131 @@ pub fn start_capture_manager(
         thread: Some(thread),
     })
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use birdnet_core::audio::capture::{CaptureSource, new_capture_control, new_capture_status};
+    use clap::Parser;
+
+    #[test]
+    fn start_capture_manager_returns_none_when_no_sources_configured() {
+        let cli = Cli::parse_from(["birdnet-behavior"]);
+        let handle = start_capture_manager(
+            &cli,
+            None,
+            None,
+            SharedMetrics::default(),
+            new_capture_status(),
+            new_capture_control(),
+            None,
+        );
+        assert!(
+            handle.is_none(),
+            "no CLI/config/DB sources must yield None rather than spawning a supervisor"
+        );
+    }
+
+    #[test]
+    fn capture_handle_drop_signals_stop_and_joins_thread() {
+        let stop = Arc::new(AtomicBool::new(false));
+        let exited = Arc::new(AtomicBool::new(false));
+        let s_thread = Arc::clone(&stop);
+        let e_thread = Arc::clone(&exited);
+        let thread = std::thread::spawn(move || {
+            while !s_thread.load(Ordering::Relaxed) {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            e_thread.store(true, Ordering::SeqCst);
+        });
+        let handle = CaptureHandle {
+            stop_signal: Arc::clone(&stop),
+            thread: Some(thread),
+        };
+        drop(handle);
+        assert!(stop.load(Ordering::Relaxed), "drop must set stop_signal");
+        assert!(
+            exited.load(Ordering::SeqCst),
+            "drop must join the supervisor thread before returning"
+        );
+    }
+
+    #[test]
+    fn capture_manager_source_bridge_delegates_idle_lifecycle() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = RecordingConfig {
+            source: CaptureSource::Microphone {
+                device: "plughw:CARD=Mic,DEV=0".into(),
+                sample_rate: 48_000,
+                channels: 1,
+                channel_pick: None,
+                stream_id: None,
+            },
+            output_dir: dir.path().to_path_buf(),
+            segment_duration_secs: 15,
+            format: AudioFormat::Wav,
+            gain_db: 0.0,
+            pipeline: birdnet_core::audio::capture::AudioPipeline::none(),
+            eq_chain: birdnet_core::audio::eq::EqChain::default(),
+            local_offset: LocalOffset::utc(),
+            live_audio: None,
+        };
+        let mut mgr = CaptureManager::new(config);
+        assert!(!Source::is_running(&mut mgr));
+        assert_eq!(Source::latest_output_age(&mut mgr), None);
+        Source::stop(&mut mgr);
+        assert!(!Source::is_running(&mut mgr));
+    }
+
+    #[test]
+    fn log_schedule_covers_fixed_solar_and_all_day() {
+        let mut c = Cli::parse_from(["birdnet-behavior"]);
+        let all_day = schedule::parse_schedule_config(&c, None);
+        log_schedule(&c, &all_day);
+
+        c.recording_schedule = "fixed:06:00-20:00".to_owned();
+        let fixed = schedule::parse_schedule_config(&c, None);
+        log_schedule(&c, &fixed);
+
+        c.recording_schedule = "solar".to_owned();
+        c.latitude = Some(51.5074);
+        c.longitude = Some(-0.1278);
+        let solar = schedule::parse_schedule_config(&c, None);
+        log_schedule(&c, &solar);
+    }
+
+    #[test]
+    fn start_capture_manager_spawns_and_stops_multi_stream_supervisor_cleanly() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cli = Cli::parse_from(["birdnet-behavior"]);
+        cli.watch_dir = Some(dir.path().to_path_buf());
+        // Two RTSP sources + an out-of-range watchdog knob exercises multi-stream
+        // startup, watchdog adjustment logging, source wrapping, and clean drop.
+        cli.rtsp_urls = vec![
+            "rtsp://127.0.0.1:1/cam1".to_owned(),
+            "rtsp://127.0.0.1:1/cam2".to_owned(),
+        ];
+        let cfg = birdnet_core::config::Config::parse(
+            "SEGMENT_DURATION=15\nWATCHDOG_CHECK_INTERVAL_SECS=1\nWATCHDOG_MAX_BACKOFF_SECS=1\n",
+        )
+        .unwrap();
+        let status = new_capture_status();
+        let control = new_capture_control();
+        let live_audio = birdnet_core::audio::capture::new_live_audio_hub();
+
+        let handle = start_capture_manager(
+            &cli,
+            Some(&cfg),
+            None,
+            SharedMetrics::default(),
+            status,
+            control,
+            Some(&live_audio),
+        )
+        .expect("configured RTSP sources must spawn a CaptureHandle");
+
+        // Give the supervisor thread a brief moment to run its first tick, then drop cleanly.
+        std::thread::sleep(Duration::from_millis(50));
+        drop(handle);
+    }
+}

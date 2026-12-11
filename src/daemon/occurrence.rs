@@ -184,11 +184,21 @@ impl DaemonOccurrence {
                 birdnet_core::inference::vocabulary::parse_alias_file(&text).0
             });
         // Every other classifier's labels, read as the registry reads them.
+        // An optional extra classifier with missing/unreadable labels is
+        // left out by the daemon rather than stopping detection, so skip it
+        // here with a warning instead of breaking the whole occurrence page.
         let mut others = Vec::with_capacity(self.other_classifiers.len());
         for (id, path) in &self.other_classifiers {
             match LabelSet::load(path) {
                 Ok(labels) => others.push((id.clone(), labels)),
-                Err(e) => return Load::Failed(format!("labels of classifier `{id}`: {e}")),
+                Err(e) => {
+                    tracing::warn!(
+                        classifier = %id,
+                        path = %path.display(),
+                        error = %e,
+                        "skipping extra classifier labels on occurrence page"
+                    );
+                }
             }
         }
         match SpeciesFilter::load_with_vocabulary(
@@ -253,27 +263,38 @@ impl OccurrenceSource for DaemonOccurrence {
         };
         // The lists as they are now, as the daemon's loop re-reads them.
         filter.set_lists(self.lists.get());
-        let mut scores = filter
-            .occurrence_scores(location, week, &classifier)
-            .map_err(|e| Unavailable::Failed(e.to_string()))?
-            .ok_or(Unavailable::NoModel)?;
-        // Each other classifier's species the primary does not know, with the
-        // verdict the daemon gives them (MMP-25). A species two classifiers
-        // share is listed once, under the primary's names.
-        for id in &others {
-            let theirs = filter
-                .occurrence_scores_of(id, location, week)
+        // Reload the ONNX session only if this week is not already cached in
+        // `raw_probs_cache`, then immediately release it after scoring so the
+        // web occurrence helper never pins ~100 MiB of ONNX Runtime arena
+        // memory permanently alongside the detection daemon's own session.
+        filter
+            .ensure_session_for(&files.model, location, week)
+            .map_err(|e| Unavailable::Failed(e.to_string()))?;
+        let scores_res = (|| -> Result<Vec<_>, Unavailable> {
+            let mut scores = filter
+                .occurrence_scores(location, week, &classifier)
                 .map_err(|e| Unavailable::Failed(e.to_string()))?
-                .unwrap_or_default();
-            for score in theirs {
-                if !scores
-                    .iter()
-                    .any(|s| s.scientific_name == score.scientific_name)
-                {
-                    scores.push(score);
+                .ok_or(Unavailable::NoModel)?;
+            // Each other classifier's species the primary does not know, with the
+            // verdict the daemon gives them (MMP-25). A species two classifiers
+            // share is listed once, under the primary's names.
+            let mut seen: std::collections::HashSet<String> =
+                scores.iter().map(|s| s.scientific_name.clone()).collect();
+            for id in &others {
+                let theirs = filter
+                    .occurrence_scores_of(id, location, week)
+                    .map_err(|e| Unavailable::Failed(e.to_string()))?
+                    .unwrap_or_default();
+                for score in theirs {
+                    if seen.insert(score.scientific_name.clone()) {
+                        scores.push(score);
+                    }
                 }
             }
-        }
+            Ok(scores)
+        })();
+        filter.release_session();
+        let mut scores = scores_res?;
         drop(load);
         scores.sort_by(|a, b| {
             b.probability
@@ -916,6 +937,85 @@ mod tests {
         assert_eq!(
             format!("{:?}", source(None, Some("/nonexistent/range.onnx"))),
             "DaemonOccurrence { has_location: false, has_model: true, .. }"
+        );
+    }
+
+    #[test]
+    fn load_reports_missing_range_labels_and_corrupt_model_and_skips_bad_extra_labels() {
+        let dir = tempfile::tempdir().unwrap();
+        let write = |name: &str, bytes: &[u8]| {
+            let p = dir.path().join(name);
+            std::fs::write(&p, bytes).unwrap();
+            p
+        };
+        let primary = write("primary.txt", PRIMARY_LABELS.as_bytes());
+        let meta_onnx = write("meta.onnx", TINY_META);
+        let meta_labels = write("meta_labels.txt", TINY_META_LABELS.as_bytes());
+        let aliases = write("aliases.txt", b"# comment\nPica pica = Pica pica\n");
+
+        // 1. Unreadable range-model labels -> Load::Failed naming range model labels.
+        let bad_meta_labels = DaemonOccurrence::new(
+            Some(BERLIN),
+            Some(RangeModelFiles {
+                model: meta_onnx.clone(),
+                labels: Some(dir.path().join("no_such_meta_labels.txt")),
+                aliases: Some(aliases.clone()),
+            }),
+            primary.clone(),
+            SpeciesFilterConfig::default(),
+            SpeciesListsProvider::new(SpeciesLists::default),
+        );
+        let err = bad_meta_labels.report(JUNE).unwrap_err();
+        assert!(
+            matches!(err, Unavailable::Failed(ref msg) if msg.contains("range model labels")),
+            "{err:?}"
+        );
+
+        // 2. Corrupt ONNX file -> Load::Failed.
+        let corrupt = write("corrupt.onnx", b"not an onnx file");
+        let bad_model = DaemonOccurrence::new(
+            Some(BERLIN),
+            Some(RangeModelFiles {
+                model: corrupt,
+                labels: Some(meta_labels.clone()),
+                aliases: None,
+            }),
+            primary.clone(),
+            SpeciesFilterConfig::default(),
+            SpeciesListsProvider::new(SpeciesLists::default),
+        );
+        assert!(matches!(
+            bad_model.report(JUNE),
+            Err(Unavailable::Failed(_))
+        ));
+
+        // 3. Unreadable extra classifier labels are skipped with a warning while
+        //    the primary still scores cleanly, and the answer is cached on repeat.
+        let with_bad_extra = DaemonOccurrence::new(
+            Some(BERLIN),
+            Some(RangeModelFiles {
+                model: meta_onnx,
+                labels: Some(meta_labels),
+                aliases: Some(aliases),
+            }),
+            primary,
+            SpeciesFilterConfig {
+                sf_thresh: 0.5,
+                ..SpeciesFilterConfig::default()
+            },
+            SpeciesListsProvider::new(SpeciesLists::default),
+        )
+        .with_classifiers(
+            "birdnet",
+            vec![("broken".to_owned(), dir.path().join("missing_extra.txt"))],
+        );
+        let first = with_bad_extra
+            .report(JUNE)
+            .expect("primary must still succeed when an extra classifier's labels are missing");
+        let second = with_bad_extra.report(JUNE).expect("cached repeat succeeds");
+        assert!(
+            Arc::ptr_eq(&first, &second),
+            "second call reuses cached report"
         );
     }
 }

@@ -188,9 +188,9 @@ async fn page(State(state): State<AppState>, headers: HeaderMap) -> Html<String>
         help: "",
         title: "Picture <em>credits</em>",
         lead: "Who made the pictures this station shows.",
-        lede: "Photographs are fetched from Wikipedia and Wikimedia Commons and, where enabled, \
-               AviCommons and Flickr, each under the licence its author chose. The kiosk \
-               engraves them, which is an adaptation of the photograph.",
+        lede: "Photographs are fetched from Wikipedia, Wikimedia Commons, and iNaturalist and, \
+               where enabled, AviCommons and Flickr, each under the licence its author chose. \
+               The kiosk engraves them, which is an adaptation of the photograph.",
         aside: "",
     });
     let body = match result {

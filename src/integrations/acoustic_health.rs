@@ -95,17 +95,61 @@ const PRUNE_EVERY: Duration = Duration::from_secs(24 * 60 * 60);
 /// arithmetic regardless of how long a segment the operator has configured.
 const MAX_SAMPLES: usize = 10 * 48_000;
 
-/// The newest audio file in `dir`, and the source it belongs to.
+/// True when `path` is a `.wav` file whose RIFF header declares more bytes
+/// than are currently on disk — the signature of a live `SegmentWriter` /
+/// `arecord` segment still being streamed into the watch directory.
+///
+/// Skipping mid-write files prevents decoding half-written segments and avoids
+/// spamming `"audio file is shorter than its header claims"` warnings every
+/// [`POLL_EVERY`] on live stations.
+fn is_incomplete_wav(path: &Path, file_len: u64) -> bool {
+    let is_wav = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("wav"));
+    if !is_wav {
+        return false;
+    }
+    if file_len < 44 {
+        return true;
+    }
+    let Ok(mut f) = std::fs::File::open(path) else {
+        return false;
+    };
+    let mut hdr = [0u8; 8];
+    if std::io::Read::read_exact(&mut f, &mut hdr).is_err() {
+        return false;
+    }
+    if &hdr[..4] != b"RIFF" {
+        return false;
+    }
+    let declared_size = u32::from_le_bytes([hdr[4], hdr[5], hdr[6], hdr[7]]);
+    // `SegmentWriter::open` writes the expected final segment byte count into
+    // the RIFF size field up front and patches it on close; while streaming,
+    // `file_len` is strictly less than `declared_size + 8`. Ignore placeholder
+    // zero/sentinel headers (0 or u32::MAX) that some streaming writers emit.
+    declared_size > 0
+        && declared_size != u32::MAX
+        && u64::from(declared_size).saturating_add(8) > file_len
+}
+
+/// The newest completed audio file in `dir`, and the source it belongs to.
 ///
 /// "Newest" by modification time rather than by filename: the names carry local
 /// wall clock, which repeats for one hour every autumn, and sorting by a
 /// timestamp that goes backwards would pick the wrong file on exactly the night
 /// the operator would most want the measurement.
+///
+/// Prefers finalized segments over a currently-streaming mid-write WAV for the
+/// same source, falling back to an incomplete file only if no finalized segment
+/// exists yet.
 fn newest_segment_per_source(dir: &Path) -> Vec<(String, PathBuf)> {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return Vec::new();
     };
-    let mut best: std::collections::BTreeMap<String, (std::time::SystemTime, PathBuf)> =
+    let mut complete: std::collections::BTreeMap<String, (std::time::SystemTime, PathBuf)> =
+        std::collections::BTreeMap::new();
+    let mut incomplete: std::collections::BTreeMap<String, (std::time::SystemTime, PathBuf)> =
         std::collections::BTreeMap::new();
     for entry in entries.flatten() {
         let path = entry.path();
@@ -119,11 +163,20 @@ fn newest_segment_per_source(dir: &Path) -> Vec<(String, PathBuf)> {
         if !is_audio {
             continue;
         }
-        let Ok(modified) = entry.metadata().and_then(|m| m.modified()) else {
+        let Ok(meta) = entry.metadata() else {
+            continue;
+        };
+        let Ok(modified) = meta.modified() else {
             continue;
         };
         let source = crate::daemon::disposition::derive_source_label(&path);
-        best.entry(source)
+        let target = if is_incomplete_wav(&path, meta.len()) {
+            &mut incomplete
+        } else {
+            &mut complete
+        };
+        target
+            .entry(source)
             .and_modify(|slot| {
                 if modified > slot.0 {
                     *slot = (modified, path.clone());
@@ -131,7 +184,10 @@ fn newest_segment_per_source(dir: &Path) -> Vec<(String, PathBuf)> {
             })
             .or_insert((modified, path));
     }
-    best.into_iter().map(|(s, (_, p))| (s, p)).collect()
+    for (source, entry) in incomplete {
+        complete.entry(source).or_insert(entry);
+    }
+    complete.into_iter().map(|(s, (_, p))| (s, p)).collect()
 }
 
 /// Everything one decoded segment yields.
@@ -145,21 +201,8 @@ struct Assessment {
     broadband: Option<BroadbandObservation>,
 }
 
-/// Decode `path` and assess it, or `None` if it cannot be read.
-///
-/// One decode feeds both measurements. The quality figures answer "is this
-/// source still working"; the band levels answer "what does this site sound
-/// like, and if the source is failing, how". Running the meter here rather
-/// than on the capture path is the same trade the rest of this module makes:
-/// a sample every [`POLL_EVERY`], costing one filter bank pass over audio
-/// already in memory, instead of a pass over every segment on a Pi that is
-/// already the bottleneck.
-///
-/// Every failure here is expected in normal operation — the segment can be
-/// mid-write, or drained by the retention purge between the listing and the
-/// read — so none of them is worth more than a debug line.
-fn assess(path: &Path) -> Option<Assessment> {
-    let audio = birdnet_core::audio::decode::decode_file_capped(path, MAX_SAMPLES).ok()?;
+/// Assess already-decoded audio samples.
+fn assess_audio(audio: &birdnet_core::audio::decode::AudioData) -> Option<Assessment> {
     if audio.samples.is_empty() {
         return None;
     }
@@ -178,6 +221,25 @@ fn assess(path: &Path) -> Option<Assessment> {
         bands,
         broadband,
     })
+}
+
+/// Decode `path` and assess it, or `None` if it cannot be read.
+///
+/// One decode feeds both measurements. The quality figures answer "is this
+/// source still working"; the band levels answer "what does this site sound
+/// like, and if the source is failing, how". Running the meter here rather
+/// than on the capture path is the same trade the rest of this module makes:
+/// a sample every [`POLL_EVERY`], costing one filter bank pass over audio
+/// already in memory, instead of a pass over every segment on a Pi that is
+/// already the bottleneck.
+///
+/// Every failure here is expected in normal operation — the segment can be
+/// mid-write, or drained by the retention purge between the listing and the
+/// read — so none of them is worth more than a debug line.
+#[cfg(test)]
+fn assess(path: &Path) -> Option<Assessment> {
+    let audio = birdnet_core::audio::decode::decode_file_capped(path, MAX_SAMPLES).ok()?;
+    assess_audio(&audio)
 }
 
 /// Run the third-octave meter over one segment.
@@ -366,12 +428,6 @@ impl FaultWatch {
     }
 }
 
-/// Decode `path` and judge whether the input is connected at all.
-fn stream_fault(path: &Path) -> Option<birdnet_core::audio::quality::stream_fault::StreamFault> {
-    let audio = birdnet_core::audio::decode::decode_file_capped(path, MAX_SAMPLES).ok()?;
-    birdnet_core::audio::quality::stream_fault::assess_stream(&audio.samples)
-}
-
 /// What one poll produced.
 pub(super) struct SampleOutcome {
     /// Observations stored, for the log and for tests.
@@ -391,14 +447,20 @@ fn sample_once(state: &AppState, stream_dir: &Path, watch: &mut FaultWatch) -> S
         events: Vec::new(),
     };
     for (source, path) in newest_segment_per_source(stream_dir) {
+        // Decode once and share the buffer between fault detection and quality/
+        // band assessment instead of reading and decoding the same file twice.
+        let audio = birdnet_core::audio::decode::decode_file_capped(&path, MAX_SAMPLES).ok();
+        let fault = audio
+            .as_ref()
+            .and_then(|a| birdnet_core::audio::quality::stream_fault::assess_stream(&a.samples));
         // Judged before the quality assessment, and independently of whether
         // it succeeds: a digitally silent segment still produces a perfectly
         // valid `LevelSample` (a floor of -inf clamps to the minimum), so
         // hanging this off `assess` would miss the case it exists for.
-        if let Some(event) = watch.observe(&source, stream_fault(&path)) {
+        if let Some(event) = watch.observe(&source, fault) {
             out.events.push(event);
         }
-        let Some(assessment) = assess(&path) else {
+        let Some(assessment) = audio.as_ref().and_then(assess_audio) else {
             tracing::debug!(path = %path.display(), "acoustic sample skipped");
             continue;
         };
@@ -451,7 +513,8 @@ fn report_fault(outbox: &mut Outbox<String>, event: &FaultEvent) {
             (
                 format!("Audio problem on {source}"),
                 format!(
-                    "The {source} input is running and delivering segments on time, but they                      contain {}. Detections from this source are unreliable until it is fixed.",
+                    "The {source} input is running and delivering segments on time, but they \
+                     contain {}. Detections from this source are unreliable until it is fixed.",
                     fault.label()
                 ),
                 birdnet_integrations::apprise::NotifyType::Warning,
@@ -1122,6 +1185,72 @@ mod tests {
                 source: "RTSP_1".into(),
                 fault: StreamFault::Saturated,
             })
+        );
+    }
+
+    /// Write a half-written WAV matching what `SegmentWriter::open` leaves on
+    /// disk while streaming: the RIFF header declares a full 15-second payload
+    /// (~1.44 MB), while only a small prefix of audio bytes has been flushed.
+    fn write_mid_write_wav(dir: &Path, name: &str) {
+        let mut buf = Vec::with_capacity(4096);
+        let declared_data: u32 = 1_440_000;
+        let riff_size: u32 = declared_data + 36;
+        buf.extend_from_slice(b"RIFF");
+        buf.extend_from_slice(&riff_size.to_le_bytes());
+        buf.extend_from_slice(b"WAVE");
+        buf.extend_from_slice(b"fmt ");
+        buf.extend_from_slice(&16u32.to_le_bytes());
+        buf.extend_from_slice(&1u16.to_le_bytes()); // PCM
+        buf.extend_from_slice(&1u16.to_le_bytes()); // mono
+        buf.extend_from_slice(&48_000u32.to_le_bytes());
+        buf.extend_from_slice(&96_000u32.to_le_bytes());
+        buf.extend_from_slice(&2u16.to_le_bytes());
+        buf.extend_from_slice(&16u16.to_le_bytes());
+        buf.extend_from_slice(b"data");
+        buf.extend_from_slice(&declared_data.to_le_bytes());
+        buf.resize(4096, 0);
+        std::fs::write(dir.join(name), buf).expect("write mid-write wav");
+    }
+
+    #[test]
+    fn newest_segment_skips_mid_write_wav_when_a_completed_segment_exists() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let completed = "2026-12-11-birdnet-src_seed_1-01:24:00.wav";
+        let streaming = "2026-12-11-birdnet-src_seed_1-01:24:15.wav";
+        write_segment(dir.path(), completed, 0.25);
+        // Ensure the mid-write file has a strictly newer mtime than the
+        // completed file, matching a live capture directory.
+        write_mid_write_wav(dir.path(), streaming);
+        let later = std::time::SystemTime::now() + Duration::from_secs(60);
+        std::fs::File::options()
+            .write(true)
+            .open(dir.path().join(streaming))
+            .expect("open mid-write wav")
+            .set_modified(later)
+            .expect("set mtime");
+
+        let picked = newest_segment_per_source(dir.path());
+        assert_eq!(picked.len(), 1);
+        assert_eq!(picked[0].0, "src_seed_1");
+        assert_eq!(
+            picked[0].1.file_name().and_then(|n| n.to_str()),
+            Some(completed),
+            "must pick the finalized segment rather than the active mid-write WAV"
+        );
+    }
+
+    #[test]
+    fn newest_segment_falls_back_to_incomplete_wav_when_none_is_complete() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let streaming = "2026-12-11-birdnet-src_seed_1-01:24:15.wav";
+        write_mid_write_wav(dir.path(), streaming);
+
+        let picked = newest_segment_per_source(dir.path());
+        assert_eq!(picked.len(), 1);
+        assert_eq!(
+            picked[0].1.file_name().and_then(|n| n.to_str()),
+            Some(streaming),
+            "must fall back to the only segment present when no finalized file exists yet"
         );
     }
 

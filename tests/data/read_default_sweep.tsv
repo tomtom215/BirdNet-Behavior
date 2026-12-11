@@ -136,6 +136,7 @@ decoration	crates/birdnet-web/src/routes/pages/search.rs	search_page	unwrap_or_d
 decoration	crates/birdnet-web/src/routes/pages/search.rs	search_page	unwrap_or_default	tokio::task::spawn_blocking({ let state = state.clone(); move || { state .with_read_db(birdnet_db::sqlite::kno
 decoration	crates/birdnet-web/src/routes/pages/species_pages.rs	list_view	unwrap_or_default	birdnet_db::sqlite::species_sparklines(conn, 14).unwrap_or_default()
 decoration	crates/birdnet-web/src/routes/pages/species_pages.rs	photos_view	unwrap_or_default	birdnet_db::sqlite::species_sparklines(conn, 14).unwrap_or_default()
+decoration	crates/birdnet-web/src/routes/pages/species_pages.rs	wildlife_view	unwrap_or_default	birdnet_db::sqlite::species_sparklines(conn, 14).unwrap_or_default()
 decoration	crates/birdnet-web/src/routes/pages/species_pages.rs	species_info_partial	unwrap_or_default	conn.query_row( "SELECT Sci_Name FROM detections WHERE Com_Name = ?1 LIMIT 1", [&com_name], |row| row.get::<_,
 decoration	crates/birdnet-web/src/routes/pages/species_pages.rs	species_info_partial	unwrap_or_default	tokio::task::spawn_blocking(move || { state_clone.with_read_db(|conn| { conn.query_row( "SELECT Sci_Name FROM 
 task-panic	crates/birdnet-web/src/routes/pages/species_pages.rs	species_page	unwrap_or_default	tokio::task::spawn_blocking(move || match view { "photos" => photos_view(&st, filter, s2.as_deref(), t2.as_ref
@@ -176,11 +177,11 @@ task-panic	src/app.rs	build_integrations	match-err	match tokio::task::spawn_bloc
 handled	src/capture/sources.rs	resolve_sources_from_db	ok	AudioSourceStore::list(conn).ok()
 handled	src/capture/sources.rs	seed_sources_from_config	match-err	match state.with_db(|conn| conn.insert(&new)) { Err .. }
 handled	src/daemon/duplicate.rs	reread	match-err	match state.with_db(birdnet_db::sqlite::get_species_interval_map) { Err .. }
-fail-closed	src/daemon/processor.rs	before_this_one	map_or	self.state .with_db(|conn| { birdnet_db::sqlite::species_detection_count_between(conn, sci_name, from, self.da
-fail-closed	src/daemon/processor.rs	current	match-err	match state.with_db(birdnet_db::sqlite::get_species_threshold_map) { Err .. }
-fail-closed	src/daemon/processor.rs	event_processor	is_ok_and	birdnet_db::sqlite::detection_count_for_species_date( conn, &detection.date, &detection.scientific_name, )
-fail-closed	src/daemon/processor.rs	new	match-err	match state.with_db(birdnet_db::dynamic_thresholds::load_all) { Err .. }
-fail-closed	src/daemon/processor.rs	post_soundscape_for_row	match-err	match tokio::task::spawn_blocking(move || std::fs::read(&path)).await { Err .. }
+fail-closed	src/daemon/processor/deliver.rs	before_this_one	map_or	self.state .with_db(|conn| { birdnet_db::sqlite::species_detection_count_between(conn, sci_name, from, self.da
+fail-closed	src/daemon/processor/thresholds.rs	current	match-err	match state.with_db(birdnet_db::sqlite::get_scoped_species_threshold_map) { Err .. }
+fail-closed	src/daemon/processor/mod.rs	event_processor	is_ok_and	birdnet_db::sqlite::detection_count_for_species_date( conn, &detection.date, &detection.scientific_name, )
+fail-closed	src/daemon/processor/thresholds.rs	new	match-err	match state.with_db(birdnet_db::dynamic_thresholds::load_all) { Err .. }
+fail-closed	src/daemon/processor/deliver.rs	post_soundscape_for_row	match-err	match tokio::task::spawn_blocking(move || std::fs::read(&path)).await { Err .. }
 fail-closed	src/helpers/auth.rs	admin_is_open	is_ok_and	state .with_db(|conn| conn.find_user_by_name("admin")) .is_ok_and(|admin| accounts::is_legacy_password_hash(&a
 handled	src/helpers/auth.rs	purge_legacy_credential_settings	is_err	ensure_settings_table(conn).is_err()
 handled	src/helpers/auth.rs	purge_legacy_credential_settings	unwrap_or	delete(conn, key).unwrap_or(false)
@@ -197,11 +198,11 @@ handled	src/integrations/acoustic_health.rs	sample_once	match-err	match state.wi
 handled	src/integrations/acoustic_health.rs	sample_once	match-err	match state.with_db(|conn| { record_observation(conn, &date, hour, &source, &assessment.bands, broadband) }) {
 handled	src/integrations/acoustic_health.rs	spawn_acoustic_health	match-err	match pruner.with_db(|conn| birdnet_db::audio_levels::prune(conn, KEEP_DAYS)) { Err .. }
 handled	src/integrations/acoustic_health.rs	spawn_acoustic_health	match-err	match tokio::task::spawn_blocking(move || { let mut w = watch; let outcome = sample_once(&probe, &dir, &mut w)
-handled	src/integrations/deadman.rs	spawn_detection_deadman	unwrap_or	tokio::task::spawn_blocking(move || { db_state.with_db(|conn| { birdnet_db::sqlite::seconds_since_last_detecti
-handled	src/integrations/deadman.rs	spawn_detection_deadman	unwrap_or	tokio::task::spawn_blocking(move || { effort_state.with_db(|conn| { birdnet_db::sqlite::total_recording_second
-handled	src/integrations/deadman.rs	spawn_detection_deadman	unwrap_or_else	birdnet_db::sqlite::seconds_since_last_detection(conn).unwrap_or_else(|e| { tracing::debug!(error = %e, "deadm
-handled	src/integrations/deadman.rs	spawn_detection_deadman	unwrap_or_else	birdnet_db::sqlite::total_recording_seconds(conn).unwrap_or_else(|e| { tracing::debug!(error = %e, "deadman ef
-cache	src/integrations/ebird.rs	poll_loop	ok	tokio::task::spawn_blocking(move || ebird::load(&path)) .await .ok()
+handled	src/integrations/deadman.rs	poll_once	unwrap_or	tokio::task::spawn_blocking(move || { db_state.with_db(|conn| { birdnet_db::sqlite::seconds_since_last_detecti
+handled	src/integrations/deadman.rs	poll_once	unwrap_or	tokio::task::spawn_blocking(move || { effort_state.with_db(|conn| { birdnet_db::sqlite::total_recording_second
+handled	src/integrations/deadman.rs	poll_once	unwrap_or_else	birdnet_db::sqlite::seconds_since_last_detection(conn).unwrap_or_else(|e| { tracing::debug!(error = %e, "deadm
+handled	src/integrations/deadman.rs	poll_once	unwrap_or_else	birdnet_db::sqlite::total_recording_seconds(conn).unwrap_or_else(|e| { tracing::debug!(error = %e, "deadman ef
+cache	src/integrations/ebird.rs	load_cached_snapshot	ok	tokio::task::spawn_blocking(move || ebird::load(&path)) .await .ok()
 setting-default	src/integrations/email.rs	create_email_notifier	ok	ensure_settings_table(conn).ok()
 setting-default	src/integrations/email.rs	create_email_notifier	unwrap_or	s(get_or(conn, "email_cooldown_secs", "300"), "300") .parse::<u64>() .unwrap_or(300)
 setting-default	src/integrations/email.rs	create_email_notifier	unwrap_or	s(get_or(conn, "email_min_confidence", "0.80"), "0.80") .parse::<f64>() .unwrap_or(0.80)
@@ -218,10 +219,10 @@ omitted	src/integrations/station_health.rs	sample_metric	ok	birdnet_db::sqlite::
 omitted	src/integrations/station_health.rs	sample_metric	ok	birdnet_db::sqlite::seconds_since_last_detection(conn) .ok()
 handled	src/integrations/station_health.rs	spawn_station_health	let-ok	let Ok(..) = tokio::task::spawn_blocking(move || evaluate(&probe_state)).await
 handled	src/integrations/store_forward.rs	apply_disposition	match-err	match birdnet_db::outbound_queue::mark_failure(conn, id, &error, now) { Err .. }
-write-outcome	src/integrations/weather.rs	poll_loop	is_ok	conn.upsert(row).is_ok()
-write-outcome	src/integrations/weather.rs	poll_loop	unwrap_or	conn.prune_older_than_days(RETENTION_DAYS).unwrap_or(0)
-handled	src/weekly_report.rs	weekly_report_loop	match-err	match state.run_blocking(build_weekly_report).await { Err .. }
-handled	src/weekly_report.rs	weekly_report_loop	match-err	match state.run_blocking(move |s| already_sent(s, now_secs)).await { Err .. }
+write-outcome	src/integrations/weather.rs	fetch_and_store	is_ok	conn.upsert(row).is_ok()
+write-outcome	src/integrations/weather.rs	fetch_and_store	unwrap_or	conn.prune_older_than_days(RETENTION_DAYS).unwrap_or(0)
+handled	src/weekly_report.rs	weekly_report_tick	match-err	match state.run_blocking(build_weekly_report).await { Err .. }
+handled	src/weekly_report.rs	weekly_report_tick	match-err	match state.run_blocking(move |s| already_sent(s, now_secs)).await { Err .. }
 decoration	crates/birdnet-web/src/display.rs	load	ok	birdnet_db::settings::get(conn, key).ok()
 setting-default	crates/birdnet-web/src/routes/admin/migration/clip_import.rs	setup	ok	birdnet_db::settings::get_or(conn, key, "") .ok()
 handled	crates/birdnet-web/src/routes/admin/migration/clip_import.rs	run_handler	match-err	match setup_state .with_db(|conn| clips::protect_imported(conn, &setup.protected, true)) { Err .. }
@@ -258,8 +259,8 @@ decoration	crates/birdnet-web/src/routes/pages/timeseries_dash.rs	compute_ts_div
 handled	crates/birdnet-web/src/routes/weather.rs	for_detection	match-err	match state.with_read_db(|c| { c.query_row( "SELECT detected_at_utc FROM detections_analytic \ WHERE Date = ?1
 handled	crates/birdnet-web/src/routes/weather.rs	latest	match-err	match state.with_read_db(birdnet_db::weather::WeatherStore::latest) { Err .. }
 omitted	crates/birdnet-web/src/routes/pages/terrain.rs	sun_by_day	let-ok	let Ok(..) = conn.prepare( "SELECT CAST(ROUND((julianday(?1 || ' 12:00:00', 'localtime') \ - julianday(?1 || '
-decoration	src/daemon/processor.rs	event_processor	map_or_else	state .with_read_db(|conn| { use birdnet_db::audio_sources::AudioSourceStore as _; conn.get(&source_label) }) 
-decoration	src/daemon/processor.rs	event_processor	ok	state .with_read_db(|conn| { use birdnet_db::audio_sources::AudioSourceStore as _; conn.get(&source_label) }) 
+decoration	src/daemon/processor/mod.rs	event_processor	map_or_else	state .with_read_db(|conn| { use birdnet_db::audio_sources::AudioSourceStore as _; conn.get(&source_label) }) 
+decoration	src/daemon/processor/mod.rs	event_processor	ok	state .with_read_db(|conn| { use birdnet_db::audio_sources::AudioSourceStore as _; conn.get(&source_label) }) 
 handled	crates/birdnet-web/src/routes/admin/audio.rs	create	match-err	match state.with_read_db(AudioSourceStore::list_including_removed) { Err .. }
 handled	crates/birdnet-web/src/routes/admin/audio.rs	update	match-err	match state.with_read_db(AudioSourceStore::list) { Err .. }
 handled	crates/birdnet-web/src/routes/pages/detection_comments.rs	render_thread	match-err	match state .with_read_db(|conn| detection_comments::list(conn, date, time, sci_name, file_name)) { Err .. }
@@ -270,3 +271,7 @@ fail-closed	src/capture/sources.rs	table_ever_used	ok	state .with_db(|conn| { co
 handled	src/integrations/effort.rs	flush_analysed	match-err	match state.with_db(|conn| credit_analysed(conn, &credits)) { Err .. }
 handled	src/integrations/effort.rs	sample_once	match-err	match state.with_db(|conn| { use birdnet_db::audio_sources::AudioSourceStore; AudioSourceStore::list(conn) }) 
 task-panic	src/main.rs	main	unwrap_or	tokio::task::spawn_blocking(move || { helpers::models::install_from_catalogue(&id, &dest, from.as_deref()) }) 
+task-panic	src/main.rs	main	unwrap_or	tokio::task::spawn_blocking(move || { helpers::models::switch_classifier(&id, &conf_path, &dest) }) .await .un
+handled	crates/birdnet-web/src/routes/pages/acoustic_discovery.rs	load_similar_clips	match-err	match birdnet_db::embeddings::get_embedding_for_detection(conn, fname, sci_name, None) { Err .. }
+handled	crates/birdnet-web/src/routes/pages/acoustic_discovery.rs	load_similar_clips	match-err	match birdnet_db::embeddings::list_embeddings_for_cohort( conn, &target.sci_name, &target.model_sha256, target
+decoration	crates/birdnet-web/src/routes/pages/acoustic_discovery.rs	lookup_clip_meta	let-ok	let Ok(..) = conn.prepare( "SELECT Date, Time, Com_Name FROM detections \ WHERE File_Name = ?1 AND Sci_Name = 

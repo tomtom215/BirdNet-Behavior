@@ -292,16 +292,22 @@ pub(super) async fn full_backup(
                 .body(axum::body::Body::from_stream(stream))
                 .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
         }
-        Ok(Err(e)) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            format!("backup failed: {e}"),
-        )
-            .into_response(),
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            format!("internal error: {e}"),
-        )
-            .into_response(),
+        Ok(Err(e)) => {
+            tracing::error!(error = %e, "full backup creation failed");
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "backup failed; see the station log for details",
+            )
+                .into_response()
+        }
+        Err(e) => {
+            tracing::error!(error = %e, "full backup task failed");
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "backup failed; see the station log for details",
+            )
+                .into_response()
+        }
     }
 }
 
@@ -628,6 +634,10 @@ fn space_verdict(needed: u64, available: u64) -> Result<(), String> {
 ///
 /// Both GNU and busybox tar print `mode owner size date time name`; the name
 /// is everything after the sixth field, so a name with spaces survives.
+///
+/// Security: rejects any member that is not a regular file (`-`) or directory
+/// (`d`), blocking symlink (`l`), hardlink (`h`), FIFO (`p`), socket (`s`),
+/// and device (`b`/`c`) tar-slip attacks before anything is extracted.
 fn parse_verbose_listing(listing: &str) -> Result<Vec<(String, u64)>, String> {
     let mut out = Vec::new();
     for line in listing.lines().map(str::trim).filter(|l| !l.is_empty()) {
@@ -635,10 +645,20 @@ fn parse_verbose_listing(listing: &str) -> Result<Vec<(String, u64)>, String> {
         if fields.len() < 6 {
             return Err(format!("unreadable archive listing line: {line}"));
         }
+        let kind = fields[0].as_bytes().first().copied();
+        if !matches!(kind, Some(b'-' | b'd')) {
+            return Err(format!(
+                "archive contains an unsupported entry type ({}): {line}",
+                fields[0]
+            ));
+        }
         let size: u64 = fields[2]
             .parse()
             .map_err(|_| format!("unreadable member size in listing line: {line}"))?;
         let name = fields[5..].join(" ");
+        if name.contains(" -> ") || name.contains(" link to ") {
+            return Err(format!("archive contains a link member: {name}"));
+        }
         out.push((name, size));
     }
     Ok(out)
@@ -738,11 +758,9 @@ pub fn restore_archive_into(
     // 2. Room for it.
     space_verdict(bytes, available)?;
 
-    // 3. No detection may be recorded into a file about to be replaced.
-    halt.store(true, std::sync::atomic::Ordering::SeqCst);
-    tracing::warn!("detection writes halted for a restore; the restart that follows resumes them");
-
-    // 4. Unpack beside the database and check the staged copy there.
+    // 3. Unpack beside the database and verify the staged copy BEFORE halting
+    //    live detection writes, so a corrupt or unreadable archive never leaves
+    //    a healthy station permanently halted.
     let staging = data_dir.join(format!(
         ".bnb-restore-{}-{}",
         std::process::id(),
@@ -785,6 +803,11 @@ pub fn restore_archive_into(
             ));
         }
     }
+
+    // 4. Staged copy verified — halt live detection writes immediately before
+    //    replacing live files; the restart that follows resumes them.
+    halt.store(true, std::sync::atomic::Ordering::SeqCst);
+    tracing::warn!("detection writes halted for a restore; the restart that follows resumes them");
 
     // 5. Into place.
     let mut placed = Vec::new();
@@ -1208,11 +1231,33 @@ mod tests {
         let halt = AtomicBool::new(false);
         let err = restore_archive_into(&archive, &live, u64::MAX, &halt).unwrap_err();
         assert!(err.contains("nothing was replaced"), "{err}");
+        assert!(
+            !halt.load(Ordering::SeqCst),
+            "a failed restore before step 5 must not halt live detection writes"
+        );
         assert_eq!(
             row_count(&live),
             9,
             "the live database was touched by a refused restore"
         );
+    }
+
+    #[test]
+    fn parse_verbose_listing_rejects_symlinks_hardlinks_and_specials() {
+        for bad in [
+            "lrwxrwxrwx root/root 0 2026-12-06 00:00 evil -> /etc/passwd",
+            "hrw-r--r-- root/root 0 2026-12-06 00:00 evil link to /etc/passwd",
+            "prw-r--r-- root/root 0 2026-12-06 00:00 fifo_member",
+            "crw-r--r-- root/root 0 2026-12-06 00:00 dev_member",
+        ] {
+            assert!(
+                parse_verbose_listing(bad).is_err(),
+                "must reject non-regular/non-dir member: {bad}"
+            );
+        }
+        let good = "-rw-r--r-- root/root 4096 2026-12-06 00:00 birds.db\ndrwxr-xr-x root/root 0 2026-12-06 00:00 recordings/\n";
+        let parsed = parse_verbose_listing(good).expect("regular + dir allowed");
+        assert_eq!(parsed.len(), 2);
     }
 
     /// The free-space check refuses before anything is halted or unpacked.

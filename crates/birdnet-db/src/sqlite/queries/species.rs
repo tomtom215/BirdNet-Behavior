@@ -728,6 +728,9 @@ pub fn prune_species_clips(
 pub struct SpeciesThreshold {
     /// Scientific name of the species.
     pub sci_name: String,
+    /// Classifier id this threshold applies to, or `None` for station-wide
+    /// (primary / legacy) rows (migration 68).
+    pub model_id: Option<String>,
     /// Custom confidence threshold (0.0–1.0).
     pub confidence_threshold: f64,
     /// When this threshold was created.
@@ -741,21 +744,25 @@ pub struct SpeciesThreshold {
 /// Returns `DbError` on query failure.
 pub fn get_species_thresholds(conn: &Connection) -> Result<Vec<SpeciesThreshold>, DbError> {
     let mut stmt = conn.prepare(
-        "SELECT sci_name, confidence_threshold, created_at FROM species_thresholds ORDER BY sci_name",
+        "SELECT sci_name, model_id, confidence_threshold, created_at
+           FROM species_thresholds
+          ORDER BY sci_name, COALESCE(model_id, '')",
     )?;
     let rows = stmt
         .query_map([], |row| {
             Ok(SpeciesThreshold {
                 sci_name: row.get(0)?,
-                confidence_threshold: row.get(1)?,
-                created_at: row.get(2)?,
+                model_id: row.get(1)?,
+                confidence_threshold: row.get(2)?,
+                created_at: row.get(3)?,
             })
         })?
         .collect::<Result<Vec<_>, _>>()?;
     Ok(rows)
 }
 
-/// Get all per-species confidence thresholds as a map (`sci_name` → threshold).
+/// Get station-wide (`model_id IS NULL`) per-species confidence thresholds as
+/// a flat map (`sci_name` → threshold).
 ///
 /// # Errors
 ///
@@ -763,7 +770,11 @@ pub fn get_species_thresholds(conn: &Connection) -> Result<Vec<SpeciesThreshold>
 pub fn get_species_threshold_map(
     conn: &Connection,
 ) -> Result<std::collections::HashMap<String, f64>, DbError> {
-    let mut stmt = conn.prepare("SELECT sci_name, confidence_threshold FROM species_thresholds")?;
+    let mut stmt = conn.prepare(
+        "SELECT sci_name, confidence_threshold
+           FROM species_thresholds
+          WHERE model_id IS NULL",
+    )?;
     let rows = stmt
         .query_map([], |row| {
             Ok((row.get::<_, String>(0)?, row.get::<_, f64>(1)?))
@@ -772,7 +783,31 @@ pub fn get_species_threshold_map(
     Ok(rows)
 }
 
-/// Set a per-species confidence threshold (upsert).
+/// Get all per-species confidence thresholds keyed by `(sci_name, model_id)`.
+///
+/// `None` in the key is a station-wide threshold; `Some(id)` applies only to
+/// detections from classifier `id` so thresholds never leak across scales.
+///
+/// # Errors
+///
+/// Returns `DbError` on query failure.
+pub fn get_scoped_species_threshold_map(
+    conn: &Connection,
+) -> Result<std::collections::HashMap<(String, Option<String>), f64>, DbError> {
+    let mut stmt =
+        conn.prepare("SELECT sci_name, model_id, confidence_threshold FROM species_thresholds")?;
+    let rows = stmt
+        .query_map([], |row| {
+            Ok((
+                (row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?),
+                row.get::<_, f64>(2)?,
+            ))
+        })?
+        .collect::<Result<std::collections::HashMap<(String, Option<String>), f64>, _>>()?;
+    Ok(rows)
+}
+
+/// Set a station-wide (`model_id = NULL`) per-species confidence threshold.
 ///
 /// # Errors
 ///
@@ -782,15 +817,38 @@ pub fn set_species_threshold(
     sci_name: &str,
     threshold: f64,
 ) -> Result<(), DbError> {
-    conn.execute(
-        "INSERT INTO species_thresholds (sci_name, confidence_threshold) VALUES (?1, ?2)
-         ON CONFLICT(sci_name) DO UPDATE SET confidence_threshold = ?2",
-        params![sci_name, threshold],
+    set_species_threshold_for_model(conn, sci_name, None, threshold)
+}
+
+/// Set a per-species confidence threshold scoped to `model_id` (or
+/// station-wide when `model_id` is `None` or blank).
+///
+/// # Errors
+///
+/// Returns `DbError` on query failure.
+pub fn set_species_threshold_for_model(
+    conn: &Connection,
+    sci_name: &str,
+    model_id: Option<&str>,
+    threshold: f64,
+) -> Result<(), DbError> {
+    let scope = model_id.map(str::trim).filter(|s| !s.is_empty());
+    let tx = conn.unchecked_transaction()?;
+    tx.execute(
+        "DELETE FROM species_thresholds
+          WHERE sci_name = ?1 AND COALESCE(model_id, '') = COALESCE(?2, '')",
+        params![sci_name, scope],
     )?;
+    tx.execute(
+        "INSERT INTO species_thresholds (sci_name, model_id, confidence_threshold)
+         VALUES (?1, ?2, ?3)",
+        params![sci_name, scope, threshold],
+    )?;
+    tx.commit()?;
     Ok(())
 }
 
-/// Remove a per-species confidence threshold.
+/// Remove every per-species confidence threshold for `sci_name` (all scopes).
 ///
 /// # Errors
 ///
@@ -799,6 +857,28 @@ pub fn delete_species_threshold(conn: &Connection, sci_name: &str) -> Result<(),
     conn.execute(
         "DELETE FROM species_thresholds WHERE sci_name = ?1",
         params![sci_name],
+    )?;
+    Ok(())
+}
+
+/// Remove the per-species confidence threshold for `(sci_name, model_id)`.
+///
+/// When `model_id` is `None` or blank, removes only the station-wide
+/// (`model_id IS NULL`) row, leaving classifier-specific rows intact.
+///
+/// # Errors
+///
+/// Returns `DbError` on query failure.
+pub fn delete_species_threshold_for_model(
+    conn: &Connection,
+    sci_name: &str,
+    model_id: Option<&str>,
+) -> Result<(), DbError> {
+    let scope = model_id.map(str::trim).filter(|s| !s.is_empty());
+    conn.execute(
+        "DELETE FROM species_thresholds
+          WHERE sci_name = ?1 AND COALESCE(model_id, '') = COALESCE(?2, '')",
+        params![sci_name, scope],
     )?;
     Ok(())
 }

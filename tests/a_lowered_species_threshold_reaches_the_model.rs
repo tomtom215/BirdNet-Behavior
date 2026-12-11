@@ -37,7 +37,6 @@ fn magpies(registry: &mut ClassifierRegistry, dir: &Path) -> usize {
     let mut pipeline = birdnet_core::detection::pipeline::PipelineConfig::default();
     let rate = model.infer_sample_rate();
     pipeline.target_sample_rate = rate;
-    pipeline.raw_audio_input = rate == 32_000;
     pipeline.chunk_duration_secs = model.recommended_chunk_secs();
 
     let path = dir.join("2026-05-19-birdnet-06:30:00.wav");
@@ -77,7 +76,7 @@ fn a_lowered_threshold_reaches_a_model_loaded_above_it() {
         &model_path,
         labels,
         ModelConfig {
-            confidence_threshold: 0.95,
+            confidence_threshold: 0.98,
             ..ModelConfig::default()
         },
     )
@@ -85,10 +84,10 @@ fn a_lowered_threshold_reaches_a_model_loaded_above_it() {
     let mut registry = ClassifierRegistry::single("birdnet", model);
     let base = loaded_thresholds(&registry);
     assert_eq!(base.len(), 1);
-    assert!((base[0] - 0.95).abs() < f32::EPSILON);
+    assert!((base[0] - 0.98).abs() < f32::EPSILON);
     let dir = tempfile::tempdir().expect("tempdir");
 
-    // Precondition: at its own 0.95 the model discards the ~0.93 magpie. If it
+    // Precondition: at its own 0.98 the model discards the ~0.95 magpie. If it
     // did not, the rest of this test would prove nothing.
     apply_threshold_floor(&mut registry, &base, None);
     assert_eq!(
@@ -111,7 +110,7 @@ fn a_lowered_threshold_reaches_a_model_loaded_above_it() {
     floor.set(0.99);
     apply_threshold_floor(&mut registry, &base, Some(&floor));
     assert!(
-        (registry.primary().model.config().confidence_threshold - 0.95).abs() < f32::EPSILON,
+        (registry.primary().model.config().confidence_threshold - 0.98).abs() < f32::EPSILON,
         "the floor lifted the model above its own threshold"
     );
 }

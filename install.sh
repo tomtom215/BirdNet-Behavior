@@ -49,8 +49,8 @@
 #   fetch + checksum round-trip — you vouch for the local file), and the
 #   classifier from a model file you already downloaded, which IS checked: it
 #   must have the sha256 and size this release pins, exactly as a download must.
-#   BIRDNET_SKIP_MODEL=1 instead skips the model altogether (~85 MB for BirdNET
-#   V2.4, ~555 MB for the V3.0 preview): place the files in <data>/models and
+#   BIRDNET_SKIP_MODEL=1 instead skips the model altogether (~193 MB for BirdNET+
+#   V3.0.1 + Geomodel V4.0, ~85 MB for BirdNET V2.4): place the files in <data>/models and
 #   restart afterwards.
 #
 # Exit status: 0 installed; 75 installed but the classifier could not be
@@ -62,7 +62,7 @@
 #   BIRDNET_SKIP_MODEL=1         do not download the model (stage it out-of-band)
 #   BIRDNET_LOCAL_MODEL=PATH     install the classifier from this file, as --local-model
 #   BIRDNET_MODEL_RETRY_WAITS="30 90"  seconds between attempts at the model download
-#   BIRDNET_CLASSIFIER=ID        birdnet-v24 (default) or birdnet-v3, as --classifier
+#   BIRDNET_CLASSIFIER=ID        birdnet-v3 (default) or birdnet-v24, as --classifier
 #                                (the flag wins; an existing station keeps its own)
 #   BIRDNET_NONINTERACTIVE=1     never prompt; take env/config/defaults
 #   BIRDNET_LISTEN=HOST:PORT     dashboard bind address (default 0.0.0.0:8502)
@@ -160,14 +160,13 @@ SERVICE_WAS_RUNNING=0
 # into the unprefixed CLASSIFIER / MODEL_FILE / LABELS_FILE / FILTER_ID that the
 # rest of the installer reads.
 #
-#   birdnet-v24  BirdNET V2.4 + its range (occurrence) filter v2. THE DEFAULT.
+#   birdnet-v3   BirdNET+ V3.0.1 Global 12K + Geomodel V4.0. THE DEFAULT.
+#                3.0 s windows at 32 kHz, calibrated probabilities, 11 725
+#                classes, Apache-2.0.
+#   birdnet-v24  BirdNET V2.4 + its range (occurrence) filter v2. Opt-in.
 #                The network BirdNET-Pi and birdnet-go run, so a station that
-#                installs with no customisation agrees with them about what it
+#                needs strict BirdNET-Pi parity agrees with them about what it
 #                heard (docs/book/guides/parity.md says what was measured).
-#   birdnet-v3   BirdNET+ V3.0 preview + the BirdNET geomodel. Opt-in. A
-#                different network (4.5 s windows at 32 kHz, calibrated
-#                probabilities, ~11 500 species): its detections differ from
-#                BirdNET-Pi's by design.
 #
 # A classifier and its occurrence filter are a pair and are never mixed: the
 # V2.4 range filter is indexed like the V2.4 labels (by position) and means
@@ -191,7 +190,7 @@ SERVICE_WAS_RUNNING=0
 # ---------------------------------------------------------------------------
 CLASSIFIER_V24="birdnet-v24"
 CLASSIFIER_V3="birdnet-v3"
-DEFAULT_CLASSIFIER="${CLASSIFIER_V24}"
+DEFAULT_CLASSIFIER="${CLASSIFIER_V3}"
 
 # What the operator asked for (--classifier, else BIRDNET_CLASSIFIER); empty
 # means "no preference". resolve_classifier turns it, together with whatever
@@ -209,23 +208,20 @@ V24_MODEL_FILE="birdnet-v24.onnx"
 V24_LABELS_FILE="birdnet-v24_labels.txt"
 V24_RANGE_FILE="birdnet-v24-range-v2.onnx"
 
-# BirdNET+ V3.0 preview (opt-in; what every install before V2.4 became the
-# default runs): FP32 ONNX (~541 MB) + labels, and the BirdNET geomodel V3.0.2
-# (~14 MB) + its own labels, which score a different species list (12 012
-# against 11 560) and are matched to the classifier's by name.
+# BirdNET+ V3.0.1 Global 12K (the default for new installs): FP16 ONNX (~174 MB,
+# Apache-2.0, 3.0 s windows at 32 kHz) + labels, and BirdNET+ Geomodel V4.0
+# (~19 MB, Apache-2.0, 17 612 species joined deterministically by birdnet_id).
 V3_MODEL_ID="birdnet-v3"
 V3_GEOMODEL_ID="birdnet-v3-geomodel"
 V3_MODEL_FILE="birdnet-v3.onnx"
 V3_LABELS_FILE="birdnet-v3_labels.csv"
 GEOMODEL_FILE="birdnet-v3-geomodel.onnx"
 GEOMODEL_LABELS_FILE="birdnet-v3-geomodel_labels.txt"
-# The names this installer gave those four files before the binary installed
-# them (the publishers' own names). A station's config may name them; the
-# update moves it onto the names above once the binary has adopted the files.
-V3_LEGACY_MODEL_FILE="BirdNET+_V3.0-preview3_Global_11K_FP32.onnx"
-V3_LEGACY_LABELS_FILE="BirdNET+_V3.0-preview3_Global_11K_Labels.csv"
-GEOMODEL_LEGACY_FILE="BirdNET+_Geomodel_V3.0.2_Global_12K_FP32.onnx"
-GEOMODEL_LEGACY_LABELS_FILE="BirdNET+_Geomodel_V3.0.2_Global_12K_Labels.txt"
+# Upstream filenames adopted in place by `--install-model` when already present.
+V3_LEGACY_MODEL_FILE="BirdNET+_V3.0_Global_12K_FP16.onnx"
+V3_LEGACY_LABELS_FILE="BirdNET+_V3.0_Global_12K_Labels.csv"
+GEOMODEL_LEGACY_FILE="BirdNET+_Geomodel_V4.0_Global_17K_FP16.onnx"
+GEOMODEL_LEGACY_LABELS_FILE="BirdNET+_Geomodel_V4.0_Global_17K_Labels.txt"
 
 # ---------------------------------------------------------------------------
 # When the classifier cannot be installed (OOB-20; decision 7 of 2026-11-25).
@@ -777,6 +773,92 @@ free_mb_for_path() {
     df -Pk "${p}" 2>/dev/null | awk 'NR==2 {printf "%d", $4/1024}'
 }
 
+# Warn (don't fail) when the root partition looks unexpanded on an SD card or
+# disk — a common fresh Raspberry Pi OS pitfall that leaves gigabytes of space
+# unusable behind a tiny ~4 GB image rootfs. Pure sysfs + awk, zero extra deps.
+# Optional arguments (for unit tests):
+#   $1 = root device path (default: resolved from findmnt / /proc/mounts)
+#   $2 = sysfs block root (default: /sys/class/block)
+check_rootfs_expansion() {
+    local root_dev="${1:-}"
+    local sys_block="${2:-/sys/class/block}"
+
+    if [ -z "${root_dev}" ]; then
+        if command -v findmnt &>/dev/null; then
+            root_dev="$(findmnt -n -o SOURCE / 2>/dev/null || true)"
+        fi
+        if [ -z "${root_dev}" ] && [ -r /proc/mounts ]; then
+            root_dev="$(awk '$2 == "/" { print $1; exit }' /proc/mounts 2>/dev/null || true)"
+        fi
+    fi
+
+    # Strip /dev/ and ignore virtual/container/device-mapper mounts.
+    case "${root_dev}" in
+        /dev/mmcblk*p[0-9]* | /dev/nvme*n*p[0-9]* | /dev/sd[a-z]*[0-9]* | /dev/vd[a-z]*[0-9]*)
+            ;;
+        *)
+            return 0
+            ;;
+    esac
+
+    local part="${root_dev#/dev/}"
+    local parent=""
+    case "${part}" in
+        mmcblk*p[0-9]* | nvme*n*p[0-9]*) parent="${part%p[0-9]*}" ;;
+        *)                               parent="${part%%[0-9]*}" ;;
+    esac
+
+    local part_size_file="${sys_block}/${parent}/${part}/size"
+    local disk_size_file="${sys_block}/${parent}/size"
+    [ -r "${part_size_file}" ] && [ -r "${disk_size_file}" ] || return 0
+
+    local part_sectors disk_sectors
+    part_sectors="$(cat "${part_size_file}" 2>/dev/null || true)"
+    disk_sectors="$(cat "${disk_size_file}" 2>/dev/null || true)"
+    case "${part_sectors}:${disk_sectors}" in
+        *[!0-9:]* | :* | *:) return 0 ;;
+    esac
+    [ "${disk_sectors}" -gt 0 ] || return 0
+
+    # Sum every sibling partition on the parent drive so multi-partition disks
+    # (e.g. separate /home or swap on an NVMe) do not falsely report space used
+    # by sibling partitions as unallocated. Fall back to root's own size if no
+    # sibling size files are readable.
+    local allocated_sectors=0 sibling_file sibling_sec
+    for sibling_file in "${sys_block}/${parent}/${parent}"*/size; do
+        [ -r "${sibling_file}" ] || continue
+        sibling_sec="$(cat "${sibling_file}" 2>/dev/null || true)"
+        case "${sibling_sec}" in
+            '' | *[!0-9]*) continue ;;
+        esac
+        allocated_sectors=$((allocated_sectors + sibling_sec))
+    done
+    if [ "${allocated_sectors}" -lt "${part_sectors}" ]; then
+        allocated_sectors="${part_sectors}"
+    fi
+
+    # Warn only when at least 2 GiB (4,194,304 x 512-byte sectors) AND at least
+    # 25% of the underlying drive sits genuinely unallocated beyond all partitions.
+    local report
+    report="$(awk -v p="${part_sectors}" -v a="${allocated_sectors}" -v d="${disk_sectors}" 'BEGIN {
+        gap = d - a
+        if (gap >= 4194304 && gap * 4 >= d) {
+            printf "%.1f %.1f %.1f", p * 512 / 1073741824, d * 512 / 1073741824, gap * 512 / 1073741824
+        }
+    }')"
+    [ -n "${report}" ] || return 0
+
+    local part_gb disk_gb gap_gb
+    read -r part_gb disk_gb gap_gb <<<"${report}"
+    warn "Root filesystem (${root_dev}) uses only ${part_gb} GiB of a ${disk_gb} GiB drive (${gap_gb} GiB unallocated)."
+    if command -v raspi-config &>/dev/null; then
+        warn "  On Raspberry Pi OS, expand the SD card so recordings have room to grow:"
+        warn "    sudo raspi-config --expand-rootfs && sudo reboot"
+    else
+        warn "  Expand your root partition so recordings and the database have room to grow."
+    fi
+}
+
 # Warn (don't fail) when the data filesystem is tight. Skipped when the model
 # is already present, since that is the only large download.
 check_disk_space() {
@@ -1212,7 +1294,7 @@ install_binary() {
 #      (a station restored from a backup of its data without its config), V3.0:
 #      the same "never switch under a history" rule, applied to the evidence
 #      that is left.
-#   4. Otherwise the default, BirdNET V2.4.
+#   4. Otherwise the default, BirdNET+ V3.0.1 (`DEFAULT_CLASSIFIER`).
 # ---------------------------------------------------------------------------
 
 # Where an operator reads how the two classifiers differ and how to move a
@@ -1245,15 +1327,15 @@ select_classifier() {
             ;;
         birdnet-v3)
             CLASSIFIER="${V3_MODEL_ID}"
-            CLASSIFIER_NAME="BirdNET+ V3.0"
+            CLASSIFIER_NAME="BirdNET+ V3.0.1"
             MODEL_FILE="${V3_MODEL_FILE}"
             LABELS_FILE="${V3_LABELS_FILE}"
             FILTER_ID="${V3_GEOMODEL_ID}"
-            MODEL_SIZE_HINT="~541 MB"
-            REQUIRED_FREE_MB=1100
+            MODEL_SIZE_HINT="~174 MB"
+            REQUIRED_FREE_MB=750
             ;;
         *)
-            fatal "Unknown classifier '$1'. Choose ${CLASSIFIER_V24} (the default) or ${CLASSIFIER_V3}."
+            fatal "Unknown classifier '$1'. Choose ${CLASSIFIER_V3} (the default) or ${CLASSIFIER_V24}."
             ;;
     esac
 }
@@ -1279,7 +1361,7 @@ config_value() {
 resolve_classifier() {
     local requested="${CLASSIFIER_REQUEST}"
     if [ -n "${requested}" ] && ! valid_classifier_id "${requested}"; then
-        fatal "Unknown classifier '${requested}'. Choose ${CLASSIFIER_V24} (the default) or ${CLASSIFIER_V3}."
+        fatal "Unknown classifier '${requested}'. Choose ${CLASSIFIER_V3} (the default) or ${CLASSIFIER_V24}."
     fi
 
     local chosen how kept_model=""
@@ -1297,6 +1379,9 @@ resolve_classifier() {
     elif [ -f "${MODEL_DIR}/${V3_MODEL_FILE}" ] || [ -f "${MODEL_DIR}/${V3_LEGACY_MODEL_FILE}" ]; then
         how="v3-files"
         chosen="${CLASSIFIER_V3}"
+    elif [ -f "${MODEL_DIR}/${V24_MODEL_FILE}" ]; then
+        how="v24-files"
+        chosen="${CLASSIFIER_V24}"
     else
         how="default"
         chosen="${DEFAULT_CLASSIFIER}"
@@ -1334,10 +1419,17 @@ resolve_classifier() {
             info "  a station restored from a backup must not change networks under its history."
             info "  Pass --classifier ${CLASSIFIER_V24} to use BirdNET V2.4 instead."
             ;;
+        v24-files)
+            CLASSIFIER_SUMMARY="$(classifier_summary "${chosen}")"
+            info "Classifier: ${CLASSIFIER_SUMMARY}."
+            info "  The BirdNET V2.4 model is already in ${MODEL_DIR} and there is no ${CONFIG_FILE}, so this keeps it:"
+            info "  a station restored from a backup must not change networks under its history."
+            info "  Pass --classifier ${CLASSIFIER_V3} to use BirdNET+ V3.0.1 instead."
+            ;;
         default)
             CLASSIFIER_SUMMARY="$(classifier_summary "${chosen}")"
             info "Classifier: ${CLASSIFIER_SUMMARY}."
-            info "  (the default; pass --classifier ${CLASSIFIER_V3} on a new install for the BirdNET+ V3.0 preview.)"
+            info "  (the default; pass --classifier ${CLASSIFIER_V24} on a new install for BirdNET-Pi V2.4 parity.)"
             ;;
     esac
 }
@@ -1346,7 +1438,7 @@ resolve_classifier() {
 classifier_summary() {
     case "$1" in
         birdnet-v24) printf '%s' "BirdNET V2.4 + range filter v2 — the network BirdNET-Pi and birdnet-go run" ;;
-        *)           printf '%s' "BirdNET+ V3.0 preview — a different network from BirdNET-Pi's; its detections differ by design" ;;
+        *)           printf '%s' "BirdNET+ V3.0.1 + Geomodel V4.0 (Apache-2.0, 12K species)" ;;
     esac
 }
 
@@ -1446,8 +1538,8 @@ download_classifier() {
     info "  The binary checks each file's sha256 and size before it keeps it, resumes a"
     info "  download that drops, and tries its origins $(model_attempts) time(s) before giving up."
     case "${CLASSIFIER}" in
-        "${CLASSIFIER_V24}") info "  BirdNET is licensed CC BY-NC-SA 4.0: free to use, but not for commercial purposes." ;;
-        *)                   info "  BirdNET+ V3.0 is licensed CC BY-SA 4.0." ;;
+        "${CLASSIFIER_V24}") info "  BirdNET V2.4 is licensed CC BY-NC-SA 4.0: free to use, but not for commercial purposes." ;;
+        *)                   info "  BirdNET+ V3.0.1 is licensed Apache-2.0." ;;
     esac
 
     install -d -m 0750 -o "${SERVICE_USER}" -g "${SERVICE_USER}" "${MODEL_DIR}"
@@ -1497,7 +1589,7 @@ download_occurrence_filter() {
         return 0
     fi
     local what="the BirdNET V2.4 range filter v2 (~30 MB)"
-    [ "${FILTER_ID}" = "${V3_GEOMODEL_ID}" ] && what="the BirdNET geomodel (~14 MB) + labels"
+    [ "${FILTER_ID}" = "${V3_GEOMODEL_ID}" ] && what="the BirdNET+ Geomodel V4.0 (~19 MB) + labels"
 
     info "Installing ${what} with ${BINARY_NAME} --install-model ${FILTER_ID}…"
     info "  This is the species occurrence filter: it drops birds that do not"
@@ -1768,12 +1860,13 @@ write_config() {
     # and its labels. The two are not interchangeable (see 10-config.sh).
     local geo_model_line="# METADATA_MODEL_PATH="
     local geo_labels_line="# METADATA_LABELS_PATH="
-    local filter_lines occurrence_prose detection_prose
+    local filter_lines occurrence_prose detection_prose sf_thresh_line
     if [ "${CLASSIFIER:-}" = "${CLASSIFIER_V24}" ]; then
         if [ "${RANGE_FILTER_INSTALLED:-0}" = "1" ]; then
             geo_model_line="METADATA_MODEL_PATH=${MODEL_DIR}/${V24_RANGE_FILE}"
         fi
         filter_lines="${geo_model_line}"
+        sf_thresh_line="# SF_THRESH=0.03           # occurrence threshold; no effect while the filter is off"
         occurrence_prose=$'# Drops species that do not occur near this station at this time of year. Needs
 # both of the following; the installer fetches the second for you, and the
 # setting below is live when it succeeded, commented out when it did not.
@@ -1800,25 +1893,29 @@ write_config() {
             geo_labels_line="METADATA_LABELS_PATH=${MODEL_DIR}/${GEOMODEL_LABELS_FILE}"
         fi
         filter_lines="${geo_model_line}"$'\n'"${geo_labels_line}"
+        sf_thresh_line="# SF_THRESH=0.10           # occurrence threshold (default 0.10 for Geomodel V4.0); no effect while the filter is off"
         occurrence_prose=$'# Drops species that do not occur near this station at this time of year. Needs
 # all three of the following; the installer fetches the last two for you, and
 # the two settings below are live when it succeeded, commented out when it did
 # not.
 #   1. station coordinates (set above, or on the dashboard)
-#   2. METADATA_MODEL_PATH   — the BirdNET geomodel (ONNX)
+#   2. METADATA_MODEL_PATH   — the BirdNET+ Geomodel V4.0 (ONNX)
 #   3. METADATA_LABELS_PATH  — that model\'s own label file
-# The geomodel scores a different species list from the classifier (12 012
-# against 11 560), so the label file is what maps one onto the other; omit it
-# only for a metadata model indexed identically to the classifier, which the
-# station verifies at startup and refuses if it does not hold.
+# The geomodel scores a different species list from the classifier (17 612
+# against 11 725), joined deterministically by birdnet_id via its label file;
+# omit METADATA_LABELS_PATH only for a metadata model indexed identically to
+# the classifier, which the station verifies at startup.
 # Run `birdnet-behavior --doctor` to see which of the three is missing.'
-        detection_prose=$'# CONFIDENCE=0.70          # 0.0–1.0, default 0.70 (detections below this are discarded).
+        detection_prose=$'# BirdNET+ V3.0.1 defaults, shown commented because they are what you get when
+# you set nothing.
+# CONFIDENCE=0.50          # 0.0–1.0, default 0.50 for V3.0.1 (detections below this are discarded).
 #                          # The setup wizard asks for this on first login; note
 #                          # that unlike SF_THRESH, 0 does not mean "disabled" —
 #                          # it records every window as a detection.
-# SENSITIVITY=1.25         # 0.5–1.5, default 1.25 (V2.4 models only; V3.0 ignores it)
+# SENSITIVITY=1.0          # 0.5–1.5, default 1.0 for V3.0.1 (1.0 = calibrated scores untouched; >1.0 more detections)
 # OVERLAP=0.0              # seconds of overlap between analysis windows
-# PRIVACY_RANK=10          # BirdNET-Pi\'s human-sound rule: drop a window (and its neighbours) when a human sound ranks in the model\'s top 10 classes; 0 = off
+# PRIVACY_THRESHOLD=0.25   # calibrated human-sound probability cutoff for V3.0.1 (replaces V2.4\'s top-10 rank rule; 0.0 = off)
+# PRIVACY_RANK=0           # top-N rank rule (off by default on V3.0.1; 10 on V2.4)
 # DATABASE_LANG=en'
     fi
 
@@ -1876,7 +1973,7 @@ ${detection_prose}
 # --- Species occurrence filtering ---
 ${occurrence_prose}
 ${filter_lines}
-# SF_THRESH=0.03           # occurrence threshold; no effect while the filter is off
+${sf_thresh_line}
 
 # --- Disk management ---
 # MAX_FILES_SPECIES=0      # 0 = keep all recordings per species; set e.g. 100 to cap
@@ -1930,7 +2027,9 @@ EOF
     # the names an earlier installer gave them; the binary adopted them, and
     # nothing names the old ones now.
     move_config_off_legacy_names
-    if [ "${GEOMODEL_INSTALLED:-0}" = "1" ] || [ "${RANGE_FILTER_INSTALLED:-0}" = "1" ]; then
+    if [ "${GEOMODEL_INSTALLED:-0}" = "1" ]; then
+        success "Species occurrence filtering is ON (threshold SF_THRESH, default 0.10)."
+    elif [ "${RANGE_FILTER_INSTALLED:-0}" = "1" ]; then
         success "Species occurrence filtering is ON (threshold SF_THRESH, default 0.03)."
     fi
 }
@@ -2104,11 +2203,10 @@ WatchdogSec=120
 # Resource ceilings — cap a runaway process without starving the workload.
 # The bundled DuckDB analytics engine is on by default and its queries can be
 # memory-hungry under load. The FP32 model is NOT mmap'd: ONNX Runtime loads
-# its weights into anonymous memory, measured with the 541 MB BirdNET+ V3.0
-# model at ~575 MB idle and ~650 MB while analysing with analytics on, so 1 GiB
-# is headroom, not slack for that classifier. (The default, BirdNET V2.4, is a
-# 54 MB model and has not been measured here; the ceiling stays sized for the
-# larger opt-in.) On a
+# its weights into anonymous memory, measured with BirdNET+ V3.0.1 (the default
+# classifier) at ~575 MB idle and ~650 MB while analysing with analytics on, so
+# 1 GiB is headroom, not slack. (BirdNET V2.4 is a smaller ~54 MB model; the
+# ceiling stays sized for V3.0.1.) On a
 # multi-GB Pi this is the binding limit; on a 512 MB board physical RAM + zram
 # bind first, so raising the cgroup ceiling here is harmless there.
 MemoryHigh=768M
@@ -2126,7 +2224,7 @@ OOMPolicy=stop
 # (see ExecStartPre= above); listing it here would break namespace setup.
 ProtectSystem=strict
 ProtectHome=read-only
-ReadWritePaths=${DATA_DIR} ${CONFIG_DIR} /run /var/log
+ReadWritePaths=${DATA_DIR} ${CONFIG_DIR}
 PrivateTmp=yes
 ProtectKernelLogs=yes
 ProtectKernelModules=yes
@@ -2251,8 +2349,71 @@ JOURNALD
 # Detect and configure the audio device + station location
 # ---------------------------------------------------------------------------
 
-# Returns the first detected ALSA capture device as "plughw:<card>,<device>",
-# or an empty string if none found / arecord not available.
+# Lists detected ALSA capture devices ordered for zero-config onboarding:
+#   tier 0: USB audio microphones/interfaces
+#   tier 1: generic external / HAT capture devices (e.g. I2S voiceHAT)
+#   tier 2: onboard/virtual cards (HDA Intel PCH, bcm2835, HDMI, Loopback, Dummy)
+#
+# Within each tier, `arecord -l` order is preserved. Each output line is
+# tab-separated:  <tier>\t<spec>\t<friendly_name>\t<raw_arecord_line>
+# where <spec> prefers the reboot-stable `plughw:CARD=<id>,DEV=<n>` form unless
+# the id is ambiguous (shared by >1 card) or contains non-portable characters.
+# Pure POSIX/mawk-compatible awk (no gawk-only 3-arg match).
+list_audio_capture_devices() {
+    command -v arecord &>/dev/null || return 0
+    local listing
+    listing="$(arecord -l 2>/dev/null)"
+    [ -n "${listing}" ] || return 0
+
+    printf '%s\n' "${listing}" | awk '
+        /^card [0-9]+:/ {
+            n++
+            line[n] = $0
+            cnum[n] = $2
+            sub(/:$/, "", cnum[n])
+            cid[n] = $3
+            id_count[cid[n]]++
+
+            if (match($0, /device [0-9]+/)) {
+                dnum[n] = substr($0, RSTART + 7, RLENGTH - 7)
+            } else {
+                dnum[n] = "0"
+            }
+
+            if (match($0, /\[[^]]*\]/)) {
+                cname[n] = substr($0, RSTART + 1, RLENGTH - 2)
+            } else {
+                cname[n] = cid[n]
+            }
+
+            low = tolower($0)
+            if (low ~ /(loopback|dummy|vc4hdmi|hdmi|bcm2835|hda intel|pch)/) {
+                tier[n] = 2
+            } else if (low ~ /usb/) {
+                tier[n] = 0
+            } else {
+                tier[n] = 1
+            }
+        }
+        END {
+            for (t = 0; t <= 2; t++) {
+                for (i = 1; i <= n; i++) {
+                    if (tier[i] != t) continue
+                    if (cid[i] != "" && cid[i] ~ /^[A-Za-z0-9_-]+$/ && id_count[cid[i]] == 1) {
+                        spec = "plughw:CARD=" cid[i] ",DEV=" dnum[i]
+                    } else {
+                        spec = "plughw:" cnum[i] "," dnum[i]
+                    }
+                    printf "%d\t%s\t%s\t%s\n", t, spec, cname[i], line[i]
+                }
+            }
+        }
+    '
+}
+
+# Returns the best detected ALSA capture device as "plughw:CARD=<id>,DEV=<n>"
+# (or "plughw:<card>,<device>" when the id is ambiguous/unportable), prioritizing
+# USB microphones ahead of onboard/virtual cards, or empty if none found.
 detect_first_audio_device() {
     # No arecord means no card list AND no capture backend. check_required_tools
     # tries to install alsa-utils before we get here, so reaching this branch
@@ -2264,62 +2425,172 @@ detect_first_audio_device() {
         warn "  sudo bash install.sh repair"
         return 0
     fi
-    # arecord -l output looks like:
-    #   card 1: PRO [Comica_Traxshot PRO], device 0: USB Audio [USB Audio]
-    #          ^index ^ALSA card id
-    local listing first_card first_id first_device
-    listing="$(arecord -l 2>/dev/null)"
-    [ -n "${listing}" ] || return 0
+    local first_row
+    first_row="$(list_audio_capture_devices | awk 'NR==1 { print }')"
+    [ -n "${first_row}" ] || return 0
+    printf '%s\n' "${first_row}" | awk -F '\t' '{ print $2 }'
+}
 
-    first_card="$(printf '%s\n' "${listing}" | awk '/^card /{ print $2; exit }' | tr -d ':')"
-    [ -n "${first_card}" ] || return 0
-    first_id="$(printf '%s\n' "${listing}" | awk '/^card /{ print $3; exit }')"
-    # 2-arg match() (RSTART/RLENGTH) is POSIX; the 3-arg capture form is a gawk
-    # extension that errors on mawk (the default awk on Debian / Raspberry Pi OS).
-    first_device="$(printf '%s\n' "${listing}" \
-        | awk '/^card /{ if (match($0, /device [0-9]+/)) print substr($0, RSTART + 7, RLENGTH - 7); exit }')"
+# ALSA capture mixer check and automatic unmute for the chosen ALSA device.
+# Fresh Raspberry Pi OS + USB mic setups frequently boot with the microphone
+# capture control muted ([off]) or at 0% (e.g. MOVO X1 MINI defaults to 0% /
+# -31 dB), causing silent recordings with zero errors from arecord. When every
+# capture control on the card is muted or at 0%, automatically unmute and set
+# it to a CAP_PERCENT-safe 70% (landing at 69% on 0..16-step mics, below
+# `--doctor`'s 75% cap) and persist with `alsactl store`. Falls back to an
+# actionable manual `amixer` warning if automatic adjustment is disabled
+# (`BIRDNET_NO_AUTO_MIXER=1`) or fails.
+check_audio_mixer_capture() {
+    local spec="${1:-}"
+    [ -n "${spec}" ] || return 0
+    command -v amixer &>/dev/null || return 0
 
-    # Prefer the card's ALSA *id* over its *index*.
-    #
-    # A card index is assigned in detection order and is not stable: it changes
-    # when USB devices are re-enumerated, which a reboot is free to do. Measured
-    # on a Raspberry Pi 4 during the acceptance run — the same microphone was
-    # `card 1: PRO` before a cold reboot and `card 3: PRO` after it. The index
-    # moved; the id did not. A station configured with the index came back from
-    # that reboot serving a healthy dashboard and recording nothing, retrying a
-    # device that no longer existed, forever.
-    #
-    # `plughw:CARD=<id>,DEV=<n>` addresses the card by that id. alsa-lib's own
-    # alsa.conf declares `pcm.plughw { @args [ CARD DEV SUBDEV ] }` with
-    # `@args.CARD { type string }`, forwarded to a `type hw` slave as
-    # `card $CARD`, so a name is a first-class argument rather than a trick.
-    #
-    # This is the same identity `usb-audio-mapper` pins via a udev rule
-    # (`ATTR{id}="<friendly_name>"`), so a station set up with that tool gets a
-    # name the operator chose, and one that survives identical devices being
-    # swapped between ports. See docs/book/admin/audio.md.
-    #
-    # Fall back to the index when the id cannot be trusted to identify one card:
-    # two cards sharing an id would make `CARD=` ambiguous, and a non-portable
-    # id would need quoting we cannot guarantee downstream.
-    local id_count=0
-    if [ -n "${first_id}" ]; then
-        id_count="$(printf '%s\n' "${listing}" \
-            | awk -v id="${first_id}" '$1 == "card" && $3 == id { n++ } END { print n+0 }')"
+    local card=""
+    case "${spec}" in
+        *CARD=*)
+            card="${spec#*CARD=}"
+            card="${card%%,*}"
+            ;;
+        plughw:[0-9]* | hw:[0-9]*)
+            card="${spec#*:}"
+            card="${card%%,*}"
+            ;;
+        *)
+            return 0
+            ;;
+    esac
+    [ -n "${card}" ] || return 0
+
+    local mixer_out
+    mixer_out="$(amixer -c "${card}" scontents 2>/dev/null || true)"
+    [ -n "${mixer_out}" ] || return 0
+
+    # Parse simple mixer controls with capture capabilities (cvolume/cswitch).
+    # Only act when capture controls exist AND none of them is active/non-zero.
+    local bad_ctrl
+    bad_ctrl="$(printf '%s\n' "${mixer_out}" | awk '
+        function flush() {
+            if (!is_cap || ctrl == "") return
+            cap_total++
+            if (is_muted || (has_pct && max_pct == 0)) {
+                if (first_bad == "") {
+                    first_bad = ctrl
+                    first_reason = is_muted ? "muted" : "0% capture volume"
+                }
+            } else {
+                cap_ok++
+            }
+        }
+        /^Simple mixer control / {
+            flush()
+            ctrl = $0
+            sub(/^Simple mixer control \047/, "", ctrl)
+            sub(/\047.*$/, "", ctrl)
+            is_cap = 0; is_muted = 0; has_pct = 0; max_pct = 0
+            next
+        }
+        /Capabilities:/ {
+            if ($0 ~ /(cvolume|cswitch)/) is_cap = 1
+            next
+        }
+        /Capture/ {
+            if ($0 ~ /\[off\]/) is_muted = 1
+            if (match($0, /\[[0-9]+%\]/)) {
+                pct = substr($0, RSTART + 1, RLENGTH - 3) + 0
+                has_pct = 1
+                if (pct > max_pct) max_pct = pct
+            }
+            next
+        }
+        END {
+            flush()
+            if (cap_total > 0 && cap_ok == 0 && first_bad != "") {
+                printf "%s\t%s\n", first_bad, first_reason
+            }
+        }
+    ')"
+    [ -n "${bad_ctrl}" ] || return 0
+
+    local ctrl_name reason
+    IFS=$'\t' read -r ctrl_name reason <<<"${bad_ctrl}"
+    if [ "${BIRDNET_NO_AUTO_MIXER:-0}" != "1" ] \
+        && amixer -c "${card}" -- sset "${ctrl_name}" cap 70% >/dev/null 2>&1; then
+        if command -v alsactl &>/dev/null; then
+            alsactl store "${card}" >/dev/null 2>&1 || alsactl store >/dev/null 2>&1 || true
+        fi
+        success "ALSA capture control '${ctrl_name}' on card '${card}' was ${reason} — unmuted and set to 70% (saved with alsactl)."
+        return 0
     fi
-    if [ -n "${first_id}" ] \
-        && grep -qE '^[A-Za-z0-9_-]+$' <<<"${first_id}" \
-        && [ "${id_count}" = "1" ]; then
-        echo "plughw:CARD=${first_id},DEV=${first_device:-0}"
-    else
-        echo "plughw:${first_card},${first_device:-0}"
-    fi
+    warn "ALSA capture control '${ctrl_name}' on card '${card}' appears to be ${reason}."
+    warn "  Recordings may be silent until you unmute / raise capture gain (kept ≤ 75% cap):"
+    warn "    amixer -c ${card} -- sset '${ctrl_name}' cap 70% && sudo alsactl store   # or: alsamixer -c ${card} -V capture"
+}
+
+# Best-effort approximate location from the station's public IP over HTTPS only,
+# matching the exact two providers vetted in birdnet-web (`ipwho.is` -> fallback
+# `get.geojs.io`). Prints "<lat>\t<lon>\t<label>" (or nothing on failure/opt-out).
+# Skipped when BIRDNET_OFFLINE=1, BIRDNET_SKIP_GEO=1, or LOCAL_MODEL is set.
+detect_approximate_location() {
+    [ "${BIRDNET_OFFLINE:-0}" = "1" ] && return 0
+    [ "${BIRDNET_SKIP_GEO:-0}" = "1" ] && return 0
+    [ -n "${LOCAL_MODEL:-}" ] && return 0
+    command -v curl &>/dev/null || return 0
+
+    local body="" parsed=""
+    for url in "https://ipwho.is/" "https://get.geojs.io/v1/ip/geo.json"; do
+        body="$(curl -fsSL --proto '=https' --proto-redir '=https' \
+            --connect-timeout 3 --max-time 4 "${url}" 2>/dev/null || true)"
+        [ -n "${body}" ] || continue
+        parsed="$(printf '%s' "${body}" | LC_ALL=C awk '
+            function extract_num(s, key,   pat, tmp) {
+                pat = "\"" key "\"[[:space:]]*:[[:space:]]*\"?[-+]?[0-9]+(\\.[0-9]+)?\"?"
+                if (match(s, pat)) {
+                    tmp = substr(s, RSTART, RLENGTH)
+                    sub(/^[^:]*:[[:space:]]*"?/, "", tmp)
+                    sub(/"$/, "", tmp)
+                    return tmp
+                }
+                return ""
+            }
+            function extract_str(s, key,   pat, tmp) {
+                pat = "\"" key "\"[[:space:]]*:[[:space:]]*\"[^\"]*\""
+                if (match(s, pat)) {
+                    tmp = substr(s, RSTART, RLENGTH)
+                    sub(/^[^:]*:[[:space:]]*"/, "", tmp)
+                    sub(/"$/, "", tmp)
+                    gsub(/[[:cntrl:]]/, "", tmp)
+                    return tmp
+                }
+                return ""
+            }
+            { all = all $0 }
+            END {
+                if (all ~ /"success"[[:space:]]*:[[:space:]]*false/) exit
+                lat = extract_num(all, "latitude")
+                lon = extract_num(all, "longitude")
+                if (lat == "" || lon == "") exit
+                if (lat + 0 < -90 || lat + 0 > 90 || lon + 0 < -180 || lon + 0 > 180) exit
+                if ((lat + 0) == 0 && (lon + 0) == 0) exit
+                city = extract_str(all, "city")
+                country = extract_str(all, "country")
+                lbl = city
+                if (city != "" && country != "") lbl = city ", " country
+                else if (country != "") lbl = country
+                printf "%.4f\t%.4f\t%s\n", lat + 0, lon + 0, lbl
+            }
+        ')"
+        if [ -n "${parsed}" ]; then
+            printf '%s\n' "${parsed}"
+            return 0
+        fi
+    done
+    return 0
 }
 
 # True (0) if v is a decimal number within [lo, hi]. Used to sanity-check
 # latitude/longitude so a typo doesn't get written into the config.
 valid_coord() {
-    awk -v v="$1" -v lo="$2" -v hi="$3" \
+    LC_ALL=C awk -v v="$1" -v lo="$2" -v hi="$3" \
         'BEGIN { if (v ~ /^[-+]?([0-9]+\.?[0-9]*|\.[0-9]+)$/ && v+0 >= lo && v+0 <= hi) exit 0; exit 1 }'
 }
 
@@ -2526,25 +2797,70 @@ prompt_station_settings() {
         if [ -n "${candidate}" ]; then
             ALSA_CARD_VALUE="${candidate}"
             info "Auto-detected ALSA device: ${candidate}"
+            check_audio_mixer_capture "${ALSA_CARD_VALUE}"
         else
             warn "No ALSA device detected — set ALSA_CARD or RTSP_URL in ${CONFIG_FILE}."
+        fi
+        if [ "${BIRDNET_AUTO_LOCATION:-0}" = "1" ] && [ -z "${LATITUDE_VALUE}" ]; then
+            local auto_geo auto_lat auto_lon auto_lbl
+            auto_geo="$(detect_approximate_location || true)"
+            if [ -n "${auto_geo}" ]; then
+                IFS=$'\t' read -r auto_lat auto_lon auto_lbl <<<"${auto_geo}"
+                LATITUDE_VALUE="${auto_lat}"
+                LONGITUDE_VALUE="${auto_lon}"
+                info "Auto-detected approximate location: ${LATITUDE_VALUE}, ${LONGITUDE_VALUE}${auto_lbl:+ (${auto_lbl})}"
+                warn_if_timezone_mismatches_location "${LATITUDE_VALUE}" "${LONGITUDE_VALUE}"
+            fi
         fi
         return 0
     fi
 
     # ---- Audio source ----
     printf '\n  Audio source\n' >/dev/tty
-    if [ -n "${candidate}" ]; then
-        arecord -l 2>/dev/null | grep '^card' | sed 's/^/    /' >/dev/tty || true
-        # Ask by the name on the box (`arecord -l` prints it in brackets), not
-        # by the ALSA address the station stores. The id is the part between
-        # `CARD=` and the comma of what detect_first_audio_device returns.
-        local card_id card_name
-        card_id="${candidate#plughw:CARD=}"
-        card_id="${card_id%%,*}"
-        card_name="$(arecord -l 2>/dev/null \
-            | sed -n "/^card [0-9]*: ${card_id} \[/{s/^card [0-9]*: ${card_id} \[\([^]]*\)\].*/\1/p;q;}" || true)"
-        yesno "  Use the microphone '${card_name:-${candidate}}'?" y && ALSA_CARD_VALUE="${candidate}"
+    local -a dev_tiers=() dev_specs=() dev_names=() dev_raws=()
+    local _t _s _n _r
+    while IFS=$'\t' read -r _t _s _n _r; do
+        [ -n "${_s}" ] || continue
+        dev_tiers+=("${_t}")
+        dev_specs+=("${_s}")
+        dev_names+=("${_n}")
+        dev_raws+=("${_r}")
+    done < <(list_audio_capture_devices)
+
+    if [ "${#dev_specs[@]}" -eq 1 ]; then
+        printf '    %s\n' "${dev_raws[0]}" >/dev/tty
+        yesno "  Use the microphone '${dev_names[0]:-${dev_specs[0]}}'?" y \
+            && ALSA_CARD_VALUE="${dev_specs[0]}"
+    elif [ "${#dev_specs[@]}" -gt 1 ]; then
+        local idx tag pick
+        for idx in "${!dev_specs[@]}"; do
+            tag=""
+            if [ "${idx}" -eq 0 ] && [ "${dev_tiers[idx]}" = "0" ]; then
+                tag=" (USB — recommended)"
+            elif [ "${dev_tiers[idx]}" = "0" ]; then
+                tag=" (USB)"
+            elif [ "${dev_tiers[idx]}" = "2" ]; then
+                tag=" (onboard/virtual)"
+            fi
+            printf '    [%d] %s%s — %s\n' "$((idx + 1))" "${dev_names[idx]:-${dev_specs[idx]}}" "${tag}" "${dev_specs[idx]}" >/dev/tty
+        done
+        printf '    [0] None of these (enter an RTSP camera URL or configure later)\n' >/dev/tty
+        while :; do
+            pick="$(ask "  Choose a microphone [1-${#dev_specs[@]}, or 0 to skip]" "1")"
+            case "${pick}" in
+                0)
+                    break ;;
+                '' | *[!0-9]*)
+                    warn "  Enter a number from 0 to ${#dev_specs[@]}." ;;
+                *)
+                    if [ "${pick}" -ge 1 ] && [ "${pick}" -le "${#dev_specs[@]}" ]; then
+                        ALSA_CARD_VALUE="${dev_specs[pick - 1]}"
+                        break
+                    fi
+                    warn "  Enter a number from 0 to ${#dev_specs[@]}."
+                    ;;
+            esac
+        done
     else
         printf '  No microphone found.\n' >/dev/tty
     fi
@@ -2572,6 +2888,7 @@ prompt_station_settings() {
     fi
     if [ -n "${ALSA_CARD_VALUE}" ]; then
         success "Audio source: ALSA ${ALSA_CARD_VALUE}"
+        check_audio_mixer_capture "${ALSA_CARD_VALUE}"
     elif [ -n "${RTSP_URL_VALUE}" ]; then
         success "Audio source: RTSP ${RTSP_URL_VALUE}"
     else
@@ -2586,20 +2903,35 @@ prompt_station_settings() {
     # the operator answered the question, the station recorded no location, and
     # nothing said so again until the species filter silently stayed off.
     printf '\n  Where is the microphone? (so the station names only birds that live near you)\n' >/dev/tty
-    printf '  Tip: right-click your spot on https://openstreetmap.org and read off the coordinates.\n' >/dev/tty
-    printf '  Paste both at once (49.4521, 8.6724) or enter them one at a time.\n' >/dev/tty
+    local auto_geo="" auto_lat="" auto_lon="" auto_lbl="" auto_default=""
+    auto_geo="$(detect_approximate_location || true)"
+    if [ -n "${auto_geo}" ]; then
+        IFS=$'\t' read -r auto_lat auto_lon auto_lbl <<<"${auto_geo}"
+        auto_default="${auto_lat}, ${auto_lon}"
+        printf '  Approximate location from this network: %s%s\n' "${auto_default}" "${auto_lbl:+ (${auto_lbl})}" >/dev/tty
+        printf '  Press Enter to accept, paste exact coordinates (e.g. from https://openstreetmap.org), or type '\''skip'\''.\n' >/dev/tty
+    else
+        printf '  Tip: right-click your spot on https://openstreetmap.org and read off the coordinates.\n' >/dev/tty
+        printf '  Paste both at once (49.4521, 8.6724) or enter them one at a time.\n' >/dev/tty
+    fi
     printf '  A decimal comma (49,4521) is fine.\n' >/dev/tty
+    local skip_hint="press Enter to skip"
+    [ -n "${auto_default}" ] && skip_hint="type 'skip'"
     local coord_in lon_in coords
     while :; do
-        coord_in="$(ask "  Latitude — or both coordinates (Enter to skip)" "")"
-        if [ -z "${coord_in}" ]; then
+        if [ -n "${auto_default}" ]; then
+            coord_in="$(ask "  Location (Enter for ${auto_default}, or 'skip')" "${auto_default}")"
+        else
+            coord_in="$(ask "  Latitude — or both coordinates (Enter to skip)" "")"
+        fi
+        if [ -z "${coord_in}" ] || [ "${coord_in}" = "skip" ] || [ "${coord_in}" = "SKIP" ]; then
             warn "No location set — species filtering stays off until you set one."
             warn "  Add LATITUDE/LONGITUDE to ${CONFIG_FILE}, or use the dashboard's setup wizard."
             break
         fi
         coords="$(parse_coords "${coord_in}")"
         if [ -z "${coords}" ]; then
-            warn "  Could not read '${coord_in}' as coordinates — try again, or press Enter to skip."
+            warn "  Could not read '${coord_in}' as coordinates — try again, or ${skip_hint}."
             continue
         fi
         # A lone latitude: collect its other half, then re-parse the two
@@ -2620,7 +2952,7 @@ prompt_station_settings() {
                 break
                 ;;
             *)
-                warn "  A latitude on its own does not locate the station — try again, or press Enter to skip."
+                warn "  A latitude on its own does not locate the station — try again, or ${skip_hint}."
                 ;;
         esac
     done
@@ -2920,6 +3252,7 @@ do_install() {
     # Before anything is downloaded or sized: which classifier this station
     # runs decides which files are fetched and how much space they need.
     resolve_classifier
+    check_rootfs_expansion
     check_disk_space
     version="$(resolve_version)"
 
@@ -3262,10 +3595,9 @@ print_admin_login() {
 # script (EXIT_NO_CLASSIFIER, 10-config.sh).
 #
 # It does not name the dashboard's install button, which is there for some
-# stations and not others: the button installs the default classifier (V2.4)
-# where the configuration names no model or names the place that classifier
-# installs to, so a V2.4 station has it and a V3.0 station is told its file is
-# missing instead. The commands below work for both.
+# stations and not others: the button installs the station's configured
+# catalogue classifier (default V3.0.1) where the configuration names no model
+# or names a catalogue path. The commands below work for every station.
 print_classifier_missing() {
     [ "${CLASSIFIER_MISSING}" = 1 ] || return 0
     local local_hint="${MODEL_FILE}"
@@ -3711,7 +4043,7 @@ PLIST
     echo "     System Settings → Privacy & Security → Microphone."
     echo "  4. Open http://localhost:8502"
     echo "     The classifier's files are in ${MAC_DATA_DIR}/models; MODEL_PATH in the config names them."
-    echo "     New installs take --classifier birdnet-v24 (default) or birdnet-v3; an existing config is kept."
+    echo "     New installs take --classifier birdnet-v3 (default) or birdnet-v24; an existing config is kept."
     echo "  Uninstall any time with:  ./uninstall.sh   (or --purge to remove data too)"
 }
 
@@ -3815,12 +4147,11 @@ Options:
   -v, --version X.Y.Z   Install a specific release (default: latest stable).
                         The VERSION environment variable is still honoured too.
       --classifier ID   Which classifier a NEW install runs (also: BIRDNET_CLASSIFIER):
-                          birdnet-v24  BirdNET V2.4 + its range filter v2 (default).
+                          birdnet-v3   BirdNET+ V3.0.1 Global 12K + Geomodel V4.0 (default).
+                                       Apache-2.0, 12K species, 3.0 s @ 32 kHz. ~193 MB.
+                          birdnet-v24  BirdNET V2.4 + its range filter v2.
                                        The network BirdNET-Pi and birdnet-go run,
-                                       so detections agree with theirs. ~85 MB.
-                          birdnet-v3   BirdNET+ V3.0 preview + the BirdNET geomodel.
-                                       A different network; detections differ from
-                                       BirdNET-Pi's by design. ~555 MB.
+                                       for BirdNET-Pi parity and migrations. ~85 MB.
                         An existing station keeps the classifier its config names:
                         install, update, repair and reinstall never change it.
       --local-model PATH

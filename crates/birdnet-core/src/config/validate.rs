@@ -552,7 +552,7 @@ fn check_confidence_ceiling(config: &Config, out: &mut Vec<Finding>) {
     let Some(Ok(v)) = parse_float(config, "CONFIDENCE") else {
         return;
     };
-    if v <= CONFIDENCE_CEILING {
+    if !v.is_finite() || v <= CONFIDENCE_CEILING {
         return;
     }
     out.push(Finding::warn(
@@ -574,7 +574,7 @@ fn check_sf_thresh_ceiling(config: &Config, out: &mut Vec<Finding>) {
     let Some(Ok(v)) = parse_float(config, "SF_THRESH") else {
         return;
     };
-    if v <= SF_THRESH_CEILING {
+    if !v.is_finite() || v <= SF_THRESH_CEILING {
         return;
     }
     out.push(Finding::warn(
@@ -641,7 +641,7 @@ fn check_privacy_threshold_scale(config: &Config, out: &mut Vec<Finding>) {
     let Some(Ok(v)) = parse_float(config, "PRIVACY_THRESHOLD") else {
         return;
     };
-    if v <= PRIVACY_THRESHOLD_CEILING {
+    if !v.is_finite() || v <= PRIVACY_THRESHOLD_CEILING {
         return;
     }
     out.push(Finding::warn(
@@ -2113,6 +2113,22 @@ mod tests {
                 findings.iter().all(|f| f.key != b.config_key),
                 "{}={ok} was flagged: {findings:?}",
                 b.config_key
+            );
+        }
+    }
+
+    #[test]
+    fn non_finite_threshold_values_emit_only_range_error_not_ceiling_warning() {
+        for key in ["CONFIDENCE", "SF_THRESH", "PRIVACY_THRESHOLD"] {
+            let findings = validate(&cfg(&[(key, "NaN")]));
+            let mine: Vec<&Finding> = findings.iter().filter(|f| f.key == key).collect();
+            assert!(
+                mine.iter().any(|f| f.severity == Severity::Error),
+                "{key}=NaN must emit a range error: {mine:?}"
+            );
+            assert!(
+                mine.iter().all(|f| f.severity != Severity::Warning),
+                "{key}=NaN must not emit a bogus ceiling warning: {mine:?}"
             );
         }
     }

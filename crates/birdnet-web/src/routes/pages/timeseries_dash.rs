@@ -341,16 +341,40 @@ fn render_trend_table(
         return r#"<p class="tsd-muted">No trend data yet.</p>"#.to_string();
     }
     // The last thirty complete days are the chart; the thirty before them are its ghost.
-    let shown: Vec<_> = rows.iter().rev().take(30).rev().collect();
-    let before: Vec<_> = rows.iter().rev().skip(30).take(30).rev().collect();
-    let point = |r: &&birdnet_timeseries::types::results::TrendRow| super::viz::TrendPoint {
+    let shown_start = rows.len().saturating_sub(30);
+    let before_start = shown_start.saturating_sub(30);
+    let shown = &rows[shown_start..];
+    let before = &rows[before_start..shown_start];
+    let point = |r: &birdnet_timeseries::types::results::TrendRow| super::viz::TrendPoint {
         date: r.date.clone(),
         value: r.daily_detections as f64,
         smooth: r.moving_avg_detections,
     };
     let pts: Vec<_> = shown.iter().map(point).collect();
     let prior: Vec<_> = before.iter().map(point).collect();
-    let listened_shown = listened.map(|l| l[l.len().saturating_sub(pts.len())..].to_vec());
+    let any_row_unlistened = rows.iter().any(|r| !r.listened);
+    let effective_listened: Option<Vec<bool>> =
+        (listened.is_some() || any_row_unlistened).then(|| {
+            let len = rows.len();
+            rows.iter()
+                .enumerate()
+                .map(|(i, r)| {
+                    let ledger_ok = match listened {
+                        Some(l) if l.len() == len => l[i],
+                        Some(l) => i
+                            .checked_sub(len.saturating_sub(l.len()))
+                            .and_then(|k| l.get(k).copied())
+                            .unwrap_or(true),
+                        None => true,
+                    };
+                    r.listened && ledger_ok
+                })
+                .collect()
+        });
+    let listened_shown = effective_listened.as_deref().map(|l| &l[shown_start..]);
+    let listened_prior = effective_listened
+        .as_deref()
+        .map(|l| &l[before_start..shown_start]);
     let mut html = super::viz::trend_chart(
         &pts,
         &super::viz::TrendOpts {
@@ -359,7 +383,8 @@ fn render_trend_table(
             smooth_name: "7-day average",
             bars: true,
             prior: &prior,
-            listened: listened_shown.as_deref(),
+            listened: listened_shown,
+            prior_listened: listened_prior,
         },
     );
     html.push_str(TABLE_OPEN);
@@ -382,14 +407,185 @@ fn render_trend_table(
     html
 }
 
+/// Sanitize Shannon H′ so negative zero (`-0.0`) or numerical underflow never
+/// leaks into the UI (`ANA14d`).
+#[cfg(feature = "analytics")]
+fn clean_shannon(h: f64) -> f64 {
+    if h <= 0.0 || !h.is_finite() { 0.0 } else { h }
+}
+
 /// Shannon H′ for a table cell. A day with one species has H′ = −(1 · ln 1),
 /// which DuckDB returns as −0.0 and `{:.3}` prints as "-0.000" (`ANA14d`).
 /// H′ is never negative, so anything at or below zero is shown as 0.000.
 #[cfg(feature = "analytics")]
 fn shannon_cell(h: Option<f64>) -> String {
-    h.map_or_else(
+    h.filter(|v| v.is_finite())
+        .map_or_else(|| "—".to_string(), |v| format!("{:.3}", clean_shannon(v)))
+}
+
+/// Order-1 Hill number (`^1D = exp(H′)`): effective number of equally-common
+/// species corresponding to Shannon entropy `h`.
+#[cfg(feature = "analytics")]
+fn hill_q1_cell(h: Option<f64>) -> String {
+    h.filter(|v| v.is_finite()).map_or_else(
         || "—".to_string(),
-        |v| format!("{:.3}", if v <= 0.0 { 0.0 } else { v }),
+        |v| format!("{:.1}", clean_shannon(v).exp()),
+    )
+}
+
+/// Aggregated ecological community summary across a window of daily
+/// `DiversityRow`s (Hill `^0D` richness, Hill `^1D = exp(H′)` effective
+/// species, Shannon H′, and Pielou's evenness `J′` gated on `S >= 2`).
+#[cfg(feature = "analytics")]
+struct EcoWindowSummary {
+    days_with_h: usize,
+    mean_richness: f64,
+    mean_shannon_h: f64,
+    mean_hill_q1: f64,
+    evenness_days: usize,
+    mean_evenness: Option<f64>,
+}
+
+#[cfg(feature = "analytics")]
+#[allow(
+    clippy::cast_precision_loss,
+    reason = "window day counts are at most 365 and fit exactly in f64"
+)]
+fn summarize_eco_window<'a>(
+    rows: impl Iterator<Item = &'a birdnet_timeseries::types::results::DiversityRow>,
+) -> Option<EcoWindowSummary> {
+    let mut days_with_h = 0usize;
+    let mut sum_richness = 0.0_f64;
+    let mut sum_h = 0.0_f64;
+    let mut sum_q1 = 0.0_f64;
+    let mut evenness_days = 0usize;
+    let mut sum_ev = 0.0_f64;
+
+    for r in rows {
+        if r.species_richness <= 0 {
+            continue;
+        }
+        if let Some(h) = r.shannon_h.filter(|v| v.is_finite()) {
+            let hc = clean_shannon(h);
+            days_with_h += 1;
+            sum_richness += r.species_richness as f64;
+            sum_h += hc;
+            sum_q1 += hc.exp();
+        }
+        // Pielou's J′ = H′ / ln(S) is mathematically undefined for S <= 1
+        // because ln(1) = 0; gate strictly on species_richness >= 2.
+        if r.species_richness >= 2
+            && let Some(ev) = r.pielou_evenness.filter(|v| v.is_finite())
+        {
+            evenness_days += 1;
+            sum_ev += ev.clamp(0.0, 1.0);
+        }
+    }
+    if days_with_h == 0 {
+        return None;
+    }
+    let denom = days_with_h as f64;
+    Some(EcoWindowSummary {
+        days_with_h,
+        mean_richness: sum_richness / denom,
+        mean_shannon_h: sum_h / denom,
+        mean_hill_q1: sum_q1 / denom,
+        evenness_days,
+        mean_evenness: (evenness_days > 0).then(|| sum_ev / evenness_days as f64),
+    })
+}
+
+/// Render the ecological community diversity strip (Hill `^1D`, Shannon H′,
+/// Pielou `J′`, and 30-day vs prior-30-day delta) visible directly beneath the
+/// richness trend chart.
+#[cfg(feature = "analytics")]
+fn render_eco_summary_strip(
+    rows: &[birdnet_timeseries::types::results::DiversityRow],
+    recent_dates: &std::collections::HashSet<&str>,
+    prior_dates: &std::collections::HashSet<&str>,
+) -> String {
+    let Some(recent) = summarize_eco_window(
+        rows.iter()
+            .filter(|r| recent_dates.contains(r.date.as_str())),
+    ) else {
+        return String::new();
+    };
+    let prior = summarize_eco_window(
+        rows.iter()
+            .filter(|r| prior_dates.contains(r.date.as_str())),
+    );
+
+    let q1_delta = prior
+        .as_ref()
+        .filter(|p| p.days_with_h >= 3 && recent.days_with_h >= 3)
+        .map_or_else(String::new, |p| {
+            let diff = recent.mean_hill_q1 - p.mean_hill_q1;
+            if diff.abs() < 0.05 {
+                r#" <span class="tsd-eco-delta">steady vs prior 30d</span>"#.to_owned()
+            } else {
+                let cls = if diff >= 0.25 {
+                    "tsd-eco-delta is-up"
+                } else if diff <= -0.25 {
+                    "tsd-eco-delta is-down"
+                } else {
+                    "tsd-eco-delta"
+                };
+                format!(r#" <span class="{cls}">{diff:+.1} vs prior 30d</span>"#)
+            }
+        });
+
+    let (ev_value, ev_sub, eco_note) = recent.mean_evenness.map_or_else(
+        || {
+            (
+                "—".to_owned(),
+                "Pielou J′ (needs ≥2 species/day)".to_owned(),
+                "Need days with two or more species to measure community balance (Pielou J′).",
+            )
+        },
+        |j| {
+            let note = if j >= 0.80 {
+                "Well-balanced community — detections are spread fairly evenly across species rather than dominated by one or two regulars."
+            } else if j >= 0.55 {
+                "Moderately balanced — a few resident species lead the chorus alongside regular visitors."
+            } else {
+                "Dominated by a few abundant regulars — effective species (exp H′) is well below raw species count."
+            };
+            (
+                format!("{j:.2}"),
+                format!(
+                    "Pielou J′ (0–1, n={} multi-species days)",
+                    recent.evenness_days
+                ),
+                note,
+            )
+        },
+    );
+
+    format!(
+        r#"<div class="tsd-eco" aria-label="Ecological community diversity summary">
+  <div class="tsd-eco-grid">
+    <div class="tsd-eco-stat">
+      <div class="tsd-eco-k">Effective species (exp H′)</div>
+      <div class="tsd-eco-v mono">{q1:.1}{q1_delta}</div>
+      <div class="tsd-eco-sub">Hill <sup>1</sup>D · from {rich:.1} raw species/day (n={n}d)</div>
+    </div>
+    <div class="tsd-eco-stat">
+      <div class="tsd-eco-k">Shannon H′</div>
+      <div class="tsd-eco-v mono">{h:.2}</div>
+      <div class="tsd-eco-sub">Mean daily entropy (nats)</div>
+    </div>
+    <div class="tsd-eco-stat">
+      <div class="tsd-eco-k">Community balance</div>
+      <div class="tsd-eco-v mono">{ev_value}</div>
+      <div class="tsd-eco-sub">{ev_sub}</div>
+    </div>
+  </div>
+  <p class="bnb-meta tsd-eco-note">{eco_note}</p>
+</div>"#,
+        q1 = recent.mean_hill_q1,
+        rich = recent.mean_richness,
+        n = recent.days_with_h,
+        h = recent.mean_shannon_h,
     )
 }
 
@@ -431,14 +627,16 @@ fn render_diversity_table(
             .collect::<Vec<bool>>()
     });
     let split = filled.len().saturating_sub(30);
+    let prior_start = split.saturating_sub(30);
     let point = |d: &(String, f64)| super::viz::TrendPoint {
         date: d.0.clone(),
         value: d.1,
         smooth: None,
     };
     let pts: Vec<_> = filled[split..].iter().map(point).collect();
-    let prior: Vec<_> = filled[..split].iter().map(point).collect();
-    let listened_shown = listened.map(|l| l[split..].to_vec());
+    let prior: Vec<_> = filled[prior_start..split].iter().map(point).collect();
+    let listened_shown = listened.as_deref().map(|l| &l[split..]);
+    let listened_prior = listened.as_deref().map(|l| &l[prior_start..split]);
     let shown: Vec<_> = rows.iter().rev().take(30).rev().collect();
     let mut html = super::viz::trend_chart(
         &pts,
@@ -448,23 +646,35 @@ fn render_diversity_table(
             smooth_name: "",
             bars: false,
             prior: &prior,
-            listened: listened_shown.as_deref(),
+            listened: listened_shown,
+            prior_listened: listened_prior,
         },
     );
+    let recent_dates: std::collections::HashSet<&str> =
+        pts.iter().map(|p| p.date.as_str()).collect();
+    let prior_dates: std::collections::HashSet<&str> =
+        prior.iter().map(|p| p.date.as_str()).collect();
+    html.push_str(&render_eco_summary_strip(rows, &recent_dates, &prior_dates));
     html.push_str(TABLE_OPEN);
     html.push_str(
-        r"<table><thead><tr><th>Date</th><th>Kinds of birds</th><th>Diversity (Shannon H′)</th><th>Balance (0–1)</th></tr></thead><tbody>",
+        r"<table><thead><tr><th>Date</th><th>Kinds of birds</th><th>Effective (exp H′)</th><th>Diversity (Shannon H′)</th><th>Balance (0–1)</th></tr></thead><tbody>",
     );
     for row in shown {
+        let q1 = hill_q1_cell(row.shannon_h);
         let h = shannon_cell(row.shannon_h);
-        let ev = row
-            .pielou_evenness
-            .map_or_else(|| "—".to_string(), |v| format!("{v:.2}"));
+        let ev = if row.species_richness >= 2 {
+            row.pielou_evenness
+                .filter(|v| v.is_finite())
+                .map_or_else(|| "—".to_string(), |v| format!("{v:.2}"))
+        } else {
+            "—".to_string()
+        };
         let _ = write!(
             html,
-            r"<tr><td>{}</td><td>{}</td><td>{}</td><td>{}</td></tr>",
+            r"<tr><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td></tr>",
             escape_html(&row.date),
             row.species_richness,
+            q1,
             h,
             ev
         );
@@ -732,6 +942,129 @@ mod tests {
     fn a_partial_day_anomaly_is_labelled() {
         let html = super::render_anomaly_table(&[anomaly("2026-05-04", "high", Some(14.0))]);
         assert!(html.contains("partial day, 14 h recorded"), "{html}");
+    }
+
+    /// Prior-period offline days in `render_trend_table` are excluded from the
+    /// baseline quantiles and split the ghost line rather than producing a
+    /// false "busier" claim.
+    #[test]
+    fn trend_table_excludes_prior_offline_days_from_baseline() {
+        let mut rows = Vec::new();
+        let mut listened = Vec::new();
+        // 30 prior days (10 offline zeros + 20 listened around 20 detections)
+        // followed by 30 current listened days around 20 detections.
+        for day in 0..60_i32 {
+            let (y, m, d) =
+                crate::routes::pages::viz::kit::shift_date("2026-08-01", i64::from(day))
+                    .expect("date");
+            let is_prior_offline = (10..20).contains(&day);
+            let count = if is_prior_offline { 0 } else { 18 + (day % 5) };
+            rows.push(birdnet_timeseries::types::results::TrendRow {
+                date: format!("{y:04}-{m:02}-{d:02}"),
+                daily_detections: i64::from(count),
+                species_richness: if is_prior_offline { 0 } else { 5 },
+                moving_avg_detections: (!is_prior_offline).then_some(f64::from(count)),
+                moving_avg_species: (!is_prior_offline).then_some(5.0),
+                effort_hours: Some(if is_prior_offline { 0.0 } else { 24.0 }),
+                listened: !is_prior_offline,
+                partial_effort: false,
+            });
+            listened.push(!is_prior_offline);
+        }
+        // Works both with an explicit ledger slice and from `TrendRow::listened` alone.
+        for ledger in [Some(listened.as_slice()), None] {
+            let html = super::render_trend_table(&rows, ledger);
+            assert!(
+                html.contains("Steady compared with the prior 20 listened days"),
+                "prior offline zeros must not bias baseline or sample count: {html}"
+            );
+            assert_eq!(
+                html.matches(r#"class="ck-ghost""#).count(),
+                2,
+                "ghost line breaks across offline prior gap: {html}"
+            );
+        }
+    }
+
+    #[test]
+    fn diversity_card_surfaces_hill_effective_species_and_evenness_outside_details() {
+        let mut rows = Vec::new();
+        // 30 prior days (H' = ln(4) ≈ 1.386 => ^1D = 4.0, J' = 0.70) followed by
+        // 30 recent days (H' = ln(8) ≈ 2.079 => ^1D = 8.0, J' = 0.88).
+        for day in 0..60_i64 {
+            let (y, m, d) =
+                crate::routes::pages::viz::kit::shift_date("2026-04-01", day).expect("date");
+            let recent = day >= 30;
+            rows.push(birdnet_timeseries::types::results::DiversityRow {
+                date: format!("{y:04}-{m:02}-{d:02}"),
+                species_richness: if recent { 10 } else { 7 },
+                total_detections: 120,
+                shannon_h: Some(if recent { 8.0_f64.ln() } else { 4.0_f64.ln() }),
+                pielou_evenness: Some(if recent { 0.88 } else { 0.70 }),
+            });
+        }
+        let html = super::render_diversity_table(&rows, Some("2026-05-30"), &|_| None);
+        let visible = html
+            .split("<details")
+            .next()
+            .expect("diversity card has a collapsed table");
+        assert!(
+            visible.contains("Effective species"),
+            "Hill number ^1D must be visible without expanding <details>:\n{visible}"
+        );
+        assert!(
+            visible.contains("8.0"),
+            "30-day mean exp(H') = 8.0 must be shown:\n{visible}"
+        );
+        assert!(
+            visible.contains("0.88"),
+            "30-day mean Pielou J' = 0.88 must be shown:\n{visible}"
+        );
+        assert!(
+            visible.contains("+4.0"),
+            "delta vs prior 30 days (+4.0 effective species) must be shown:\n{visible}"
+        );
+        assert!(
+            visible.contains("Well-balanced"),
+            "ecological interpretation must accompany J' >= 0.80:\n{visible}"
+        );
+    }
+
+    #[test]
+    fn diversity_card_gates_pielou_evenness_on_single_species_and_negative_zero() {
+        let rows = vec![
+            birdnet_timeseries::types::results::DiversityRow {
+                date: "2026-05-29".into(),
+                species_richness: 1,
+                total_detections: 4,
+                shannon_h: Some(-0.0),
+                pielou_evenness: None,
+            },
+            birdnet_timeseries::types::results::DiversityRow {
+                date: "2026-05-30".into(),
+                species_richness: 1,
+                total_detections: 6,
+                shannon_h: Some(0.0),
+                // Even if an upstream query ever emitted a bogus J' for S=1, the
+                // summary must gate on species_richness >= 2.
+                pielou_evenness: Some(1.0),
+            },
+        ];
+        let html = super::render_diversity_table(&rows, Some("2026-05-30"), &|_| None);
+        let visible = html.split("<details").next().unwrap_or(&html);
+        assert!(
+            visible.contains("Effective species"),
+            "single-species days still have valid ^1D = 1.0:\n{visible}"
+        );
+        assert!(visible.contains("1.0"), "exp(0) = 1.0:\n{visible}");
+        assert!(
+            !html.contains("-0.00"),
+            "negative zero must never render:\n{html}"
+        );
+        assert!(
+            visible.contains("Need days with two or more species"),
+            "Pielou J' must be gated when S <= 1:\n{visible}"
+        );
     }
 }
 

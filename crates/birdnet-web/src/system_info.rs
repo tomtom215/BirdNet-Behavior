@@ -207,6 +207,17 @@ fn refresh_into_snapshot(sys: &mut System) -> SystemSnapshot {
     }
 }
 
+/// Cached CPU temperature reading so repeated scrapes of `/pages/station-health-line`
+/// and `/api/v2/metrics` within [`SNAPSHOT_TTL`] share one sensor read without
+/// entering [`SAMPLER`].
+struct TempSample {
+    taken_at: std::time::Instant,
+    temp: Option<f32>,
+}
+
+static TEMP_CACHE: std::sync::LazyLock<std::sync::Mutex<Option<TempSample>>> =
+    std::sync::LazyLock::new(|| std::sync::Mutex::new(None));
+
 /// The CPU temperature in degrees Celsius, on its own.
 ///
 /// Two callers want only this — the Today rail's station line
@@ -220,57 +231,98 @@ fn refresh_into_snapshot(sys: &mut System) -> SystemSnapshot {
 /// on several cloud VMs.
 #[must_use]
 pub fn cpu_temperature() -> Option<f32> {
-    sample_cpu_temperature()
+    let mut guard = TEMP_CACHE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some(entry) = guard.as_ref()
+        && entry.taken_at.elapsed() < SNAPSHOT_TTL
+    {
+        return entry.temp;
+    }
+    let temp = sample_cpu_temperature();
+    *guard = Some(TempSample {
+        taken_at: std::time::Instant::now(),
+        temp,
+    });
+    temp
 }
 
-/// Try to read CPU temperature from sysinfo components.
+/// Try to read CPU temperature from host thermal sensors.
 ///
 /// Returns `None` if not available (many cloud VMs and containers don't expose this).
+///
+/// On Linux we inspect `/sys/class/hwmon/*/name` and `/sys/class/thermal/*/type`
+/// *before* reading any `temp*_input` or `temp` file, so only CPU/SoC sensors
+/// are touched. Calling `sysinfo::Components::new_with_refreshed_list()` reads
+/// every temperature file across every `hwmon` and ACPI thermal device before
+/// filtering by label — on cloud VMs (including GitHub's Azure runners) and
+/// servers with BMC/ACPI thermal stubs, probing non-CPU devices can block for
+/// several seconds per call only to be discarded.
+#[cfg(target_os = "linux")]
 fn sample_cpu_temperature() -> Option<f32> {
-    // sysinfo Components API requires a separate refresh.
-    //
-    // sysinfo 0.39 changes two contracts here vs. the 0.32 we used to be on:
-    //   1. `refresh()` now takes a `bool` (`true` to remove components that
-    //      vanished between refreshes). We pass `true` so a hotplugged
-    //      sensor that disappears doesn't leave a stale reading.
-    //   2. `Component::temperature()` returns `Option<f32>` instead of
-    //      `f32` — many cloud VMs and containers expose a component with
-    //      no thermal reading, and the old API conflated "no sensor" with
-    //      "0 °C". We propagate the inner None with `.flatten()`.
-    use sysinfo::{Component, Components};
-    // 0.40 made the constructor fallible; no sensor list is "no reading", as before.
-    let mut components = Components::new_with_refreshed_list().ok()?;
-    components.refresh(true);
+    read_hwmon_cpu_temp().or_else(read_thermal_zone_temp)
+}
 
-    let from_sysinfo = components
+#[cfg(not(target_os = "linux"))]
+fn sample_cpu_temperature() -> Option<f32> {
+    use sysinfo::{Component, Components};
+    // `new_with_refreshed_list()` already performs the initial refresh;
+    // calling `components.refresh(true)` immediately after would probe every
+    // sensor twice for no gain.
+    let components = Components::new_with_refreshed_list().ok()?;
+    components
         .iter()
         .find(|c: &&Component| {
             let label = c.label().to_ascii_lowercase();
             label.contains("cpu") || label.contains("core") || label.contains("package")
         })
-        .and_then(|c: &Component| c.temperature());
+        .and_then(|c: &Component| c.temperature())
+        .filter(|&t| t > -40.0 && t < 150.0)
+}
 
-    // sysinfo's component sensors are routinely empty on a Raspberry Pi (and
-    // several other ARM SBCs), where the CPU temperature is exposed only through
-    // the thermal-zone sysfs. Fall back to that so the System page shows a real
-    // reading on a Pi instead of a blank.
-    #[cfg(target_os = "linux")]
-    {
-        from_sysinfo.or_else(read_thermal_zone_temp)
+/// Read the CPU/SoC temperature from Linux `hwmon` sysfs (°C), filtering by
+/// chip `name` before touching any `temp*_input` file.
+#[cfg(target_os = "linux")]
+fn read_hwmon_cpu_temp() -> Option<f32> {
+    let mut dirs: Vec<std::path::PathBuf> = std::fs::read_dir("/sys/class/hwmon")
+        .ok()?
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| {
+            p.file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.starts_with("hwmon"))
+        })
+        .collect();
+    dirs.sort();
+
+    for dir in dirs {
+        let Ok(raw_name) = std::fs::read_to_string(dir.join("name")) else {
+            continue;
+        };
+        let name = raw_name.trim().to_ascii_lowercase();
+        let is_cpu = name.contains("cpu")
+            || name.contains("coretemp")
+            || name.contains("k10temp")
+            || name.contains("zenpower")
+            || name.contains("bcm2835")
+            || name.contains("soc");
+        if !is_cpu {
+            continue;
+        }
+        if let Some(celsius) = read_millidegree_temp(&dir.join("temp1_input")) {
+            return Some(celsius);
+        }
     }
-    #[cfg(not(target_os = "linux"))]
-    {
-        from_sysinfo
-    }
+    None
 }
 
 /// Read the CPU temperature from the Linux thermal-zone sysfs (°C).
 ///
-/// Prefers a zone whose `type` names the CPU/SoC (e.g. `cpu-thermal` on a
-/// Raspberry Pi, `x86_pkg_temp` on x86); otherwise takes the first zone, since
-/// `thermal_zone0` is the package/CPU on most boards. Zone temperatures are in
-/// millidegrees Celsius; implausible values are rejected so a bogus sensor never
-/// renders a wild reading.
+/// Only reads zones whose `type` names a CPU/SoC package (e.g. `cpu-thermal`
+/// on a Raspberry Pi, `x86_pkg_temp` / `TCPU` on Intel); skips generic `acpitz`
+/// stubs that report bogus `-273 °C` readings on laptops or block on hypervisor
+/// ACPI controllers.
 #[cfg(target_os = "linux")]
 fn read_thermal_zone_temp() -> Option<f32> {
     let mut zones: Vec<std::path::PathBuf> = std::fs::read_dir("/sys/class/thermal")
@@ -285,19 +337,29 @@ fn read_thermal_zone_temp() -> Option<f32> {
         .collect();
     zones.sort();
 
-    let cpu_zone = zones.iter().find(|z| {
-        std::fs::read_to_string(z.join("type")).is_ok_and(|t| {
-            let t = t.to_ascii_lowercase();
-            t.contains("cpu") || t.contains("soc") || t.contains("x86_pkg")
-        })
-    });
-    let zone = cpu_zone.or_else(|| zones.first())?;
+    for zone in zones {
+        let Ok(raw_type) = std::fs::read_to_string(zone.join("type")) else {
+            continue;
+        };
+        let kind = raw_type.trim().to_ascii_lowercase();
+        let is_cpu = kind.contains("cpu")
+            || kind.contains("soc")
+            || kind.contains("x86_pkg")
+            || kind.contains("bcm2835")
+            || kind.contains("package");
+        if !is_cpu {
+            continue;
+        }
+        if let Some(celsius) = read_millidegree_temp(&zone.join("temp")) {
+            return Some(celsius);
+        }
+    }
+    None
+}
 
-    let milli: f32 = std::fs::read_to_string(zone.join("temp"))
-        .ok()?
-        .trim()
-        .parse()
-        .ok()?;
+#[cfg(target_os = "linux")]
+fn read_millidegree_temp(path: &std::path::Path) -> Option<f32> {
+    let milli: f32 = std::fs::read_to_string(path).ok()?.trim().parse().ok()?;
     let celsius = milli / 1000.0;
     (celsius > -40.0 && celsius < 150.0).then_some(celsius)
 }

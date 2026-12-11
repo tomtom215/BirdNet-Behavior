@@ -1,14 +1,201 @@
 //! Model checks: ONNX model file presence/size, labels file presence, and the
 //! model's identity against the last analysis run's.
 
+use std::cell::RefCell;
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use birdnet_core::config::Config;
-use birdnet_core::inference::model_state::ClassifierState;
+use birdnet_core::inference::identity::FileDigest;
+use birdnet_core::inference::model::{InputSpec, OutputScale};
+use birdnet_core::inference::model_state::{ClassifierState, ClassifierStatus, DetectorState};
 
 use super::Check;
 use crate::cli::Cli;
 use crate::helpers::db_path_from_config;
+
+/// Live detector metadata captured once at the start of an in-process
+/// `/admin/doctor` or `/admin/support-bundle` call.
+///
+/// Re-loading a 174 MiB+ ONNX classifier inside a process that already holds
+/// it spikes RSS past systemd's `MemoryMax=1G` (~640 MiB -> ~1,134 MiB,
+/// measured on Raspberry Pi 4B) and OOM-kills the station. When the live
+/// detector is running and the files on disk still match the running
+/// `analysis_runs` SHA-256, diagnostics reuse this metadata instead of
+/// allocating a second ONNX Runtime session.
+struct LiveModelsSnapshot {
+    models_state: birdnet_core::inference::model_state::ModelsState,
+    model_info: Vec<birdnet_core::inference::registry::ModelInfo>,
+}
+
+/// Cached outcome of probing the primary ONNX model once during a single
+/// `doctor::collect` pass so `config::check_windows` and `model::check_model`
+/// never load the model twice.
+#[derive(Clone)]
+struct PrimaryProbe {
+    model: PathBuf,
+    labels: Option<PathBuf>,
+    output_scale: Option<OutputScale>,
+    check: Check,
+    derived_rate: Option<u32>,
+    input_spec: Option<InputSpec>,
+    load_error: Option<String>,
+}
+
+/// Per-doctor-run scratch state held in a thread-local for the duration of
+/// `doctor::collect`.
+#[derive(Default)]
+struct ProbeScope {
+    live: Option<LiveModelsSnapshot>,
+    digests: HashMap<PathBuf, FileDigest>,
+    primary_probes: Vec<PrimaryProbe>,
+    #[cfg(test)]
+    disk_loads: usize,
+}
+
+thread_local! {
+    static PROBE_SCOPE: RefCell<Option<ProbeScope>> = const { RefCell::new(None) };
+}
+
+/// RAII guard that installs a fresh [`ProbeScope`] for one `doctor::collect`
+/// call and restores any previous scope on drop.
+pub(super) struct ProbeScopeGuard {
+    previous: Option<ProbeScope>,
+}
+
+impl Drop for ProbeScopeGuard {
+    fn drop(&mut self) {
+        PROBE_SCOPE.with(|cell| {
+            *cell.borrow_mut() = self.previous.take();
+        });
+    }
+}
+
+/// Enter a scoped doctor probe cache, optionally seeded with the live running
+/// station's [`birdnet_web::metrics::MetricsRegistry`].
+pub(super) fn enter_probe_scope(
+    metrics: Option<&birdnet_web::metrics::MetricsRegistry>,
+) -> ProbeScopeGuard {
+    let live = metrics.map(|m| LiveModelsSnapshot {
+        models_state: m.models_state(),
+        model_info: m.model_info(),
+    });
+    let next = ProbeScope {
+        live,
+        ..ProbeScope::default()
+    };
+    let previous = PROBE_SCOPE.with(|cell| cell.borrow_mut().replace(next));
+    ProbeScopeGuard { previous }
+}
+
+/// Stream-hash `path` once per doctor pass, reusing the digest across identity
+/// and live-session checks.
+fn cached_file_digest(path: &Path) -> Result<FileDigest, std::io::Error> {
+    if let Some(hit) = PROBE_SCOPE.with(|cell| {
+        cell.borrow()
+            .as_ref()
+            .and_then(|scope| scope.digests.get(path).cloned())
+    }) {
+        return Ok(hit);
+    }
+    let digest = birdnet_core::inference::identity::file_digest(path)?;
+    PROBE_SCOPE.with(|cell| {
+        if let Some(scope) = cell.borrow_mut().as_mut() {
+            scope.digests.insert(path.to_path_buf(), digest.clone());
+        }
+    });
+    Ok(digest)
+}
+
+/// Metadata of the live running primary classifier when it is loaded on the
+/// exact same model/labels paths and the file on disk still matches the latest
+/// `analysis_runs` SHA-256.
+struct LivePrimary {
+    sample_rate: u32,
+    window_secs: f32,
+    labels: usize,
+}
+
+fn live_primary_if_unchanged(
+    model: &Path,
+    labels: Option<&Path>,
+    db_path: &Path,
+) -> Option<LivePrimary> {
+    let candidate = PROBE_SCOPE.with(|cell| {
+        let borrow = cell.borrow();
+        let live = borrow.as_ref()?.live.as_ref()?;
+        if live.models_state.detector != DetectorState::Running {
+            return None;
+        }
+        let primary = live.models_state.classifiers.iter().find(|c| c.primary)?;
+        let loaded = matches!(
+            primary.status,
+            ClassifierStatus::Judging { .. } | ClassifierStatus::Unrouted { .. }
+        );
+        if !loaded || primary.model_path != model {
+            return None;
+        }
+        if let Some(lbl) = labels
+            && primary.labels_path.as_deref() != Some(lbl)
+        {
+            return None;
+        }
+        let info = live
+            .model_info
+            .iter()
+            .find(|i| i.id == primary.id)
+            .or_else(|| live.model_info.first())?;
+        Some(LivePrimary {
+            sample_rate: info.sample_rate,
+            window_secs: info.window_secs,
+            labels: info.labels,
+        })
+    })?;
+
+    // Verify the model file on disk still matches the SHA-256 of the live
+    // registered analysis run so a replaced/corrupted file triggers a real
+    // disk load instead of reusing stale live metadata.
+    let disk = cached_file_digest(model).ok()?;
+    let run = birdnet_db::sqlite::open_readonly(db_path)
+        .ok()
+        .and_then(|conn| {
+            birdnet_db::sqlite::latest_analysis_run(&conn)
+                .ok()
+                .flatten()
+        })?;
+    (run.model_sha256 == disk.sha256).then_some(candidate)
+}
+
+/// Whether the live running detector already has an active occurrence filter
+/// whose file on disk matches `model` and the latest registered run's
+/// `geomodel_sha256`.
+pub(super) fn live_occurrence_filter_active(model: &Path, db_path: &Path) -> bool {
+    let live_active = PROBE_SCOPE.with(|cell| {
+        let borrow = cell.borrow();
+        let Some(live) = borrow.as_ref().and_then(|s| s.live.as_ref()) else {
+            return false;
+        };
+        live.models_state.detector == DetectorState::Running
+            && live.models_state.occurrence_filter.is_active()
+    });
+    if !live_active {
+        return false;
+    }
+    let Ok(disk) = cached_file_digest(model) else {
+        return false;
+    };
+    let Some(run) = birdnet_db::sqlite::open_readonly(db_path)
+        .ok()
+        .and_then(|conn| {
+            birdnet_db::sqlite::latest_analysis_run(&conn)
+                .ok()
+                .flatten()
+        })
+    else {
+        return false;
+    };
+    run.geomodel_sha256.as_deref() == Some(disk.sha256.as_str())
+}
 
 pub(super) fn check_model(cli: &Cli, config: Option<&Config>) -> Vec<Check> {
     // MODEL_PATH / LABELS_PATH are the keys the daemon resolves
@@ -47,11 +234,13 @@ pub(super) fn check_model(cli: &Cli, config: Option<&Config>) -> Vec<Check> {
                     "check filesystem health and permissions",
                 )),
             }
-            out.push(check_identity(&p, &db_path_from_config(config)));
-            let (loads, derived_rate) = load_and_check_model(
+            let db_path = db_path_from_config(config);
+            out.push(check_identity(&p, &db_path));
+            let (loads, derived_rate) = load_and_check_model_with_db(
                 &p,
                 labels_path.as_deref(),
                 crate::helpers::models::primary_output_scale(config),
+                Some(&db_path),
             );
             out.push(loads);
             // ACC-14: the primary's rate, declared or derived, against each
@@ -81,7 +270,7 @@ pub(super) fn check_model(cli: &Cli, config: Option<&Config>) -> Vec<Check> {
         out.push(Check::warn(
             "ONNX model file",
             "no --model / MODEL_PATH configured: the web UI will run, but nothing will be analysed until a classifier is installed",
-            "open the station in a browser and install one under Settings → Capture, or run `birdnet-behavior --install-model birdnet-v24`",
+            "open the station in a browser and install one under Settings → Capture, or run `birdnet-behavior --install-model birdnet-v3`",
         ));
     }
 
@@ -128,25 +317,136 @@ pub(super) fn check_model(cli: &Cli, config: Option<&Config>) -> Vec<Check> {
 ///
 /// Also returns the sample rate the loaded model's shape implies (`None` when
 /// it did not load), for the source band check (ACC-14).
-fn load_and_check_model(
+fn load_and_check_model_with_db(
     model: &Path,
     labels: Option<&Path>,
-    output_scale: Option<birdnet_core::inference::model::OutputScale>,
+    output_scale: Option<OutputScale>,
+    db_path: Option<&Path>,
 ) -> (Check, Option<u32>) {
+    const NAME: &str = "Model integrity";
+    if let Some(db) = db_path
+        && let Some(live) = live_primary_if_unchanged(model, labels, db)
+    {
+        return check_live_primary_against_labels(NAME, labels, &live);
+    }
+    let probe = probe_primary_cached(model, labels, output_scale);
+    (probe.check, probe.derived_rate)
+}
+
+/// Validate the configured labels file on disk against the live running
+/// detector's already-loaded primary classifier without instantiating a second
+/// ONNX Runtime session.
+fn check_live_primary_against_labels(
+    name: &str,
+    labels: Option<&Path>,
+    live: &LivePrimary,
+) -> (Check, Option<u32>) {
+    let label_count = match labels {
+        Some(path) if path.exists() => {
+            match birdnet_core::inference::labels::LabelSet::load(path) {
+                Ok(set) => Some(set.len()),
+                Err(e) => {
+                    return (
+                        Check::fail(
+                            name,
+                            format!("{} could not be read as a labels file: {e}", path.display()),
+                            "the labels file ships alongside the model; re-run `install.sh`",
+                        ),
+                        Some(live.sample_rate),
+                    );
+                }
+            }
+        }
+        _ => None,
+    };
+    let check = match label_count {
+        Some(count) if count != live.labels => Check::fail(
+            name,
+            format!(
+                "the running model scores {} classes and the labels file on disk names {count}; \
+                 species are assigned by position, so a restart would misname detections",
+                live.labels
+            ),
+            "install the labels file that shipped with this model, or the model that matches \
+             these labels",
+        ),
+        Some(count) => Check::pass(
+            name,
+            format!(
+                "loaded in running detector; {count} classes, and the labels file names {count}"
+            ),
+        ),
+        None => Check::pass(
+            name,
+            format!(
+                "loaded in running detector; {} classes (no labels file configured to check against)",
+                live.labels
+            ),
+        ),
+    };
+    (check, Some(live.sample_rate))
+}
+
+/// Probe `model` from disk at most once per [`ProbeScope`], dropping the ONNX
+/// session immediately after extracting its metadata so memory stays bounded.
+fn probe_primary_cached(
+    model: &Path,
+    labels: Option<&Path>,
+    output_scale: Option<OutputScale>,
+) -> PrimaryProbe {
+    if let Some(hit) = PROBE_SCOPE.with(|cell| {
+        cell.borrow().as_ref().and_then(|scope| {
+            scope
+                .primary_probes
+                .iter()
+                .find(|p| {
+                    p.model == model
+                        && p.labels.as_deref() == labels
+                        && p.output_scale == output_scale
+                })
+                .cloned()
+        })
+    }) {
+        return hit;
+    }
+
+    let probe = probe_primary_from_disk(model, labels, output_scale);
+    PROBE_SCOPE.with(|cell| {
+        if let Some(scope) = cell.borrow_mut().as_mut() {
+            #[cfg(test)]
+            {
+                scope.disk_loads += 1;
+            }
+            scope.primary_probes.push(probe.clone());
+        }
+    });
+    probe
+}
+
+fn probe_primary_from_disk(
+    model: &Path,
+    labels: Option<&Path>,
+    output_scale: Option<OutputScale>,
+) -> PrimaryProbe {
     const NAME: &str = "Model integrity";
     let label_set = match labels {
         Some(path) if path.exists() => {
             match birdnet_core::inference::labels::LabelSet::load(path) {
                 Ok(set) => Some(set),
                 Err(e) => {
-                    return (
-                        Check::fail(
+                    return PrimaryProbe {
+                        model: model.to_path_buf(),
+                        labels: labels.map(Path::to_path_buf),
+                        output_scale,
+                        check: Check::fail(
                             NAME,
                             format!("{} could not be read as a labels file: {e}", path.display()),
                             "the labels file ships alongside the model; re-run `install.sh`",
                         ),
-                        None,
-                    );
+                        derived_rate: None,
+                        input_spec: None,
+                        load_error: Some(e.to_string()),
+                    };
                 }
             }
         }
@@ -168,8 +468,11 @@ fn load_and_check_model(
     let loaded = match loaded {
         Ok(m) => m,
         Err(e @ birdnet_core::inference::model::InferenceError::UndeclaredOutputScale(_)) => {
-            return (
-                Check::fail(
+            return PrimaryProbe {
+                model: model.to_path_buf(),
+                labels: labels.map(Path::to_path_buf),
+                output_scale,
+                check: Check::fail(
                     NAME,
                     format!(
                         "{} loads, and the detection daemon will refuse it: {e}",
@@ -178,12 +481,17 @@ fn load_and_check_model(
                     "set MODEL_OUTPUT_SCALE to the scale the model's documentation gives \
                  (logit, probability or softmax), or install a model this station knows",
                 ),
-                None,
-            );
+                derived_rate: None,
+                input_spec: None,
+                load_error: Some(e.to_string()),
+            };
         }
         Err(e) => {
-            return (
-                Check::fail(
+            return PrimaryProbe {
+                model: model.to_path_buf(),
+                labels: labels.map(Path::to_path_buf),
+                output_scale,
+                check: Check::fail(
                     NAME,
                     format!(
                         "{} is not a model ONNX Runtime can load ({e}); a truncated or corrupt \
@@ -192,11 +500,14 @@ fn load_and_check_model(
                     ),
                     "delete the file and let the entrypoint or `install.sh` download it again",
                 ),
-                None,
-            );
+                derived_rate: None,
+                input_spec: None,
+                load_error: Some(e.to_string()),
+            };
         }
     };
     let rate = loaded.infer_sample_rate();
+    let input_spec = loaded.input_spec();
     let check = match (loaded.output_dimension(), label_count) {
         (Some(width), Some(labels)) if width != labels => Check::fail(
             NAME,
@@ -223,17 +534,25 @@ fn load_and_check_model(
              the first inference if the widths disagree",
         ),
     };
-    (check, Some(rate))
+    PrimaryProbe {
+        model: model.to_path_buf(),
+        labels: labels.map(Path::to_path_buf),
+        output_scale,
+        check,
+        derived_rate: Some(rate),
+        input_spec: Some(input_spec),
+        load_error: None,
+    }
 }
 
-/// [`load_and_check_model`]'s check alone, as the tests read it.
+/// [`load_and_check_model_with_db`]'s check alone, as the tests read it.
 #[cfg(test)]
 fn check_model_loads(
     model: &Path,
     labels: Option<&Path>,
-    output_scale: Option<birdnet_core::inference::model::OutputScale>,
+    output_scale: Option<OutputScale>,
 ) -> Check {
-    load_and_check_model(model, labels, output_scale).0
+    load_and_check_model_with_db(model, labels, output_scale, None).0
 }
 
 /// Every classifier the detection daemon would load, and its routes (MMP-02).
@@ -451,10 +770,44 @@ pub(super) fn station_windows(cli: &Cli, config: Option<&Config>, overlap: f32) 
     };
     let plan = crate::helpers::models::plan(
         config,
-        model,
-        labels,
+        model.clone(),
+        labels.clone(),
         birdnet_behavioral::memory::detect_ceiling().map(|(mib, _)| mib),
     );
+    // Single-classifier fast path (the common case): reuse the live detector's
+    // already-loaded window metadata during `/admin/doctor`, or probe once via
+    // `probe_primary_cached` so `model::check_model` does not load the primary
+    // ONNX model a second time in the same doctor run.
+    if plan.specs.len() == 1 && plan.routes.is_empty() {
+        let spec = &plan.specs[0];
+        let db_path = db_path_from_config(config);
+        if let Some(live) = live_primary_if_unchanged(&model, Some(&labels), &db_path) {
+            pipeline.target_sample_rate = live.sample_rate;
+            pipeline.chunk_duration_secs = live.window_secs;
+            return StationWindows {
+                pipeline,
+                assumed: None,
+            };
+        }
+        let probe = probe_primary_cached(&model, Some(&labels), spec.output_scale);
+        if let Some(mut input_spec) = probe.input_spec {
+            if let Some(declared_rate) = spec.sample_rate {
+                input_spec.sample_rate = declared_rate;
+            }
+            pipeline.target_sample_rate = input_spec.sample_rate;
+            pipeline.chunk_duration_secs = input_spec.window_secs();
+            return StationWindows {
+                pipeline,
+                assumed: None,
+            };
+        }
+        if let Some(err) = probe.load_error {
+            return StationWindows {
+                pipeline,
+                assumed: Some(format!("the configured classifiers did not load: {err}")),
+            };
+        }
+    }
     match birdnet_core::inference::registry::ClassifierRegistry::load(
         &plan.specs,
         &plan.routes,
@@ -478,7 +831,7 @@ pub(super) fn station_windows(cli: &Cli, config: Option<&Config>, overlap: f32) 
 }
 
 fn check_identity(model: &Path, db_path: &Path) -> Check {
-    let digest = match birdnet_core::inference::identity::file_digest(model) {
+    let digest = match cached_file_digest(model) {
         Ok(d) => d,
         Err(e) => {
             return Check::fail(
@@ -657,13 +1010,13 @@ mod tests {
     #[test]
     fn the_doctor_names_the_output_scale_a_model_of_unknown_shape_needs() {
         let dir = tempfile::tempdir().unwrap();
-        let model = dir.path().join("mel.onnx");
+        let model = dir.path().join("custom.onnx");
         std::fs::write(
             &model,
-            include_bytes!("../../crates/birdnet-core/src/testdata/tiny_mel_test.onnx"),
+            include_bytes!("../../crates/birdnet-core/src/testdata/tiny_custom_waveform_test.onnx"),
         )
         .unwrap();
-        let labels = labels_file(dir.path(), 4);
+        let labels = labels_file(dir.path(), 11);
 
         let undeclared = check_model_loads(&model, Some(&labels), None);
         assert_eq!(undeclared.status, Status::Fail, "{undeclared:?}");
@@ -982,6 +1335,159 @@ mod tests {
                 .iter()
                 .any(|c| c.name == "Classifiers" && c.status == Status::Pass),
             "{checks:#?}"
+        );
+    }
+
+    #[test]
+    fn probe_scope_reuses_live_primary_without_loading_onnx_from_disk() {
+        let dir = tempfile::tempdir().unwrap();
+        // A non-ONNX sentinel file whose SHA-256 matches the registered run:
+        // if the live fast path tried to call BirdNetModel::load, it would fail.
+        let model = dir.path().join("birdnet-v3.onnx");
+        std::fs::write(&model, vec![b'x'; 1_200_000]).unwrap();
+        let digest = birdnet_core::inference::identity::file_digest(&model).unwrap();
+        let labels = labels_file(dir.path(), 11);
+        let db = dir.path().join("birds.db");
+        let conn = birdnet_db::sqlite::open_or_create(&db).unwrap();
+        birdnet_db::sqlite::insert_analysis_run(&conn, &fixture_run(&digest.sha256)).unwrap();
+        drop(conn);
+
+        let metrics = birdnet_web::metrics::MetricsRegistry::new();
+        metrics.set_detector_state(DetectorState::Running);
+        metrics.set_classifier_states(vec![ClassifierState {
+            id: "birdnet".to_owned(),
+            primary: true,
+            model_path: model.clone(),
+            labels_path: Some(labels.clone()),
+            status: ClassifierStatus::Judging {
+                sources: Vec::new(),
+                unrouted_sources: true,
+            },
+        }]);
+        metrics.set_model_info(&[birdnet_core::inference::registry::ModelInfo {
+            id: "birdnet".to_owned(),
+            window_secs: 3.0,
+            sample_rate: 32_000,
+            labels: 11,
+            bar: 0.5,
+        }]);
+
+        let config = Config::parse(&format!(
+            "DB_PATH={db}\nMODEL_PATH={m}\nLABELS_PATH={l}\n",
+            db = db.display(),
+            m = model.display(),
+            l = labels.display()
+        ))
+        .unwrap();
+        let cli = Cli::parse_from(["birdnet-behavior"]);
+
+        let _scope = enter_probe_scope(Some(&metrics));
+        let windows = station_windows(&cli, Some(&config), 0.0);
+        assert_eq!(windows.pipeline.target_sample_rate, 32_000);
+        assert!((windows.chunk_secs() - 3.0).abs() < 1e-4);
+        assert!(windows.assumed.is_none());
+
+        let checks = check_model(&cli, Some(&config));
+        let integrity = checks
+            .iter()
+            .find(|c| c.name == "Model integrity")
+            .expect("integrity check");
+        assert_eq!(integrity.status, Status::Pass, "{integrity:?}");
+        assert!(
+            integrity.message.contains("loaded in running detector"),
+            "{integrity:?}"
+        );
+        let loads = PROBE_SCOPE.with(|c| c.borrow().as_ref().map_or(0, |s| s.disk_loads));
+        assert_eq!(
+            loads, 0,
+            "live /admin/doctor must not allocate a duplicate ONNX session"
+        );
+    }
+
+    #[test]
+    fn probe_scope_falls_back_to_disk_when_model_sha256_changed() {
+        let dir = tempfile::tempdir().unwrap();
+        let model = dir.path().join("birdnet-v3.onnx");
+        std::fs::write(&model, b"corrupted replacement bytes").unwrap();
+        let labels = labels_file(dir.path(), 11);
+        let db = dir.path().join("birds.db");
+        let conn = birdnet_db::sqlite::open_or_create(&db).unwrap();
+        // Registered run holds a different SHA-256 from what is now on disk.
+        birdnet_db::sqlite::insert_analysis_run(
+            &conn,
+            &fixture_run("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"),
+        )
+        .unwrap();
+        drop(conn);
+
+        let metrics = birdnet_web::metrics::MetricsRegistry::new();
+        metrics.set_detector_state(DetectorState::Running);
+        metrics.set_classifier_states(vec![ClassifierState {
+            id: "birdnet".to_owned(),
+            primary: true,
+            model_path: model.clone(),
+            labels_path: Some(labels.clone()),
+            status: ClassifierStatus::Judging {
+                sources: Vec::new(),
+                unrouted_sources: true,
+            },
+        }]);
+        metrics.set_model_info(&[birdnet_core::inference::registry::ModelInfo {
+            id: "birdnet".to_owned(),
+            window_secs: 3.0,
+            sample_rate: 32_000,
+            labels: 11,
+            bar: 0.5,
+        }]);
+
+        let config = Config::parse(&format!(
+            "DB_PATH={db}\nMODEL_PATH={m}\nLABELS_PATH={l}\n",
+            db = db.display(),
+            m = model.display(),
+            l = labels.display()
+        ))
+        .unwrap();
+        let cli = Cli::parse_from(["birdnet-behavior"]);
+
+        let _scope = enter_probe_scope(Some(&metrics));
+        let checks = check_model(&cli, Some(&config));
+        let integrity = checks
+            .iter()
+            .find(|c| c.name == "Model integrity")
+            .expect("integrity check");
+        assert_eq!(
+            integrity.status,
+            Status::Fail,
+            "a replaced/corrupted file must fail disk load rather than reusing live state: {integrity:?}"
+        );
+        let loads = PROBE_SCOPE.with(|c| c.borrow().as_ref().map_or(0, |s| s.disk_loads));
+        assert_eq!(loads, 1);
+    }
+
+    #[test]
+    fn probe_scope_caches_single_primary_load_across_station_windows_and_check_model() {
+        let dir = tempfile::tempdir().unwrap();
+        station(dir.path(), "");
+        let config = Config::parse(&format!(
+            "MODEL_PATH={d}/birdnet.onnx\nLABELS_PATH={d}/labels.txt\n",
+            d = dir.path().display()
+        ))
+        .unwrap();
+        let cli = Cli::parse_from(["birdnet-behavior"]);
+
+        let _scope = enter_probe_scope(None);
+        let windows = station_windows(&cli, Some(&config), 0.0);
+        assert!(windows.assumed.is_none());
+        let checks = check_model(&cli, Some(&config));
+        let integrity = checks
+            .iter()
+            .find(|c| c.name == "Model integrity")
+            .expect("integrity check");
+        assert_eq!(integrity.status, Status::Pass, "{integrity:?}");
+        let loads = PROBE_SCOPE.with(|c| c.borrow().as_ref().map_or(0, |s| s.disk_loads));
+        assert_eq!(
+            loads, 1,
+            "CLI --doctor must load the primary ONNX model once, not twice"
         );
     }
 }

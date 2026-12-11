@@ -15,7 +15,7 @@
 //! # What it does now
 //!
 //! Once the station is shutting down, the processor stops cutting clips and
-//! hands every detection it has not processed to [`ClipQueue::keep`]: the
+//! hands every detection it has not processed to [`ClipQueue::keep_with_runs`]: the
 //! detection as the daemon produced it, and a copy of each recording it needs
 //! (the segment, and the segments on either side of it that a clip may reach
 //! into), written to a batch directory beside the database. That takes the
@@ -34,7 +34,7 @@ use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use birdnet_core::detection::daemon::DetectionEvent;
-use birdnet_core::detection::types::{Detection, RecordingFile};
+use birdnet_core::detection::types::{CapturedEmbedding, Detection, RecordingFile};
 
 /// The queue's directory name, beside the database.
 const DIR_NAME: &str = "clip-queue";
@@ -47,29 +47,45 @@ const DONE: &str = "done";
 /// [`DetectionEvent`] but the in-flight claim, which belongs to the process,
 /// with the recording named by its file name in the batch directory. One
 /// JSON object per line.
-fn kept_line(event: &DetectionEvent, source: &str) -> serde_json::Result<String> {
+fn kept_line(
+    event: &DetectionEvent,
+    source: &str,
+    run_id: Option<i64>,
+) -> serde_json::Result<String> {
     serde_json::to_string(&serde_json::json!({
         "detection": event.detection,
         "source": source,
         "latency_ms": event.latency_ms,
         "correlation_id": event.correlation_id,
         "out_of_range": event.out_of_range,
+        "run_id": run_id,
+        "embedding": event.embedding,
     }))
 }
 
-/// [`kept_line`] read back, its recording in `batch`.
-fn read_kept(line: &str, batch: &Path) -> serde_json::Result<DetectionEvent> {
+/// [`kept_line`] read back, its recording in `batch` and its original `run_id`
+/// (if recorded by a build that keeps per-event run provenance across restarts).
+fn read_kept(line: &str, batch: &Path) -> serde_json::Result<(DetectionEvent, Option<i64>)> {
     let mut value: serde_json::Value = serde_json::from_str(line)?;
     let detection: Detection = serde_json::from_value(value["detection"].take())?;
     let source: String = serde_json::from_value(value["source"].take())?;
-    Ok(DetectionEvent {
-        detection,
-        source_file: batch.join(source),
-        latency_ms: value["latency_ms"].as_u64().unwrap_or(0),
-        correlation_id: value["correlation_id"].as_str().unwrap_or("").to_owned(),
-        lease: None,
-        out_of_range: serde_json::from_value(value["out_of_range"].take())?,
-    })
+    let run_id = value["run_id"].as_i64();
+    let embedding: Option<CapturedEmbedding> = match value.get_mut("embedding") {
+        Some(v) => serde_json::from_value(v.take())?,
+        None => None,
+    };
+    Ok((
+        DetectionEvent {
+            detection,
+            source_file: batch.join(source),
+            latency_ms: value["latency_ms"].as_u64().unwrap_or(0),
+            correlation_id: value["correlation_id"].as_str().unwrap_or("").to_owned(),
+            lease: None,
+            out_of_range: serde_json::from_value(value["out_of_range"].take())?,
+            embedding,
+        },
+        run_id,
+    ))
 }
 
 /// The detections a stop left unprocessed, on the data disk.
@@ -98,7 +114,32 @@ impl ClipQueue {
     ///
     /// The filesystem's, when the batch could not be written; the batch is
     /// then removed, so a half-written one is never replayed.
+    #[cfg(test)]
     pub fn keep(&self, events: &[DetectionEvent]) -> std::io::Result<usize> {
+        let tagged: Vec<(&DetectionEvent, Option<i64>)> =
+            events.iter().map(|e| (e, None)).collect();
+        self.keep_tagged(&tagged)
+    }
+
+    /// Persist unprocessed detections and the recordings they reference,
+    /// preserving each detection's original `run_id` so a restart onto a
+    /// different model still attributes replayed detections to the analysis
+    /// run that produced them.
+    ///
+    /// # Errors
+    ///
+    /// The filesystem's, when the batch could not be written; the batch is
+    /// then removed, so a half-written one is never replayed.
+    pub fn keep_with_runs(
+        &self,
+        events: &[(DetectionEvent, Option<i64>)],
+    ) -> std::io::Result<usize> {
+        let tagged: Vec<(&DetectionEvent, Option<i64>)> =
+            events.iter().map(|(e, r)| (e, *r)).collect();
+        self.keep_tagged(&tagged)
+    }
+
+    fn keep_tagged(&self, events: &[(&DetectionEvent, Option<i64>)]) -> std::io::Result<usize> {
         if events.is_empty() {
             return Ok(0);
         }
@@ -169,11 +210,12 @@ impl ClipQueue {
                     continue;
                 }
                 match read_kept(line, &batch) {
-                    Ok(event) => queue.push_back(Pending {
+                    Ok((event, run_id)) => queue.push_back(Pending {
                         batch: batch.clone(),
                         index,
                         last: index + 1 == total,
                         event,
+                        run_id,
                     }),
                     Err(e) => {
                         tracing::warn!(batch = %batch.display(), index, error = %e, "a kept detection could not be read; skipped");
@@ -193,15 +235,16 @@ impl ClipQueue {
         Replay {
             queue,
             current: None,
+            current_run_id: None,
         }
     }
 }
 
 /// Write `events` and the recordings they need into `batch`.
-fn write_batch(batch: &Path, events: &[DetectionEvent]) -> std::io::Result<()> {
+fn write_batch(batch: &Path, events: &[(&DetectionEvent, Option<i64>)]) -> std::io::Result<()> {
     let mut lines = String::new();
     let mut copied: Vec<PathBuf> = Vec::new();
-    for event in events {
+    for &(event, run_id) in events {
         let Some(name) = event.source_file.file_name() else {
             continue;
         };
@@ -223,7 +266,9 @@ fn write_batch(batch: &Path, events: &[DetectionEvent]) -> std::io::Result<()> {
             }
             copied.push(path);
         }
-        lines.push_str(&kept_line(event, &name.to_string_lossy()).map_err(std::io::Error::other)?);
+        lines.push_str(
+            &kept_line(event, &name.to_string_lossy(), run_id).map_err(std::io::Error::other)?,
+        );
         lines.push('\n');
     }
     let part = batch.join(format!("{EVENTS}.part"));
@@ -275,6 +320,8 @@ struct Pending {
     /// The batch's last detection: once it is processed, the batch goes.
     last: bool,
     event: DetectionEvent,
+    /// The `analysis_runs.id` that produced this detection, if recorded.
+    run_id: Option<i64>,
 }
 
 /// The kept detections of earlier stops, handed back one at a time.
@@ -283,6 +330,8 @@ pub struct Replay {
     queue: VecDeque<Pending>,
     /// The one handed out and not yet known to be processed.
     current: Option<(PathBuf, usize, bool)>,
+    /// The `run_id` of the item most recently returned by [`Self::next`].
+    current_run_id: Option<i64>,
 }
 
 impl Replay {
@@ -290,9 +339,19 @@ impl Replay {
     /// processed.
     pub fn next(&mut self) -> Option<DetectionEvent> {
         self.processed();
-        let pending = self.queue.pop_front()?;
+        let Some(pending) = self.queue.pop_front() else {
+            self.current_run_id = None;
+            return None;
+        };
         self.current = Some((pending.batch, pending.index, pending.last));
+        self.current_run_id = pending.run_id;
         Some(pending.event)
+    }
+
+    /// Original `run_id` of the detection last returned by [`Self::next`].
+    #[must_use]
+    pub const fn current_run_id(&self) -> Option<i64> {
+        self.current_run_id
     }
 
     /// Record that the detection handed out last was processed: its batch's
@@ -310,8 +369,9 @@ impl Replay {
 
     /// Whatever is left, for a stop during the replay to keep again, and the
     /// batches they came from, to delete once they are kept elsewhere.
-    pub fn rest(&mut self) -> (Vec<DetectionEvent>, Vec<PathBuf>) {
+    pub fn rest(&mut self) -> (Vec<(DetectionEvent, Option<i64>)>, Vec<PathBuf>) {
         self.processed();
+        self.current_run_id = None;
         let mut batches: Vec<PathBuf> = Vec::new();
         let events = self
             .queue
@@ -320,7 +380,7 @@ impl Replay {
                 if !batches.contains(&p.batch) {
                     batches.push(p.batch);
                 }
-                p.event
+                (p.event, p.run_id)
             })
             .collect();
         (events, batches)
@@ -357,6 +417,13 @@ pub struct Inbox {
     queue: ClipQueue,
     replay: Replay,
     stopping: tokio::sync::watch::Receiver<bool>,
+    /// The `analysis_runs.id` of this process's live detections, stored on any
+    /// live detections spooled on shutdown.
+    live_run_id: Option<i64>,
+    /// The `run_id` of the event most recently handed out by [`Self::next`],
+    /// `Some(id)` for a replayed event carrying its original run id, or `None`
+    /// for a live event (caller falls back to its own `provenance.run_id`).
+    last_replayed_run_id: Option<i64>,
 }
 
 impl Inbox {
@@ -370,7 +437,25 @@ impl Inbox {
             queue,
             replay,
             stopping,
+            live_run_id: None,
+            last_replayed_run_id: None,
         }
+    }
+
+    /// Attach the live run's `analysis_runs.id` so any live detections spooled
+    /// during shutdown preserve their true run provenance across restarts.
+    #[must_use]
+    pub const fn with_run_id(mut self, run_id: i64) -> Self {
+        self.live_run_id = Some(run_id);
+        self
+    }
+
+    /// Original `run_id` of the event most recently returned by [`Self::next`]
+    /// if it came from a previous run's spool; `None` for live detections or
+    /// legacy spool entries without a recorded `run_id`.
+    #[must_use]
+    pub const fn last_replayed_run_id(&self) -> Option<i64> {
+        self.last_replayed_run_id
     }
 
     /// The next detection, calling `idle` at each `poll` that passes with
@@ -387,10 +472,14 @@ impl Inbox {
                 return Next::Kept(self.keep_the_rest(events));
             }
             if let Some(event) = self.replay.next() {
+                self.last_replayed_run_id = self.replay.current_run_id();
                 return Next::Event(Box::new(event));
             }
             match events.recv_timeout(poll) {
-                Ok(event) => return Next::Event(Box::new(event)),
+                Ok(event) => {
+                    self.last_replayed_run_id = None;
+                    return Next::Event(Box::new(event));
+                }
                 Err(mpsc::RecvTimeoutError::Timeout) => idle(),
                 Err(mpsc::RecvTimeoutError::Disconnected) => return Next::Closed,
             }
@@ -405,10 +494,10 @@ impl Inbox {
         while let Ok(event) =
             events.recv_timeout(deadline.saturating_duration_since(Instant::now()))
         {
-            rest.push(event);
+            rest.push((event, self.live_run_id));
         }
         let n = rest.len();
-        match self.queue.keep(&rest) {
+        match self.queue.keep_with_runs(&rest) {
             Ok(0) => {}
             Ok(kept) => {
                 for batch in replayed_from {
@@ -455,6 +544,7 @@ mod tests {
             correlation_id: "c".into(),
             lease: None,
             out_of_range: None,
+            embedding: None,
         }
     }
 
@@ -706,5 +796,72 @@ mod tests {
         assert_eq!(queue.keep(&[]).unwrap(), 0);
         assert!(!data.path().join(DIR_NAME).exists());
         assert!(queue.take().next().is_none());
+    }
+
+    /// Replayed detections carry their original `run_id` and captured embedding
+    /// across restarts, clearing `current_run_id` once replay finishes and
+    /// clearing `last_replayed_run_id` when live events resume.
+    #[test]
+    fn replay_and_inbox_preserve_run_id_and_embedding_and_clear_on_live() {
+        let data = tempfile::tempdir().unwrap();
+        let db = data.path().join("birds.db");
+        let src = data.path().join("2026-05-19-birdnet-09:01:00.wav");
+        std::fs::write(&src, "audio").unwrap();
+        let queue = ClipQueue::beside(&db);
+
+        let mut with_emb = event(&src, "Pica pica");
+        with_emb.embedding = Some(CapturedEmbedding {
+            model_id: Some("birdnet".into()),
+            vector: vec![0.25, -0.5, 0.75],
+        });
+        let legacy = event(&src, "Corvus corax");
+
+        assert_eq!(
+            queue
+                .keep_with_runs(&[(with_emb.clone(), Some(42)), (legacy, None)])
+                .unwrap(),
+            2
+        );
+
+        // Replay exposes exact run_id per item and clears it once exhausted.
+        let mut replay = queue.take();
+        assert_eq!(replay.current_run_id(), None);
+        let first = replay.next().unwrap();
+        assert_eq!(replay.current_run_id(), Some(42));
+        assert_eq!(first.embedding, with_emb.embedding);
+        let second = replay.next().unwrap();
+        assert_eq!(replay.current_run_id(), None);
+        assert_eq!(second.embedding, None);
+        assert!(replay.next().is_none());
+        assert_eq!(replay.current_run_id(), None);
+
+        // Inbox exposes `Some(42)` for replayed events, clears to `None` for
+        // live channel events, and tags newly spooled live events with
+        // `live_run_id`.
+        assert_eq!(queue.keep_with_runs(&[(with_emb, Some(42))]).unwrap(), 1);
+        let (stop_tx, stopping) = tokio::sync::watch::channel(false);
+        let mut inbox = Inbox::new(&db, stopping).with_run_id(99);
+        let (tx, rx) = mpsc::channel();
+        tx.send(event(&src, "Parus major")).unwrap();
+
+        let first = inbox.next(&rx, Duration::from_millis(5), &mut || {});
+        assert!(matches!(first, Next::Event(_)));
+        assert_eq!(inbox.last_replayed_run_id(), Some(42));
+
+        let live = inbox.next(&rx, Duration::from_millis(5), &mut || {});
+        assert!(matches!(live, Next::Event(_)));
+        assert_eq!(inbox.last_replayed_run_id(), None);
+
+        // Stopping now spools one remaining live event tagged with run_id=99.
+        tx.send(event(&src, "Turdus merula")).unwrap();
+        drop(tx);
+        let _ = stop_tx.send(true);
+        let kept = inbox.next(&rx, Duration::from_millis(5), &mut || {});
+        assert!(matches!(kept, Next::Kept(1)));
+
+        let mut after_stop = queue.take();
+        let replayed_live = after_stop.next().unwrap();
+        assert_eq!(replayed_live.detection.scientific_name, "Turdus merula");
+        assert_eq!(after_stop.current_run_id(), Some(99));
     }
 }

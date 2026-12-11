@@ -159,6 +159,10 @@
           {{skel_detections}}
         </div>
       </div>
+
+      <div id="sd-vocal-types"
+           hx-get="/pages/species-vocal-types?name={{species_encoded}}"
+           hx-trigger="load" hx-swap="innerHTML"></div>
     </div>
 
     <!-- Info rail -->

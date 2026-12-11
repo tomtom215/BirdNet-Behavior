@@ -41,10 +41,27 @@
 //! prepending zeros and drops the surplus, so a sound lands where it went in to
 //! within 0.05 sample (see the tone test).
 
+use std::cell::RefCell;
+use std::collections::HashMap;
 use std::fmt;
 
 use audioadapter_buffers::direct::InterleavedSlice;
 use rubato::{Async, FixedAsync, Resampler, SincInterpolationParameters, WindowFunction};
+
+/// Maximum number of `(from_rate, to_rate)` windowed-sinc filter banks cached
+/// per thread. A station uses 1–3 pairs in steady state; capping at 16 keeps
+/// memory strictly bounded over year-long runs if arbitrary uploaded WAV sample
+/// rates are decoded.
+const MAX_CACHED_RESAMPLERS: usize = 16;
+
+thread_local! {
+    /// Cached windowed-sinc resamplers per `(from_rate, to_rate)` on the
+    /// calling thread. Building a 256-tap Blackman-Harris sinc table is
+    /// significant work repeated on every audio segment; `process_all` resets
+    /// the filter state before each call, so reusing the instance produces
+    /// bit-identical output without recomputing the filter bank.
+    static RESAMPLERS: RefCell<HashMap<(u32, u32), Async<f32>>> = RefCell::new(HashMap::new());
+}
 
 /// Errors during resampling.
 #[derive(Debug)]
@@ -66,13 +83,22 @@ impl fmt::Display for ResampleError {
 
 impl std::error::Error for ResampleError {}
 
+/// Maximum supported sample-rate conversion factor (upsampling or downsampling).
+///
+/// Every legitimate bioacoustic conversion from 4 kHz to 192 kHz sits within
+/// 48x; rejecting extreme ratios like `48_000 -> 1` Hz stops a malformed WAV
+/// header (or extreme parameter) from allocating a multi-gigabyte windowed-sinc
+/// filter table and OOM-killing the process.
+pub const MAX_RESAMPLE_RATIO: f64 = 64.0;
+
 /// Resample mono audio samples from `from_rate` to `to_rate`.
 ///
 /// Returns the resampled samples. If rates are equal, returns input unchanged.
 ///
 /// # Errors
 ///
-/// Returns `ResampleError` if sample rates are zero or resampling fails.
+/// Returns `ResampleError` if sample rates are zero, the ratio exceeds
+/// [`MAX_RESAMPLE_RATIO`], or resampling fails.
 #[allow(
     clippy::cast_possible_truncation,
     clippy::cast_precision_loss,
@@ -85,66 +111,88 @@ pub fn resample(samples: &[f32], from_rate: u32, to_rate: u32) -> Result<Vec<f32
         ));
     }
 
+    if samples.is_empty() {
+        return Ok(Vec::new());
+    }
+
     if from_rate == to_rate {
         return Ok(samples.to_vec());
     }
 
     let ratio = f64::from(to_rate) / f64::from(from_rate);
+    if !ratio.is_finite() || ratio > MAX_RESAMPLE_RATIO || ratio < 1.0 / MAX_RESAMPLE_RATIO {
+        return Err(ResampleError::InvalidParams(format!(
+            "resample ratio {to_rate}/{from_rate} ({ratio:.6}) exceeds {MAX_RESAMPLE_RATIO}x bound"
+        )));
+    }
 
-    let mut resampler = Async::<f32>::new_sinc(
-        ratio,
-        1.1,
-        &SincInterpolationParameters::new(256, WindowFunction::BlackmanHarris2),
-        1024,
-        1, // mono
-        FixedAsync::Input,
-    )
-    .map_err(|e| ResampleError::Process(e.to_string()))?;
-
-    // The filter delays the signal by `128 * ratio - 1` output samples
-    // (measured: `a_tone_comes_back_with_no_fractional_sample_delay`), which is
-    // a whole number only for some ratios, while `process_all` can trim only
-    // `output_delay()`, the integer part of `128 * ratio`. Left there, every
-    // recording whose rate is not 48 kHz came out early by a fraction of a
-    // sample (0.69 at 44.1 -> 48 kHz).
-    //
-    // Prepending `lead` zeros delays the signal by `lead * ratio` more output
-    // samples. Choosing `lead` so that `(128 + lead) * ratio` is a whole
-    // number makes the total delay a whole number too, and the surplus over
-    // what `process_all` trimmed is dropped from the front below. `lead` is
-    // below twice the ratio's reduced denominator; the zeros are the silence
-    // the filter would have been fed anyway. `tail` zeros give the filter room
-    // to produce the frames that the dropped ones displaced.
     let divisor = gcd(from_rate, to_rate);
     let (num, den) = (u64::from(to_rate / divisor), u64::from(from_rate / divisor));
-    let trimmed = resampler.output_delay() as u64;
-    let mut lead = (den - 128 % den) % den;
-    while (128 + lead) * num / den < trimmed + 1 {
-        lead += den;
-    }
-    let delay = (128 + lead) * num / den - 1;
-    let extra = (delay - trimmed) as usize;
     let tail = (1.0 / ratio).ceil() as usize + 1;
 
-    let mut padded = Vec::with_capacity(lead as usize + samples.len() + tail);
-    padded.resize(lead as usize, 0.0_f32);
-    padded.extend_from_slice(samples);
-    padded.resize(padded.len() + tail, 0.0);
+    RESAMPLERS.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        if !cache.contains_key(&(from_rate, to_rate)) && cache.len() >= MAX_CACHED_RESAMPLERS {
+            cache.clear();
+        }
+        let resampler = match cache.entry((from_rate, to_rate)) {
+            std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
+            std::collections::hash_map::Entry::Vacant(entry) => {
+                let built = Async::<f32>::new_sinc(
+                    ratio,
+                    1.1,
+                    &SincInterpolationParameters::new(256, WindowFunction::BlackmanHarris2),
+                    1024,
+                    1, // mono
+                    FixedAsync::Input,
+                )
+                .map_err(|e| ResampleError::Process(e.to_string()))?;
+                entry.insert(built)
+            }
+        };
 
-    // `process_all` resets the filter, trims its start-up delay and returns
-    // exactly `ceil(ratio * len)` frames, so the output lines up with the input
-    // instead of running late and short.
-    let adapter = InterleavedSlice::new(&padded, 1, padded.len())
-        .map_err(|e| ResampleError::Process(e.to_string()))?;
-    let out = resampler
-        .process_all(&adapter, padded.len(), None)
-        .map_err(|e: rubato::ResampleError| ResampleError::Process(e.to_string()))?
-        .take_data();
-    // `ceil(n * to / from)` in integers: in f64 `88_200 * (48_000 / 44_100.0)` is
-    // 96_000.000000000015 and the ceiling is one sample too long.
-    let wanted =
-        (samples.len() as u64 * u64::from(to_rate)).div_ceil(u64::from(from_rate)) as usize;
-    Ok(out.into_iter().skip(extra).take(wanted).collect())
+        // The filter delays the signal by `128 * ratio - 1` output samples
+        // (measured: `a_tone_comes_back_with_no_fractional_sample_delay`), which is
+        // a whole number only for some ratios, while `process_all` can trim only
+        // `output_delay()`, the integer part of `128 * ratio`. Left there, every
+        // recording whose rate is not 48 kHz came out early by a fraction of a
+        // sample (0.69 at 44.1 -> 48 kHz).
+        //
+        // Prepending `lead` zeros delays the signal by `lead * ratio` more output
+        // samples. Choosing `lead` so that `(128 + lead) * ratio` is a whole
+        // number makes the total delay a whole number too, and the surplus over
+        // what `process_all` trimmed is dropped from the front below. `lead` is
+        // below twice the ratio's reduced denominator; the zeros are the silence
+        // the filter would have been fed anyway. `tail` zeros give the filter room
+        // to produce the frames that the dropped ones displaced.
+        let trimmed = resampler.output_delay() as u64;
+        let mut lead = (den - 128 % den) % den;
+        while (128 + lead) * num / den < trimmed + 1 {
+            lead += den;
+        }
+        let delay = (128 + lead) * num / den - 1;
+        let extra = (delay - trimmed) as usize;
+
+        let mut padded = Vec::with_capacity(lead as usize + samples.len() + tail);
+        padded.resize(lead as usize, 0.0_f32);
+        padded.extend_from_slice(samples);
+        padded.resize(padded.len() + tail, 0.0);
+
+        // `process_all` resets the filter, trims its start-up delay and returns
+        // exactly `ceil(ratio * len)` frames, so the output lines up with the input
+        // instead of running late and short.
+        let adapter = InterleavedSlice::new(&padded, 1, padded.len())
+            .map_err(|e| ResampleError::Process(e.to_string()))?;
+        let out = resampler
+            .process_all(&adapter, padded.len(), None)
+            .map_err(|e: rubato::ResampleError| ResampleError::Process(e.to_string()))?
+            .take_data();
+        // `ceil(n * to / from)` in integers: in f64 `88_200 * (48_000 / 44_100.0)` is
+        // 96_000.000000000015 and the ceiling is one sample too long.
+        let wanted =
+            (samples.len() as u64 * u64::from(to_rate)).div_ceil(u64::from(from_rate)) as usize;
+        Ok(out.into_iter().skip(extra).take(wanted).collect())
+    })
 }
 
 /// Greatest common divisor (Euclid); both arguments are non-zero here.
@@ -176,6 +224,13 @@ mod tests {
         let samples = vec![0.1, 0.2];
         assert!(resample(&samples, 0, 48000).is_err());
         assert!(resample(&samples, 48000, 0).is_err());
+    }
+
+    #[test]
+    fn extreme_ratio_returns_error_without_oom() {
+        let samples = vec![0.1, 0.2, 0.3, 0.4];
+        assert!(resample(&samples, 48_000, 1).is_err());
+        assert!(resample(&samples, 1, 48_000).is_err());
     }
 
     fn tone(freq: f64, secs: f64) -> Vec<f32> {
@@ -353,5 +408,22 @@ mod tests {
         let result = resample(&samples, 48000, 16000).unwrap();
         assert!(!result.is_empty());
         assert!(result.len() < samples.len());
+    }
+
+    #[test]
+    fn resampler_cache_stays_bounded_across_many_sample_rates() {
+        let tone = vec![0.1_f32; 64];
+        for i in 0..24_u32 {
+            let from = 16_000 + i * 500;
+            let out = resample(&tone, from, 32_000).unwrap();
+            assert!(!out.is_empty());
+        }
+        RESAMPLERS.with(|cache| {
+            assert!(
+                cache.borrow().len() <= MAX_CACHED_RESAMPLERS,
+                "cache exceeded bound: {}",
+                cache.borrow().len()
+            );
+        });
     }
 }

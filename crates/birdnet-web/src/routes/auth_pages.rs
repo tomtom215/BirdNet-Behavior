@@ -265,6 +265,11 @@ fn authenticate(
                 }
                 return Authenticated::As(user.id);
             }
+            // The account exists in SQLite and the submitted password did not
+            // match its stored hash. Never fall through to CADDY_PWD: once an
+            // admin rotates their password in the UI, a stale env password must
+            // stop working immediately.
+            return Authenticated::Rejected;
         }
         // The table answered: there is no such user. Fall through to the env path.
         Err(accounts::AccountsError::NotFound(_)) => {}
@@ -276,16 +281,16 @@ fn authenticate(
         }
     }
 
-    // Path 2: CADDY_USER / CADDY_PWD env fallback. Maps onto the seed
-    // admin row's id when both env values are set and match the
-    // submitted credentials.
+    // Path 2: CADDY_USER / CADDY_PWD env fallback. Only reachable when no DB
+    // user row with that username exists (e.g. a custom CADDY_USER mapped onto
+    // the seed admin row before migration).
     if let Some((u, p)) = configured_env
         && constant_time_eq(username.as_bytes(), u.as_bytes())
         && constant_time_eq(password.as_bytes(), p.as_bytes())
     {
         return match state.with_read_db(|conn| conn.find_user_by_name("admin")) {
-            Ok(admin) => Authenticated::As(admin.id),
-            Err(accounts::AccountsError::NotFound(_)) => Authenticated::Rejected,
+            Ok(admin) if admin.disabled_at.is_none() => Authenticated::As(admin.id),
+            Ok(_) | Err(accounts::AccountsError::NotFound(_)) => Authenticated::Rejected,
             Err(e) => {
                 tracing::error!(error = %e, "sign-in: the seed admin could not be looked up");
                 Authenticated::Unavailable
@@ -752,5 +757,36 @@ mod tests {
             "/admin/overview"
         );
         assert_eq!(sanitize_next(None), "/admin/overview");
+    }
+
+    #[test]
+    fn rotated_db_password_rejects_stale_caddy_pwd() {
+        let conn = rusqlite::Connection::open_in_memory().expect("open");
+        birdnet_db::migration::migrate(&conn).expect("migrate");
+        let rotated = format!("rotated-secret-{}", std::process::id());
+        let old_env_pwd = format!("stale-caddy-{}", std::process::id());
+        let hash = accounts::hash_password(&rotated).expect("hash");
+        conn.execute(
+            "UPDATE users SET pwd_argon2 = ?1 WHERE username = 'admin'",
+            [&hash],
+        )
+        .expect("update");
+        let state = AppState::from_connection(conn, std::path::PathBuf::from(":memory:"));
+        let env = ("admin".to_string(), old_env_pwd.clone());
+
+        assert!(
+            matches!(
+                authenticate(&state, "admin", &old_env_pwd, Some(&env)),
+                Authenticated::Rejected
+            ),
+            "stale CADDY_PWD must never sign in once admin has a different DB password"
+        );
+        assert!(
+            matches!(
+                authenticate(&state, "admin", &rotated, Some(&env)),
+                Authenticated::As(_)
+            ),
+            "rotated DB password must still sign in"
+        );
     }
 }

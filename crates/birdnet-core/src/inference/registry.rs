@@ -1338,14 +1338,14 @@ mod tests {
     /// loads under the declared scale.
     #[test]
     fn a_classifier_of_an_unknown_shape_loads_only_with_a_declared_scale() {
-        const TINY_MEL: &[u8] = include_bytes!("../testdata/tiny_mel_test.onnx");
+        const TINY_CUSTOM: &[u8] = include_bytes!("../testdata/tiny_custom_waveform_test.onnx");
         let dir = tempfile::tempdir().expect("tempdir");
         let primary = spec(dir.path(), "birdnet", TINY_V24, None);
-        let mut odd = spec(dir.path(), "odd", TINY_MEL, None);
-        // Its own labels: it scores four classes, and a labels file of any
+        let mut odd = spec(dir.path(), "odd", TINY_CUSTOM, None);
+        // Its own labels: it scores eleven classes, and a labels file of any
         // other length is refused for that reason alone (MDL-16).
-        let four: Vec<String> = (0..4).map(|i| format!("Sp{i}_Bird {i}")).collect();
-        std::fs::write(&odd.labels_path, four.join("\n")).expect("write labels");
+        let eleven: Vec<String> = (0..11).map(|i| format!("Sp{i}_Bird {i}")).collect();
+        std::fs::write(&odd.labels_path, eleven.join("\n")).expect("write labels");
 
         // As an extra classifier it is left out (MDL-01), under its own id and
         // naming the setting; as the primary it refuses the set.

@@ -511,11 +511,13 @@ pub fn accumulation_curve(points: &[(String, i64)]) -> String {
         .map(|&v| kit::text_width(&kit::compact(v), 10.0))
         .fold(0.0_f64, f64::max);
     let w = 720.0_f64;
-    let h = 210.0_f64;
     let (pad_l, pad_r, pad_b) = (kit::axis_margin(widest, w), 12.0, 26.0);
-    // Headroom for the total, written above the curve's end (see the test).
-    let pad_t = 26.0;
-    let plot_h = h - pad_b - pad_t;
+    // Headroom for the total (`font-size="11"`, baseline `ly - 10`) written above
+    // the curve's end when `chart-text.js` enlarges it on a ~300 px mobile card
+    // inside `div.viz-scroll`, keeping the plot height (`158` units) unchanged.
+    let pad_t = kit::top_headroom(10.0, 11.0, w, 300.0);
+    let plot_h = 158.0_f64;
+    let h = pad_t + plot_h + pad_b;
     let plot_w = w - pad_l - pad_r;
     let y = kit::Linear::new((0.0, top), (pad_t + plot_h, pad_t));
     let x_at = |i: usize| pad_l + i as f64 * plot_w / (n - 1) as f64;
@@ -1083,11 +1085,27 @@ mod tests {
             baseline <= end_y - 6.0,
             "the label's baseline ({baseline}) is not above the end point ({end_y})"
         );
-        // Room for the glyphs above that baseline (the label-fitting script can
-        // enlarge them to about 16 units), or the top of the drawing cuts them.
+        // Room for the glyphs above that baseline (on a 300 px mobile card,
+        // `chart-text.js` enlarges the 720-unit drawing's 11-unit label to ~22.8
+        // units, whose bbox ascent is ~27.5 units), even when the total sits right
+        // on the axis ceiling (e.g. 20 against ceiling 20).
         assert!(
-            baseline >= 16.0,
+            baseline >= 29.0,
             "the label's baseline ({baseline}) leaves no room above it"
+        );
+        let at_ceiling = accumulation_curve(&[
+            ("24-03".to_string(), 5),
+            ("24-04".to_string(), 12),
+            ("24-05".to_string(), 20),
+        ]);
+        let ceil_label = at_ceiling
+            .split("<text")
+            .find(|t| t.contains("20 species"))
+            .expect("the ceiling total's label");
+        let ceil_baseline = number_after(ceil_label, r#" y=""#);
+        assert!(
+            ceil_baseline >= 29.0,
+            "at ceiling (20/20) baseline ({ceil_baseline}) leaves no room for mobile enlargement"
         );
     }
 

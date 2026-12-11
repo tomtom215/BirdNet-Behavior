@@ -9,8 +9,8 @@
 # on a real systemd host:
 #
 #   1. install.sh installs the freshly built binary (CANDIDATE_TARBALL) as a
-#      service, and the binary downloads the real default models (BirdNET V2.4
-#      and its range filter) from their real origins
+#      service, and the binary downloads the real default models (BirdNET+ V3.0.1
+#      and Geomodel V4.0) from their real origins
 #   2. the station, placed in Berlin, is handed the magpie recording
 #      (tests/testdata/Pica_pica_30s.wav) and must store a Pica pica detection,
 #      with the model state the healthy one: the detector running, the
@@ -53,8 +53,10 @@ CONFIG="/etc/birdnet/birdnet.conf"
 STATION_LAT="52.5200"
 STATION_LON="13.4050"
 # How often the running station looks at its model files again, set for this
-# test with a drop-in (the default is an hour).
-REPAIR_INTERVAL=5
+# test with a drop-in (the default is an hour). Ten seconds leaves ample margin
+# to observe `state="repaired"` before the next periodic check transitions it
+# back to `verified`.
+REPAIR_INTERVAL=10
 
 : "${CANDIDATE_TARBALL:?set CANDIDATE_TARBALL to the candidate release tarball}"
 SERVICE_USER="${SERVICE_USER:-bnbmodels}"
@@ -171,12 +173,12 @@ healthy() {
     done
 }
 
-# The sha256 the catalogue pins for the model file $1 (`<id>.onnx`), read
-# with the reader the release workflow uses, so this holds the station to the
-# pins it was built with.
+# The sha256 the catalogue pins for a model file ($1 = catalogue id, $2 = field:
+# model_sha256 or labels_sha256), read with the reader the release workflow uses,
+# so this holds the station to the pins it was built with.
 pinned_sha() {
     local sha
-    sha="$(bash "${REPO_ROOT}/installer/catalogue-field.sh" "${1%.onnx}" model_sha256)"
+    sha="$(bash "${REPO_ROOT}/installer/catalogue-field.sh" "$1" "$2")"
     [ -n "${sha}" ] && echo "${sha}"
 }
 
@@ -203,16 +205,23 @@ SUDO_USER="${SERVICE_USER}" BIRDNET_NONINTERACTIVE=1 BIRDNET_LISTEN="${LISTEN}" 
     || { tail -60 "${WORK}/install.log"; die "install.sh exited non-zero"; }
 grep -q '^MODEL_PATH=' "${CONFIG}" || die "the config names no classifier"
 grep -q '^METADATA_MODEL_PATH=' "${CONFIG}" || die "the config names no occurrence filter: the install did not get it"
-FILES=(birdnet-v24.onnx birdnet-v24_labels.txt birdnet-v24-range-v2.onnx)
+grep -q '^METADATA_LABELS_PATH=' "${CONFIG}" || die "the config names no geomodel labels: the install did not get them"
+FILES=(birdnet-v3.onnx birdnet-v3_labels.csv birdnet-v3-geomodel.onnx birdnet-v3-geomodel_labels.txt)
 for f in "${FILES[@]}"; do
     [ -s "${MODEL_DIR}/${f}" ] || die "the install left no ${f} in ${MODEL_DIR}"
 done
-for f in birdnet-v24.onnx birdnet-v24-range-v2.onnx; do
-    want="$(pinned_sha "${f}")" || die "no pin for ${f} in the catalogue"
+for pair in \
+    "birdnet-v3.onnx:birdnet-v3:model_sha256" \
+    "birdnet-v3_labels.csv:birdnet-v3:labels_sha256" \
+    "birdnet-v3-geomodel.onnx:birdnet-v3-geomodel:model_sha256" \
+    "birdnet-v3-geomodel_labels.txt:birdnet-v3-geomodel:labels_sha256"
+do
+    IFS=: read -r f id field <<<"${pair}"
+    want="$(pinned_sha "${id}" "${field}")" || die "no pin for ${f} (${id}.${field}) in the catalogue"
     got="$(sha256sum "${MODEL_DIR}/${f}" | cut -d' ' -f1)"
     [ "${got}" = "${want}" ] || die "${f} hashes to ${got}, not the pinned ${want}"
 done
-pass "install.sh installed the binary and the real V2.4 and range filter, each the pinned file"
+pass "install.sh installed the binary and the real BirdNET+ V3.0.1 and Geomodel V4.0 files, each the pinned file"
 
 # A station with a place, and a repair interval a test can wait out.
 printf 'LATITUDE=%s\nLONGITUDE=%s\n' "${STATION_LAT}" "${STATION_LON}" >> "${CONFIG}"
@@ -255,15 +264,14 @@ for f in "${FILES[@]}"; do
     since="$(date '+%Y-%m-%d %H:%M:%S')"
     damage "${path}"
     [ "$(sha256sum "${path}" | cut -d' ' -f1)" != "${before_sum}" ] || die "the damage did not change ${f}"
-    for _ in $(seq 1 180); do
-        [ "$(sha256sum "${path}" | cut -d' ' -f1)" = "${before_sum}" ] && break
-        sleep 1
-    done
+    # Poll the lightweight metrics endpoint first (avoids hashing 174 MB every
+    # second during download and observes `state="repaired"` within 1 s of the
+    # repair completing, well before the next REPAIR_INTERVAL tick).
+    state_within "birdnet_model_file_state{file=\"${f}\",state=\"repaired\"}" 600 \
+        || die "the station did not report ${f} as repaired within 600 s"
     [ "$(sha256sum "${path}" | cut -d' ' -f1)" = "${before_sum}" ] \
-        || die "${f} was not fetched again within 180 s"
+        || die "${f} was reported repaired, but its sha256 does not match the pinned file"
     journal_has "${since}" "missing or damaged" || die "the station did not say ${f} was damaged"
-    state_within "birdnet_model_file_state{file=\"${f}\",state=\"repaired\"}" 30 \
-        || die "the station does not report ${f} as repaired"
     [ "$(main_pid)" = "${pid}" ] || die "the station restarted for a file it had loaded (pid ${pid} → $(main_pid))"
     healthy
     pass "${f}: said, fetched again, verified, and the running station was not restarted"
@@ -283,12 +291,12 @@ for f in "${FILES[@]}"; do
     since="$(date '+%Y-%m-%d %H:%M:%S')"
     systemctl start "${SERVICE}"
     up_within 180 || die "the service did not come up"
-    for _ in $(seq 1 240); do
+    for _ in $(seq 1 120); do
         [ "$(sha256sum "${path}" | cut -d' ' -f1)" = "${before_sum}" ] && break
-        sleep 1
+        sleep 5
     done
     [ "$(sha256sum "${path}" | cut -d' ' -f1)" = "${before_sum}" ] \
-        || die "${f} was not fetched again within 240 s of the start"
+        || die "${f} was not fetched again within 600 s of the start"
     journal_has "${since}" "missing or damaged" || die "the station did not say ${f} was damaged"
     up_within 180 || die "the service is not up after the repair"
     healthy

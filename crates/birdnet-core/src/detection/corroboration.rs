@@ -155,7 +155,7 @@ impl ConfirmationLevel {
     /// nothing.
     #[must_use]
     pub fn minimum_overlap(self, chunk_secs: f32) -> Option<f32> {
-        if !self.enabled() {
+        if !self.enabled() || !chunk_secs.is_finite() || chunk_secs <= 0.0 {
             return None;
         }
         // Tenths of a second, up to one step short of the whole chunk: an
@@ -183,6 +183,9 @@ impl ConfirmationLevel {
     /// overlap_secs`.
     #[must_use]
     pub fn required_confirmations_at(self, overlap_secs: f32, chunk_secs: f32) -> usize {
+        if !chunk_secs.is_finite() || !overlap_secs.is_finite() || chunk_secs <= 0.0 {
+            return 1;
+        }
         let step = (chunk_secs - overlap_secs).max(0.1);
         #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
         // The neighbourhood spans REFERENCE_SPAN centred on a chunk, so it holds
@@ -691,5 +694,20 @@ mod tests {
         let out = corroborate(ConfirmationLevel::Balanced, &starts, &preds);
         assert_eq!(names(&out)[0], vec!["common".to_string()]);
         assert_eq!(out.iter().flatten().count(), 5);
+    }
+
+    #[test]
+    fn non_finite_or_non_positive_chunk_secs_fail_safely() {
+        for bad in [0.0_f32, -1.0, f32::NAN, f32::INFINITY] {
+            assert_eq!(ConfirmationLevel::Balanced.minimum_overlap(bad), None);
+            assert_eq!(
+                ConfirmationLevel::Balanced.required_confirmations_at(0.0, bad),
+                1
+            );
+        }
+        assert_eq!(
+            ConfirmationLevel::Balanced.required_confirmations_at(f32::NAN, 3.0),
+            1
+        );
     }
 }

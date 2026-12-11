@@ -241,3 +241,4 @@ woth = "woth"         # four-letter banding code for Wood Thrush (Hylocichla mus
 iif = "iif"           # token split from "IIFE" (immediately-invoked function expression)
 redoc = "redoc"       # Redoc — the OpenAPI documentation renderer
 redocly = "redocly"   # Redocly — the OpenAPI linter / CLI (see redocly.yaml)
+fpr = "fpr"           # False Positive Rate (ROC / EER speaker/individual verification metric)

@@ -20,6 +20,9 @@ use crate::sqlite::DbError;
 pub struct LearnedThreshold {
     /// Scientific name — the identity, matching the detection pipeline's key.
     pub sci_name: String,
+    /// Classifier id whose score scale this learned level applies to, or `None`
+    /// for legacy / single-classifier rows (migration 68).
+    pub model_id: Option<String>,
     /// Level, `0..=3`; the meaning belongs to `birdnet-core`.
     pub level: u8,
     /// Confirmations counted in the current episode.
@@ -49,11 +52,12 @@ pub fn replace_all(conn: &Connection, rows: &[LearnedThreshold]) -> Result<(), D
     for row in rows {
         tx.execute(
             "INSERT INTO dynamic_thresholds
-                 (sci_name, level, confirmations, expires_at_ms,
+                 (sci_name, model_id, level, confirmations, expires_at_ms,
                   first_learned_ms, last_confirmed_ms)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
             params![
                 row.sci_name,
+                row.model_id,
                 i64::from(row.level),
                 i64::from(row.confirmations),
                 row.expires_at_ms,
@@ -78,22 +82,23 @@ pub fn replace_all(conn: &Connection, rows: &[LearnedThreshold]) -> Result<(), D
 /// Returns [`DbError`] on query failure.
 pub fn load_all(conn: &Connection) -> Result<Vec<LearnedThreshold>, DbError> {
     let mut stmt = conn.prepare(
-        "SELECT sci_name, level, confirmations, expires_at_ms,
+        "SELECT sci_name, model_id, level, confirmations, expires_at_ms,
                 first_learned_ms, last_confirmed_ms
            FROM dynamic_thresholds
-          ORDER BY sci_name",
+          ORDER BY sci_name, COALESCE(model_id, '')",
     )?;
     let rows = stmt
         .query_map([], |r| {
-            let level: i64 = r.get(1)?;
-            let confirmations: i64 = r.get(2)?;
+            let level: i64 = r.get(2)?;
+            let confirmations: i64 = r.get(3)?;
             Ok(LearnedThreshold {
                 sci_name: r.get(0)?,
+                model_id: r.get(1)?,
                 level: u8::try_from(level).unwrap_or(0),
                 confirmations: u32::try_from(confirmations).unwrap_or(0),
-                expires_at_ms: r.get(3)?,
-                first_learned_ms: r.get(4)?,
-                last_confirmed_ms: r.get(5)?,
+                expires_at_ms: r.get(4)?,
+                first_learned_ms: r.get(5)?,
+                last_confirmed_ms: r.get(6)?,
             })
         })?
         .collect::<Result<Vec<_>, _>>()?;
@@ -138,6 +143,7 @@ mod tests {
     fn row(name: &str, level: u8, expires: i64) -> LearnedThreshold {
         LearnedThreshold {
             sci_name: name.to_string(),
+            model_id: None,
             level,
             confirmations: u32::from(level),
             expires_at_ms: expires,

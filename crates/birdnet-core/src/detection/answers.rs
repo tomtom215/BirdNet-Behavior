@@ -87,15 +87,18 @@ pub fn answers_for(outcomes: &[WindowOutcome<'_>], scientific_name: &str) -> Vec
     outcomes
         .iter()
         .map(|w| {
-            let (state, score, judged_against) =
-                match w.scores.map(|look_up| look_up(scientific_name)) {
-                    None | Some(ClassScore::Unusable) => (AnswerState::Failed, None, None),
-                    Some(ClassScore::NoClass) => (AnswerState::NoLabel, None, None),
-                    Some(ClassScore::Score(s)) if s >= w.bar => {
-                        (AnswerState::Heard, Some(s), Some(w.bar))
-                    }
-                    Some(ClassScore::Score(s)) => (AnswerState::BelowBar, Some(s), Some(w.bar)),
-                };
+            let (state, score, judged_against) = match w
+                .scores
+                .map(|look_up| look_up(scientific_name))
+            {
+                None | Some(ClassScore::Unusable) => (AnswerState::Failed, None, None),
+                Some(ClassScore::NoClass) => (AnswerState::NoLabel, None, None),
+                Some(ClassScore::Score(s)) if !s.is_finite() => (AnswerState::Failed, None, None),
+                Some(ClassScore::Score(s)) if s >= w.bar => {
+                    (AnswerState::Heard, Some(s), Some(w.bar))
+                }
+                Some(ClassScore::Score(s)) => (AnswerState::BelowBar, Some(s), Some(w.bar)),
+            };
             ModelAnswer {
                 model_id: w.model_id.to_owned(),
                 state,
@@ -224,5 +227,20 @@ mod tests {
     #[test]
     fn no_classifiers_means_no_answers() {
         assert!(answers_for(&[], "x").is_empty());
+    }
+
+    #[test]
+    fn non_finite_class_score_maps_to_failed_not_below_bar() {
+        let nan = |_: &str| ClassScore::Score(f32::NAN);
+        let inf = |_: &str| ClassScore::Score(f32::INFINITY);
+        let got = answers_for(
+            &[win("a", 0.7, Some(&nan)), win("b", 0.7, Some(&inf))],
+            "Turdus merula",
+        );
+        for ans in got {
+            assert_eq!(ans.state, AnswerState::Failed);
+            assert!(ans.score.is_none());
+            assert!(ans.bar.is_none());
+        }
     }
 }

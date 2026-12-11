@@ -144,6 +144,10 @@ impl RateLimiter {
     ///
     /// Returns `true` if allowed, `false` if the bucket is exhausted.
     pub fn check(&self, ip: IpAddr) -> bool {
+        // Hard upper bound so an IP-spoofing or IPv6 flood cannot grow memory
+        // without limit on a memory-constrained Raspberry Pi.
+        const MAX_BUCKETS: usize = 8_192;
+
         let capacity = f64::from(self.config.burst_capacity);
         let rate = self.config.requests_per_second;
 
@@ -162,6 +166,10 @@ impl RateLimiter {
                 * 2.0) as u64;
             let stale_after = Duration::from_secs(stale_secs);
             map.retain(|_, b| b.last_seen.elapsed() < stale_after);
+        }
+
+        if map.len() >= MAX_BUCKETS && !map.contains_key(&ip) {
+            return false;
         }
 
         let bucket = map.entry(ip).or_insert_with(|| Bucket::new(capacity));

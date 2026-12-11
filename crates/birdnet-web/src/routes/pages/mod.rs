@@ -5,6 +5,7 @@
 //! pages (Patterns, Reports and the Station tabs); `nav` is the primary
 //! navigation.
 
+pub(crate) mod acoustic_discovery;
 pub mod atoms;
 pub mod audio_player;
 pub mod behavioral;

@@ -499,6 +499,7 @@ fn build_state(
     // The bundle hook wants the same ring the state streams, so the support
     // bundle an operator downloads carries the process's recent log.
     let logs_for_bundle = log_broadcaster.clone();
+    let metrics_for_diag = state.metrics();
     Ok(state
         .with_config_path(cli.config.clone())
         .with_log_broadcaster(log_broadcaster)
@@ -516,8 +517,15 @@ fn build_state(
         .with_self_restart(cfg!(unix))
         // OP-1: `--doctor` and `--support-bundle` from the browser. The hooks
         // are read-only clones of the command line and the configuration, so
-        // a GET runs the checks and never the repairs.
-        .with_diagnostics(helpers::diagnostics::hooks(cli, config, logs_for_bundle)))
+        // a GET runs the checks and never the repairs. Passing the live metrics
+        // lets `/admin/doctor` reuse the running detector's already-loaded ONNX
+        // sessions without spiking memory past `MemoryMax=1G`.
+        .with_diagnostics(helpers::diagnostics::hooks_with_metrics(
+            cli,
+            config,
+            logs_for_bundle,
+            Some(metrics_for_diag),
+        )))
 }
 
 /// Step 5: the boot journal, the admin account and the settings table laid
@@ -629,7 +637,17 @@ async fn derive_from_settings(
     let state = helpers::init_species_codes(state, cli, config);
     let state = helpers::init_taxonomy(state, cli, config);
     let observed = state.run_blocking(helpers::observed_names).await;
-    let state = helpers::init_i18n(state, cli, config, &observed);
+    let label_file_text = match helpers::classifier_label_path(cli, config) {
+        Some(path) => tokio::fs::read_to_string(&path).await.ok(),
+        None => None,
+    };
+    let state = helpers::init_i18n_with_label_text(
+        state,
+        cli,
+        config,
+        &observed,
+        label_file_text.as_deref(),
+    );
     helpers::init_private_mode(state, cli, config)
 }
 
@@ -1436,16 +1454,41 @@ async fn serve_until_shutdown(
     tls_plan: &helpers::tls::TlsPlan,
     addr: std::net::SocketAddr,
 ) {
+    serve_with_shutdown(
+        listeners,
+        app,
+        shutdown_state,
+        tls_plan,
+        addr,
+        shutdown_signal(),
+    )
+    .await;
+}
+
+/// Core of [`serve_until_shutdown`] parameterized over the shutdown trigger
+/// future so unit tests can exercise real HTTP/HTTPS serving, HTTP→HTTPS
+/// redirects, and graceful draining on loopback sockets without sending
+/// process-wide `SIGTERM`.
+async fn serve_with_shutdown(
+    listeners: Listeners,
+    app: axum::Router,
+    shutdown_state: birdnet_web::state::AppState,
+    tls_plan: &helpers::tls::TlsPlan,
+    addr: std::net::SocketAddr,
+    trigger: impl std::future::Future<Output = ()> + Send + 'static,
+) {
     let (shutdown_tx, _) = tokio::sync::broadcast::channel::<()>(1);
     if listeners.deferred_for_clock {
         restart_once_the_clock_is_set(shutdown_tx.clone(), shutdown_state.clone());
     }
+    let (backstop_tx, backstop_rx) = tokio::sync::oneshot::channel::<()>();
     {
         let tx = shutdown_tx.clone();
         tokio::spawn(async move {
-            shutdown_signal().await;
+            trigger.await;
             shutdown_state.begin_shutdown();
             let _ = tx.send(());
+            let _ = backstop_tx.send(());
         });
     }
     let signalled = move |mut rx: tokio::sync::broadcast::Receiver<()>| async move {
@@ -1507,9 +1550,13 @@ async fn serve_until_shutdown(
     // drain normally completes at once. SHUTDOWN_GRACE only fires if a
     // connection ignores the signal — without it a stuck client would hang the
     // process until systemd SIGKILLs it at TimeoutStopSec.
+    let grace = async {
+        let _ = backstop_rx.await;
+        tokio::time::sleep(SHUTDOWN_GRACE).await;
+    };
     tokio::select! {
         () = drain => {}
-        () = shutdown_grace_backstop() => {
+        () = grace => {
             tracing::warn!(
                 grace_secs = SHUTDOWN_GRACE.as_secs(),
                 "shutdown grace elapsed with connection(s) still open; forcing exit"
@@ -1588,11 +1635,6 @@ const DAEMON_STOP_GRACE: std::time::Duration = std::time::Duration::from_secs(15
 /// drain before we stop waiting — so a long-lived WebSocket can't wedge
 /// shutdown until systemd SIGKILLs the process.
 const SHUTDOWN_GRACE: std::time::Duration = std::time::Duration::from_secs(10);
-
-async fn shutdown_grace_backstop() {
-    shutdown_signal().await;
-    tokio::time::sleep(SHUTDOWN_GRACE).await;
-}
 
 /// Wait for a shutdown signal (SIGTERM or SIGINT).
 async fn shutdown_signal() {
@@ -1757,6 +1799,372 @@ mod tests {
             assert_eq!(
                 backup_schedule(Some(&daily)),
                 birdnet_db::sqlite::BackupSchedule::Daily
+            );
+        }
+
+        #[test]
+        fn choose_configuration_reverts_to_last_good_when_file_has_errors() {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("birdnet.conf");
+            std::fs::write(&path, "LATITUDE=51.5\nLONGITUDE=-0.1\n").unwrap();
+            let good =
+                birdnet_core::config::Config::parse("LATITUDE=51.5\nLONGITUDE=-0.1\n").unwrap();
+            let first = choose_configuration(cli_for(&path), Some(good));
+            keep_last_good(&first.cli, &first.decision);
+
+            // Now break the config file; startup should revert rather than forcing web-only.
+            let bad = birdnet_core::config::Config::parse("LATITUDE=not-a-number\n").unwrap();
+            let chosen = choose_configuration(cli_for(&path), Some(bad));
+            assert!(
+                matches!(
+                    chosen.decision,
+                    crate::helpers::startup_config::ConfigDecision::Reverted { .. }
+                ),
+                "{:?}",
+                chosen.decision
+            );
+            assert!(
+                !chosen.cli.web_only,
+                "reverted last-good config should keep detection active"
+            );
+        }
+
+        #[test]
+        fn prepare_database_recovers_corrupt_db_from_backup_and_quarantines_without_backup() {
+            let dir = tempfile::tempdir().unwrap();
+            let db = dir.path().join("data/birds.db");
+            let backups = dir.path().join("data/backups");
+            std::fs::create_dir_all(&backups).unwrap();
+
+            // 1. Healthy DB + backup -> corrupt DB -> prepare_database recovers it.
+            {
+                let state = birdnet_web::state::AppState::new(db.clone()).unwrap();
+                state.with_db(|conn| {
+                    conn.execute(
+                        "INSERT INTO detections \
+                         (Date, Time, Sci_Name, Com_Name, Confidence, Lat, Lon, Cutoff, Week, Sens, Overlap, File_Name) \
+                         VALUES ('2026-06-01', '08:00:00', 'Pica pica', 'Eurasian Magpie', 0.9, 51.5, 0.0, 0.5, 22, 1.0, 0.0, 'm.wav')",
+                        [],
+                    )
+                    .unwrap();
+                });
+                birdnet_db::resilience::backup_database(&db, &backups).unwrap();
+            }
+            std::fs::write(&db, b"corrupted bytes not sqlite").unwrap();
+            let cfg = birdnet_core::config::Config::parse(&format!("DB_PATH={}\n", db.display()))
+                .unwrap();
+            let recovered = prepare_database(Some(&cfg)).expect("recovers from good backup");
+            assert!(recovered.present_at_start);
+            drop(recovered);
+            let reopened = birdnet_web::state::AppState::new(db).unwrap();
+            let count = reopened.with_db(|c| birdnet_db::sqlite::detection_count(c).unwrap());
+            assert_eq!(count, 1, "recovered backup must preserve history");
+
+            // 2. Corrupt DB with NO backup -> quarantines corrupt file and starts fresh.
+            let dir2 = tempfile::tempdir().unwrap();
+            let db2 = dir2.path().join("data/birds.db");
+            std::fs::create_dir_all(db2.parent().unwrap()).unwrap();
+            std::fs::write(&db2, b"garbage bytes with no backup").unwrap();
+            let cfg2 = birdnet_core::config::Config::parse(&format!("DB_PATH={}\n", db2.display()))
+                .unwrap();
+            let fresh = prepare_database(Some(&cfg2)).expect("quarantines and starts fresh");
+            assert!(fresh.present_at_start);
+            let quarantined: Vec<_> = std::fs::read_dir(dir2.path().join("data"))
+                .unwrap()
+                .filter_map(Result::ok)
+                .map(|e| e.file_name().to_string_lossy().into_owned())
+                .filter(|name| name.contains("corrupt"))
+                .collect();
+            assert_eq!(
+                quarantined.len(),
+                1,
+                "corrupt file must be quarantined aside: {quarantined:?}"
+            );
+            drop(fresh);
+        }
+
+        #[test]
+        fn offsite_plan_covers_off_on_and_broken_configurations() {
+            let cli = Cli::parse_from(["birdnet-behavior"]);
+            assert!(super::super::offsite_plan(&cli, None).is_none());
+
+            // Broken offsite config logs errors and returns None (station still runs).
+            let broken = birdnet_core::config::Config::parse("OFFSITE_BACKUP=s3\n").unwrap();
+            assert!(super::super::offsite_plan(&cli, Some(&broken)).is_none());
+
+            // Valid S3 offsite config resolves to Some.
+            let valid = birdnet_core::config::Config::parse(
+                "OFFSITE_BACKUP=s3\n\
+                 OFFSITE_PASSPHRASE=correct-horse-battery-staple\n\
+                 OFFSITE_S3_ENDPOINT=https://s3.eu-central-1.amazonaws.com\n\
+                 OFFSITE_S3_BUCKET=my-birdnet-bucket\n\
+                 OFFSITE_S3_REGION=eu-central-1\n\
+                 OFFSITE_S3_ACCESS_KEY=AKIAEXAMPLE\n\
+                 OFFSITE_S3_SECRET_KEY=secret-example\n",
+            )
+            .unwrap();
+            assert!(super::super::offsite_plan(&cli, Some(&valid)).is_some());
+        }
+
+        #[tokio::test]
+        async fn startup_pipeline_steps_serve_http_and_drain_cleanly() {
+            let dir = tempfile::tempdir().unwrap();
+            let db_path = dir.path().join("data/birds.db");
+            let custom_imgs = dir.path().join("custom-images");
+            std::fs::create_dir_all(&custom_imgs).unwrap();
+            let conf_path = dir.path().join("birdnet.conf");
+            let conf_text = format!(
+                "DB_PATH={}\n\
+                 CUSTOM_IMAGE_DIR={}\n\
+                 INFO_SITE=wikipedia\n\
+                 SITE_NAME=Backyard Test\n\
+                 API_TOKEN=test-api-token-0123456789abcdef\n\
+                 MAX_FILES_SPECIES=25\n\
+                 CLIP_RETENTION_DAYS=14\n\
+                 BIRDWEATHER_TOKEN=bw-test-token\n\
+                 BIRDWEATHER_LOCATION_ACCURACY=1000\n\
+                 LATITUDE=51.5\n\
+                 LONGITUDE=-0.1\n",
+                db_path.display(),
+                custom_imgs.display(),
+            );
+            std::fs::write(&conf_path, &conf_text).unwrap();
+
+            let mut cli = Cli::parse_from([
+                "birdnet-behavior",
+                "--listen",
+                "127.0.0.1:0",
+                "--analytics-db",
+                "",
+                "--web-only",
+                "--offline",
+            ]);
+            cli.config = conf_path;
+
+            let raw_cfg = birdnet_core::config::Config::parse(&conf_text).unwrap();
+            let chosen = choose_configuration(cli, Some(raw_cfg));
+            let db = prepare_database(chosen.config.as_ref()).expect("prepare_database");
+            let addr: std::net::SocketAddr = chosen.cli.listen.parse().unwrap();
+            let tls_plan =
+                super::super::plan_https(&chosen.cli, chosen.config.as_ref(), addr, &db.path)
+                    .expect("plan_https");
+            let log_broadcaster = birdnet_web::routes::admin::logs::LogBroadcaster::new();
+            let state = super::super::build_state(
+                &chosen.cli,
+                chosen.config.as_ref(),
+                &db.path,
+                log_broadcaster,
+            )
+            .expect("build_state");
+            let (state, config) = super::super::settle_settings(
+                state,
+                &chosen.cli,
+                chosen.config,
+                &chosen.decision,
+                &chosen.secret_files,
+                &db,
+            )
+            .await;
+            let (state, capture) = super::super::attach_capture(state);
+            let maintenance_inputs = super::super::MaintenanceInputs {
+                recordings_dir: state.recording_dir(),
+                ingest_halt: state.ingest_halt_flag(),
+                metrics: state.metrics(),
+            };
+            let broadcast = state.detection_broadcast();
+            let integrations = super::super::build_integrations(
+                &chosen.cli,
+                config.as_ref(),
+                &state,
+                addr,
+                &tls_plan,
+                &db.path,
+            )
+            .await;
+            assert!(integrations.birdweather.is_some());
+            let state = super::super::attach_notifier(state, integrations.apprise.as_ref()).await;
+            super::super::spawn_alerting(&chosen.cli, config.as_ref(), &state, &integrations);
+            let mut integrations = integrations;
+            let mqtt_presence = integrations.mqtt_presence.take();
+
+            let daemon_handle = super::super::start_detector(
+                &chosen.cli,
+                config.as_ref(),
+                &state,
+                &chosen.decision,
+                super::super::DetectorInputs {
+                    broadcast,
+                    integrations,
+                    in_flight: birdnet_core::detection::daemon::InFlight::new(),
+                },
+            );
+            assert!(daemon_handle.is_none(), "web-only mode starts no detector");
+            super::super::announce_access(&chosen.cli, &state, addr);
+            // Also exercise non-loopback + private-mode warning paths cleanly.
+            super::super::announce_access(&chosen.cli, &state, "0.0.0.0:8502".parse().unwrap());
+            super::super::spawn_periodic(config.as_ref(), &state);
+            let cert =
+                super::super::prepare_certificate(&tls_plan, &state, addr).expect("cert off");
+            let shutdown_state = state.clone();
+            let app = birdnet_web::server::build_router(state);
+            super::super::spawn_mqtt(&chosen.cli, config.as_ref(), &shutdown_state, mqtt_presence);
+            super::super::spawn_update_check(&chosen.cli);
+            super::super::spawn_maintenance(&chosen.cli, config.as_ref(), &db, maintenance_inputs);
+
+            let listeners = super::super::bind_listeners(&tls_plan, cert, addr)
+                .await
+                .expect("bind loopback :0");
+            let bound_addr = listeners
+                .plain
+                .as_ref()
+                .expect("plain listener bound")
+                .local_addr()
+                .unwrap();
+
+            let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
+            let serve_task = tokio::spawn(async move {
+                super::super::serve_with_shutdown(
+                    listeners,
+                    app,
+                    shutdown_state,
+                    &tls_plan,
+                    bound_addr,
+                    async move {
+                        let _ = stop_rx.await;
+                    },
+                )
+                .await;
+            });
+
+            // Issue a real HTTP/1.1 request to /api/v2/health against the bound server.
+            let status_line = http_get_status_line(bound_addr, "/api/v2/health").await;
+            assert!(
+                status_line.contains("200 OK"),
+                "expected 200 OK, got {status_line}"
+            );
+
+            // Trigger clean shutdown and confirm serve loop drains immediately.
+            let _ = stop_tx.send(());
+            tokio::time::timeout(std::time::Duration::from_secs(5), serve_task)
+                .await
+                .expect("serve_with_shutdown drained promptly")
+                .expect("serve task did not panic");
+            super::super::stop_detector(daemon_handle.as_ref()).await;
+            drop((capture, db));
+        }
+
+        async fn http_get_status_line(addr: std::net::SocketAddr, path: &str) -> String {
+            use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+            let mut stream = tokio::net::TcpStream::connect(addr)
+                .await
+                .expect("connect to loopback listener");
+            let req =
+                format!("GET {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+            stream.write_all(req.as_bytes()).await.unwrap();
+            let mut buf = Vec::new();
+            stream.read_to_end(&mut buf).await.unwrap();
+            let text = String::from_utf8_lossy(&buf);
+            text.lines().next().unwrap_or("").to_owned()
+        }
+
+        #[tokio::test]
+        async fn self_signed_tls_prepares_certificate_binds_both_listeners_and_redirects_http() {
+            let dir = tempfile::tempdir().unwrap();
+            let db_path = dir.path().join("data/birds.db");
+            std::fs::create_dir_all(db_path.parent().unwrap()).unwrap();
+            let state = birdnet_web::state::AppState::new(db_path.clone()).unwrap();
+
+            let cli = Cli::parse_from([
+                "birdnet-behavior",
+                "--listen",
+                "127.0.0.1:0",
+                "--tls-mode",
+                "self-signed",
+                "--tls-listen",
+                "127.0.0.1:8443",
+                "--tls-redirect",
+            ]);
+            let addr: std::net::SocketAddr = cli.listen.parse().unwrap();
+            let mut tls_plan =
+                super::super::plan_https(&cli, None, addr, &db_path).expect("self-signed plan");
+            assert!(tls_plan.wants_plain_listener());
+            assert!(tls_plan.redirect);
+            // Bind HTTPS on an OS-assigned ephemeral port to avoid port conflicts.
+            tls_plan.https_addr = Some("127.0.0.1:0".parse().unwrap());
+            let cert = super::super::prepare_certificate(&tls_plan, &state, addr)
+                .expect("mints self-signed CA + leaf");
+            assert!(cert.server.is_some());
+            assert!(!cert.deferred_for_clock);
+
+            let listeners = super::super::bind_listeners(&tls_plan, cert, addr)
+                .await
+                .expect("binds plain + https listeners");
+            let plain_addr = listeners.plain.as_ref().unwrap().local_addr().unwrap();
+            let https_addr = listeners.https.as_ref().unwrap().0.local_addr().unwrap();
+            tls_plan.https_addr = Some(https_addr);
+
+            let shutdown_state = state.clone();
+            let app = birdnet_web::server::build_router(state);
+            let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
+            let serve_task = tokio::spawn(async move {
+                super::super::serve_with_shutdown(
+                    listeners,
+                    app,
+                    shutdown_state,
+                    &tls_plan,
+                    plain_addr,
+                    async move {
+                        let _ = stop_rx.await;
+                    },
+                )
+                .await;
+            });
+
+            // Plain port redirects to HTTPS when --tls-redirect is enabled.
+            let status_line = http_get_status_line(plain_addr, "/").await;
+            assert!(
+                status_line.contains(" 301 ")
+                    || status_line.contains(" 302 ")
+                    || status_line.contains(" 307 ")
+                    || status_line.contains(" 308 "),
+                "plain HTTP with --tls-redirect must redirect, got {status_line}"
+            );
+
+            let _ = stop_tx.send(());
+            tokio::time::timeout(std::time::Duration::from_secs(5), serve_task)
+                .await
+                .expect("TLS serve drained promptly")
+                .expect("TLS serve task clean");
+        }
+
+        #[test]
+        fn prepare_certificate_errors_when_manual_tls_files_are_missing() {
+            let dir = tempfile::tempdir().unwrap();
+            let db_path = dir.path().join("data/birds.db");
+            std::fs::create_dir_all(db_path.parent().unwrap()).unwrap();
+            let state = birdnet_web::state::AppState::new(db_path.clone()).unwrap();
+            let missing_cert = dir.path().join("missing.pem");
+            let missing_key = dir.path().join("missing.key");
+            let cli = Cli::parse_from([
+                "birdnet-behavior",
+                "--listen",
+                "127.0.0.1:0",
+                "--tls-mode",
+                "manual",
+                "--tls-cert",
+                missing_cert.to_str().unwrap(),
+                "--tls-key",
+                missing_key.to_str().unwrap(),
+            ]);
+            let addr: std::net::SocketAddr = cli.listen.parse().unwrap();
+            let tls_plan =
+                super::super::plan_https(&cli, None, addr, &db_path).expect("plan builds");
+            let err = super::super::prepare_certificate(&tls_plan, &state, addr)
+                .err()
+                .expect("missing manual cert/key must fail");
+            assert!(
+                err.to_string().contains("TLS is enabled"),
+                "unexpected error: {err}"
             );
         }
     }

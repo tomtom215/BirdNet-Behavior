@@ -3,8 +3,8 @@
 # BirdNet-Behavior container entrypoint
 #
 # Responsibilities:
-#   1. Choose the classifier (BirdNET V2.4 by default, the BirdNET+ V3.0 preview
-#      on request; an existing V3.0 volume stays on V3.0) and say which.
+#   1. Choose the classifier (BirdNET+ V3.0.1 by default, BirdNET V2.4 on
+#      request; an existing volume always keeps its current classifier) and say which.
 #   2. Install its files, and its species-occurrence filter's, by asking the
 #      binary: `birdnet-behavior --install-model <id>` for every model (MDL-09).
 #      The binary fetches each file from its origins in order (this project's
@@ -23,10 +23,10 @@
 #   5. Exec the birdnet-behavior binary, forwarding any extra arguments.
 #
 # Environment variables:
-#   BIRDNET_CLASSIFIER          birdnet-v24 (BirdNET V2.4 + range filter v2) or
-#                               birdnet-v3 (BirdNET+ V3.0 preview + geomodel).
-#                               Unset: a new volume gets birdnet-v24; a volume
-#                               that already holds the V3.0 model keeps running
+#   BIRDNET_CLASSIFIER          birdnet-v3 (BirdNET+ V3.0.1 + Geomodel V4.0) or
+#                               birdnet-v24 (BirdNET V2.4 + range filter v2).
+#                               Unset: a new volume gets birdnet-v3; a volume
+#                               that already holds a classifier keeps running
 #                               it, because an upgrade must never switch a
 #                               station's model under its history. This script
 #                               reads it and removes it before starting the
@@ -131,13 +131,11 @@ V3_MODEL_FILE="birdnet-v3.onnx"
 V3_LABELS_FILE="birdnet-v3_labels.csv"
 GEOMODEL_FILE="birdnet-v3-geomodel.onnx"
 GEOMODEL_LABELS_FILE="birdnet-v3-geomodel_labels.txt"
-# The names this script gave the V3.0 files before the binary installed them
-# (their publishers' names). The binary adopts a verified file under one of
-# them in place; the old name is then removed below.
-V3_LEGACY_MODEL_FILE="BirdNET+_V3.0-preview3_Global_11K_FP32.onnx"
-V3_LEGACY_LABELS_FILE="BirdNET+_V3.0-preview3_Global_11K_Labels.csv"
-GEOMODEL_LEGACY_FILE="BirdNET+_Geomodel_V3.0.2_Global_12K_FP32.onnx"
-GEOMODEL_LEGACY_LABELS_FILE="BirdNET+_Geomodel_V3.0.2_Global_12K_Labels.txt"
+# Upstream filenames adopted in place by `--install-model` when already present.
+V3_LEGACY_MODEL_FILE="BirdNET+_V3.0_Global_12K_FP16.onnx"
+V3_LEGACY_LABELS_FILE="BirdNET+_V3.0_Global_12K_Labels.csv"
+GEOMODEL_LEGACY_FILE="BirdNET+_Geomodel_V4.0_Global_17K_FP16.onnx"
+GEOMODEL_LEGACY_LABELS_FILE="BirdNET+_Geomodel_V4.0_Global_17K_Labels.txt"
 
 # A variable pointed at an old V3.0 name this script used to manage now names
 # the file under its new one: the binary adopts the file, and the old name is
@@ -194,7 +192,7 @@ select_classifier() {
     requested="${BIRDNET_CLASSIFIER:-}"
     case "$requested" in
         "" | birdnet-v24 | birdnet-v3) ;;
-        *) die "BIRDNET_CLASSIFIER=${requested} is not a classifier this image knows. Use birdnet-v24 (the default) or birdnet-v3." ;;
+        *) die "BIRDNET_CLASSIFIER=${requested} is not a classifier this image knows. Use birdnet-v3 (the default) or birdnet-v24." ;;
     esac
 
     if [ -n "$requested" ]; then
@@ -214,8 +212,11 @@ select_classifier() {
     elif [ -f "${MODEL_DIR}/${V3_MODEL_FILE}" ] || [ -f "${MODEL_DIR}/${V3_LEGACY_MODEL_FILE}" ]; then
         CLASSIFIER="birdnet-v3"
         how="volume-v3"
-    else
+    elif [ -f "${MODEL_DIR}/${V24_MODEL_FILE}" ]; then
         CLASSIFIER="birdnet-v24"
+        how="volume-v24"
+    else
+        CLASSIFIER="birdnet-v3"
         how="default"
     fi
 
@@ -227,7 +228,7 @@ select_classifier() {
             FILTER_ID="${V24_RANGE_ID}"
             ;;
         "${V3_MODEL_ID}")
-            CLASSIFIER_NAME="BirdNET+ V3.0"
+            CLASSIFIER_NAME="BirdNET+ V3.0.1"
             MODEL_FILE="${V3_MODEL_FILE}"
             LABELS_FILE="${V3_LABELS_FILE}"
             FILTER_ID="${V3_GEOMODEL_ID}"
@@ -236,17 +237,19 @@ select_classifier() {
 
     case "$how" in
         explicit)
-            log "Classifier: ${CLASSIFIER_NAME} (BIRDNET_CLASSIFIER=${CLASSIFIER}). Set it to birdnet-v24 or birdnet-v3 to change it." ;;
+            log "Classifier: ${CLASSIFIER_NAME} (BIRDNET_CLASSIFIER=${CLASSIFIER}). Set it to birdnet-v3 or birdnet-v24 to change it." ;;
         model-v24)
             log "Classifier: BirdNET V2.4 (BIRDNET_MODEL is the V2.4 file). Set BIRDNET_CLASSIFIER to be explicit." ;;
         model-v3)
-            log "Classifier: BirdNET+ V3.0 preview (BIRDNET_MODEL is the V3.0 file). Set BIRDNET_CLASSIFIER to be explicit." ;;
+            log "Classifier: BirdNET+ V3.0.1 (BIRDNET_MODEL is the V3.0 file). Set BIRDNET_CLASSIFIER to be explicit." ;;
         model-own)
-            log "Classifier: your own model (BIRDNET_MODEL=${BIRDNET_MODEL}); labels and the occurrence filter default to the BirdNET+ V3.0 ones, as before. Set BIRDNET_CLASSIFIER=birdnet-v24 to use V2.4's instead." ;;
+            log "Classifier: your own model (BIRDNET_MODEL=${BIRDNET_MODEL}); labels and the occurrence filter default to BirdNET+ V3.0.1 / Geomodel V4.0. Set BIRDNET_CLASSIFIER=birdnet-v24 to use V2.4's instead." ;;
         volume-v3)
-            log "Classifier: BirdNET+ V3.0 preview — this volume already holds its model, so it keeps running it (an upgrade never switches a station's model). New volumes default to BirdNET V2.4; set BIRDNET_CLASSIFIER=birdnet-v24 to move this one, or birdnet-v3 to keep V3.0 and silence this." ;;
+            log "Classifier: BirdNET+ V3.0.1 — this volume already holds its model, so it keeps running it." ;;
+        volume-v24)
+            log "Classifier: BirdNET V2.4 — this volume already holds its model, so it keeps running it (an upgrade never switches a station's model). New volumes default to BirdNET+ V3.0.1; set BIRDNET_CLASSIFIER=birdnet-v3 to move this one, or birdnet-v24 to silence this." ;;
         *)
-            log "Classifier: BirdNET V2.4 (the default; the network BirdNET-Pi and birdnet-go run). Set BIRDNET_CLASSIFIER=birdnet-v3 on a new volume for the BirdNET+ V3.0 preview." ;;
+            log "Classifier: BirdNET+ V3.0.1 + Geomodel V4.0 (the default; Apache-2.0, 12K species). Set BIRDNET_CLASSIFIER=birdnet-v24 on a new volume for BirdNET-Pi V2.4 parity." ;;
     esac
 }
 select_classifier
@@ -423,7 +426,7 @@ setup_occurrence_filter() {
         # edited label file for the geomodel we install) keeps theirs.
         BIRDNET_METADATA_LABELS="${BIRDNET_METADATA_LABELS:-${MODEL_DIR}/${GEOMODEL_LABELS_FILE}}"
         export BIRDNET_METADATA_MODEL BIRDNET_METADATA_LABELS
-        log "Species occurrence filtering: ON (set BIRDNET_SF_THRESH to tune; default 0.03)."
+        log "Species occurrence filtering: ON (BirdNET+ Geomodel V4.0; set BIRDNET_SF_THRESH to tune; default 0.10)."
     fi
 }
 setup_occurrence_filter

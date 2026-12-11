@@ -331,26 +331,27 @@ fn the_catalogue_is_what_this_build_was_verified_against() {
     let v3 = find("birdnet-v3").expect("birdnet-v3");
     assert_eq!(
         v3.model_sha256,
-        "2a0f9efba1a98e3193ad3dfcb8323116a7de88e39545f3619a7ea46e3bb7d743"
+        "ae9c42ae50e39f4d70fb1e5a90549456f8357a183450b60afb88d3f1061f8928"
     );
-    assert_eq!(v3.model_bytes, 541_391_777);
+    assert_eq!(v3.model_bytes, 173_871_766);
     assert_eq!(v3.sample_rate, 32_000);
-    assert_eq!(v3.labels_bytes, 809_172);
+    assert_eq!(v3.labels_bytes, 8_007_144);
+    assert_eq!(v3.licence, Some("Apache-2.0"));
 
     let geo = find("birdnet-v3-geomodel").expect("the geomodel is in the catalogue");
     assert_eq!(
         geo.model_sha256,
-        "b151f680a47de5371f39b3df129aea5946ac6baa039582274f833b42eaf992ea"
+        "ba77c7e49da88e8aa9874edd9e414e10917e250073b1870d989fa50969be5496"
     );
-    assert_eq!(geo.model_bytes, 14_700_313);
+    assert_eq!(geo.model_bytes, 18_997_413);
     assert_eq!(
         geo.labels_sha256,
-        Some("c15818db07e55978d909a9bcd916cd0615b0183f789227d9516059151787c784")
+        Some("d29ac5169565bc26c89ec406bc969937622f0e41500ef9a40b959a1ec5e83615")
     );
-    assert_eq!(geo.labels_bytes, 571_793);
+    assert_eq!(geo.labels_bytes, 851_671);
     assert_eq!(geo.usage, Use::RangeFilter);
     assert_eq!(geo.pairs_with, Some("birdnet-v3"));
-    assert!(geo.licence.is_some_and(|l| l.starts_with("CC BY-SA 4.0")));
+    assert_eq!(geo.licence, Some("Apache-2.0"));
 
     let perch = find("perch-v2").expect("perch-v2");
     assert_eq!(
@@ -403,30 +404,21 @@ fn the_catalogue_is_what_this_build_was_verified_against() {
 #[test]
 fn every_download_has_its_origins_in_order() {
     const RELEASE: &str = "https://github.com/tomtom215/BirdNet-Behavior/releases/download/";
-    const ZENODO: &str = "https://zenodo.org/api/records/18247420/files/";
-    const GEO: &str = "https://github.com/birdnet-team/geomodel/releases/download/v3.0.2/";
+    const ZENODO: &str = "https://zenodo.org/api/records/24362980/files/";
+    const GEO: &str = "https://github.com/birdnet-team/geomodel/releases/download/v4.0/";
     let v3 = find("birdnet-v3").expect("entry");
     assert_eq!(
         model_origins(v3),
-        vec![
-            "https://github.com/tomtom215/BirdNet-Behavior/releases/download/models-v3.0-preview3/BirdNET%2B_V3.0-preview3_Global_11K_FP32.onnx",
-            "https://zenodo.org/api/records/18247420/files/BirdNET+_V3.0-preview3_Global_11K_FP32.onnx/content",
-        ]
+        vec![format!("{ZENODO}BirdNET+_V3.0_Global_12K_FP16.onnx/content").as_str()]
     );
     assert_eq!(
         labels_origins(v3),
-        vec![
-            "https://github.com/tomtom215/BirdNet-Behavior/releases/download/models-v3.0-preview3/BirdNET%2B_V3.0-preview3_Global_11K_Labels.csv",
-            "https://zenodo.org/api/records/18247420/files/BirdNET+_V3.0-preview3_Global_11K_Labels.csv/content",
-        ]
+        vec![format!("{ZENODO}BirdNET+_V3.0_Global_12K_Labels.csv/content").as_str()]
     );
     let geo = find("birdnet-v3-geomodel").expect("entry");
     for origins in [model_origins(geo), labels_origins(geo)] {
-        assert_eq!(origins.len(), 2, "{origins:?}");
-        assert!(origins[0].starts_with(&format!(
-            "{RELEASE}models-v3.0-preview3/BirdNET%2B_Geomodel_V3.0.2_Global_12K_"
-        )));
-        assert!(origins[1].starts_with(&format!("{GEO}BirdNET+_Geomodel_V3.0.2_Global_12K_")));
+        assert_eq!(origins.len(), 1, "{origins:?}");
+        assert!(origins[0].starts_with(&format!("{GEO}BirdNET+_Geomodel_V4.0_Global_17K_")));
     }
     for id in ["birdnet-v24", "birdnet-v24-range-v2"] {
         let e = find(id).expect("entry");
@@ -998,21 +990,21 @@ fn the_geomodel_is_in_the_catalogue_with_the_installers_pins() {
     let geo = find(super::V3_GEOMODEL_ID).expect("no geomodel entry");
     assert_eq!(
         geo.legacy_model_name,
-        Some("BirdNET+_Geomodel_V3.0.2_Global_12K_FP32.onnx")
+        Some("BirdNET+_Geomodel_V4.0_Global_17K_FP16.onnx")
     );
     assert_eq!(
         geo.legacy_labels_name,
-        Some("BirdNET+_Geomodel_V3.0.2_Global_12K_Labels.txt")
+        Some("BirdNET+_Geomodel_V4.0_Global_17K_Labels.txt")
     );
-    assert_eq!(labels_origins(geo).len(), 2);
+    assert_eq!(labels_origins(geo).len(), 1);
     assert!(geo.ships_labels());
     let v3 = find(super::V3_CLASSIFIER_ID).expect("v3");
     assert_eq!(
         v3.legacy_model_name,
-        Some("BirdNET+_V3.0-preview3_Global_11K_FP32.onnx")
+        Some("BirdNET+_V3.0_Global_12K_FP16.onnx")
     );
     assert_eq!(
         v3.legacy_labels_name,
-        Some("BirdNET+_V3.0-preview3_Global_11K_Labels.csv")
+        Some("BirdNET+_V3.0_Global_12K_Labels.csv")
     );
 }

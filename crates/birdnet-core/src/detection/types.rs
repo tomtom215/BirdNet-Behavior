@@ -97,6 +97,21 @@ pub struct ModelAnswer {
     pub window_end_secs: f32,
 }
 
+/// A feature embedding captured alongside a detection.
+///
+/// Carries the identifier of the classifier that produced it so multi-model
+/// stations never tag one classifier's vector with another classifier's
+/// `model_sha256`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CapturedEmbedding {
+    /// Classifier id that emitted [`Self::vector`] (must match
+    /// [`Detection::model_id`] before persisting under that classifier's weight
+    /// hash).
+    pub model_id: Option<String>,
+    /// Raw (pre-normalization) feature embedding vector from the same forward pass.
+    pub vector: Vec<f32>,
+}
+
 /// What one inference pass says about one chunk of audio.
 ///
 /// The detections are the species that cleared the confidence threshold and
@@ -135,6 +150,22 @@ pub struct ChunkPrediction {
     /// `NOISE_THRESHOLD` below the detection threshold could never fire: the
     /// bark it was set to catch had already been cut from the list.
     pub loudest_noise: Option<Detection>,
+    /// Optional L2-raw feature embedding emitted by the classifier in the same
+    /// forward pass (e.g. BirdNET+ V3.0.1's 1,280-dim `embeddings` output).
+    ///
+    /// Populated only when `ModelConfig::capture_embeddings` is `true` AND the
+    /// chunk produced at least one kept detection; `None` otherwise so there is
+    /// zero allocation overhead on discarded chunks or when unused.
+    pub embedding: Option<Vec<f32>>,
+    /// Per-classifier embeddings captured for this chunk (`(model_id, vector)`),
+    /// populated by multi-model inference so each detection receives only the
+    /// embedding emitted by its own winning classifier.
+    pub embeddings_by_model: Vec<(String, Vec<f32>)>,
+    /// Number of non-finite (`NaN` or `±Inf`) raw class scores produced by the
+    /// classifier on this window (`0` when every output was finite). Carried on
+    /// the prediction so batched inference reports per-window non-finite faults
+    /// identically to single-chunk inference.
+    pub non_finite_scores: usize,
 }
 
 impl Detection {

@@ -12,6 +12,7 @@ pub mod charts;
 pub mod dashboard_image;
 pub mod detections;
 pub mod dynamic_thresholds;
+pub mod embeddings;
 pub mod export;
 pub mod feeds;
 pub mod form;
@@ -79,6 +80,7 @@ pub fn public_routes() -> Router<AppState> {
         .nest("/api/v2", analysis_runs::router())
         .nest("/api/v2", species::router())
         .nest("/api/v2", dynamic_thresholds::router())
+        .nest("/api/v2", embeddings::router())
         .nest("/api/v2", weather::router())
         .nest("/api/v2", analytics::router())
         .nest("/api/v2", timeseries::router())

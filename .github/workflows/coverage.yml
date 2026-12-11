@@ -17,36 +17,48 @@ name: Coverage
 on:
   push:
     branches: ["main", "master"]
+    paths:
+      - "src/**"
+      - "crates/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - ".github/workflows/coverage.yml"
   pull_request:
     branches: ["main", "master"]
+    paths:
+      - "src/**"
+      - "crates/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - ".github/workflows/coverage.yml"
   workflow_dispatch:
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  group: "${{ github.workflow }}-${{ (github.event_name == 'push' || github.event_name == 'pull_request') && github.ref || github.event_name }}"
+  cancel-in-progress: ${{ github.event_name == 'push' || github.event_name == 'pull_request' }}
 
 env:
   CARGO_TERM_COLOR: always
   CARGO_INCREMENTAL: 0
   RUST_BACKTRACE: 1
+  BNB_SKIP_DOCS: "1"
+  CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: -C link-arg=-fuse-ld=mold
 
 permissions:
   contents: read
-  pull-requests: write
 
 jobs:
   llvm-cov:
     name: cargo-llvm-cov
     runs-on: ubuntu-24.04
     timeout-minutes: 30  # observed 9m43s
-    env:
-      # At job level, not on the upload step: a step's `if` is evaluated before
-      # that step's own `env` exists, so `if: env.CODECOV_TOKEN != ''` beside a
-      # step-level `env:` was always false and the upload never ran. Without the
-      # secret (a fork's pull request) this is empty and the step is skipped.
-      CODECOV_TOKEN: ${{ secrets.CODECOV_TOKEN }}
+    permissions:
+      contents: read
+      pull-requests: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master, 2026-10-15
@@ -54,23 +66,31 @@ jobs:
           toolchain: stable
           components: llvm-tools-preview
 
+      - name: Install native build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends cmake g++ mold
+
       - name: Cache Cargo
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: ci-coverage
+          workspaces: ". -> target/llvm-cov-target"
+
+      - name: Cache ONNX Runtime prebuilt binaries
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          path: |
-            ~/.cargo/registry/index/
-            ~/.cargo/registry/cache/
-            ~/.cargo/git/db/
-            target/
-          key: ${{ runner.os }}-coverage-${{ hashFiles('**/Cargo.lock') }}
-          restore-keys: ${{ runner.os }}-coverage-
+          path: ~/.cache/ort.pyke.io
+          key: ${{ runner.os }}-${{ runner.arch }}-ort-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-${{ runner.arch }}-ort-
 
-      - name: Install cargo-llvm-cov
+      - name: Install cargo-llvm-cov and cargo-nextest
         uses: taiki-e/install-action@c509219cf42fba86913069efd0ade2458c59337b # v2.90.1
         with:
-          tool: cargo-llvm-cov@0.9.1
+          tool: cargo-llvm-cov@0.9.1,cargo-nextest@0.9.152
 
-      - name: Run coverage (workspace lib + bins; skip integration tests)
+      - name: Run coverage (workspace lib + bins; skip DuckDB & integration tests)
         # `--lib --bins` only — integration tests under `tests/` link a fresh
         # test binary and need libonnxruntime.so to be alongside it. Under
         # llvm-cov, cargo writes binaries into `target/llvm-cov-target/`
@@ -82,48 +102,30 @@ jobs:
         # are `cargo test --workspace --tests` in the main CI workflow and
         # the doctor smoke test — coverage is a measurement, not a gate.
         #
-        # The `--ignore-filename-regex` excludes two crates from the
-        # measured surface, deliberately:
-        #
-        # * `crates/birdnet-behavioral/` — gated entirely behind the
-        #   `analytics` cargo feature, which pulls in `duckdb` (bundled
-        #   libduckdb requires ~7 minutes of C++ compilation on the
-        #   coverage runner). The crate's tests run end-to-end against
-        #   DuckDB, so meaningful coverage requires building with the
-        #   feature, which adds ~10 minutes per PR. Coverage is a
-        #   measurement, not a contract gate; the analytics tests
-        #   already run in the main `ci.yml` job with the feature
-        #   enabled.
-        #
-        # * `crates/birdnet-migrate/` — a one-shot tool operators run
-        #   once to import a BirdNET-Pi database. Its surface is I/O-
-        #   bound and exercised via fixtures rather than unit tests;
-        #   per-line numbers would be misleading. The migration flow is
-        #   covered by the dedicated end-to-end test in `tests/` that
-        #   imports a sample BirdNET-Pi DB. The coverage workflow
-        #   `--lib --bins` mode skips integration tests anyway, so a
-        #   migration "line %" here would be artificially low.
-        #
-        # Both decisions are revisited on each major refactor of those
-        # crates; the right time to bring them under coverage is when
-        # we either drop the `analytics` feature gate or grow per-
-        # function unit tests inside the migration importer.
+        # `--no-default-features --exclude birdnet-behavioral --exclude
+        # birdnet-timeseries` actually avoids compiling and LLVM-instrumenting
+        # bundled libduckdb (~7 min C++ build; previously default = ["analytics"]
+        # and `[dev-dependencies] duckdb` still compiled DuckDB only to ignore it
+        # in the report). Those two DuckDB crates are gated in `ci.yml` on both
+        # x86_64 and native aarch64.
         run: |
-          cargo llvm-cov --workspace --lib --bins --no-fail-fast \
+          cargo llvm-cov nextest --workspace --no-default-features \
+            --exclude birdnet-behavioral --exclude birdnet-timeseries \
+            --lib --bins --no-fail-fast \
             --lcov --output-path lcov.info \
-            --ignore-filename-regex '(crates/birdnet-migrate|crates/birdnet-behavioral|tests/)'
+            --ignore-filename-regex '(crates/birdnet-migrate|crates/birdnet-behavioral|crates/birdnet-timeseries|tests/)'
 
       - name: Generate HTML report
         run: |
           cargo llvm-cov report --html \
-            --ignore-filename-regex '(crates/birdnet-migrate|crates/birdnet-behavioral|tests/)'
+            --ignore-filename-regex '(crates/birdnet-migrate|crates/birdnet-behavioral|crates/birdnet-timeseries|tests/)'
 
       - name: Compute summary
         id: summary
         run: |
           # `report --summary-only` prints a table; capture it for the PR comment.
           summary="$(cargo llvm-cov report --summary-only \
-            --ignore-filename-regex '(crates/birdnet-migrate|crates/birdnet-behavioral|tests/)')"
+            --ignore-filename-regex '(crates/birdnet-migrate|crates/birdnet-behavioral|crates/birdnet-timeseries|tests/)')"
           {
             echo 'summary<<COVERAGE_EOF'
             echo "$summary"
@@ -161,8 +163,14 @@ jobs:
 
             Full HTML report: see the `coverage-html` artifact on this run.
 
+      - name: Check whether Codecov upload is configured
+        id: codecov_check
+        env:
+          HAS_TOKEN: ${{ secrets.CODECOV_TOKEN != '' }}
+        run: echo "enabled=${HAS_TOKEN}" >> "$GITHUB_OUTPUT"
+
       - name: Upload to Codecov (opt-in)
-        if: env.CODECOV_TOKEN != ''
+        if: steps.codecov_check.outputs.enabled == 'true'
         uses: codecov/codecov-action@303a32d7a59b442fa8d48b6a1cc6825c09c847a5 # v7.1.1
         with:
           files: lcov.info

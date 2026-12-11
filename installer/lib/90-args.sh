@@ -28,12 +28,11 @@ Options:
   -v, --version X.Y.Z   Install a specific release (default: latest stable).
                         The VERSION environment variable is still honoured too.
       --classifier ID   Which classifier a NEW install runs (also: BIRDNET_CLASSIFIER):
-                          birdnet-v24  BirdNET V2.4 + its range filter v2 (default).
+                          birdnet-v3   BirdNET+ V3.0.1 Global 12K + Geomodel V4.0 (default).
+                                       Apache-2.0, 12K species, 3.0 s @ 32 kHz. ~193 MB.
+                          birdnet-v24  BirdNET V2.4 + its range filter v2.
                                        The network BirdNET-Pi and birdnet-go run,
-                                       so detections agree with theirs. ~85 MB.
-                          birdnet-v3   BirdNET+ V3.0 preview + the BirdNET geomodel.
-                                       A different network; detections differ from
-                                       BirdNET-Pi's by design. ~555 MB.
+                                       for BirdNET-Pi parity and migrations. ~85 MB.
                         An existing station keeps the classifier its config names:
                         install, update, repair and reinstall never change it.
       --local-model PATH

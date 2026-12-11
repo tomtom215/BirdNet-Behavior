@@ -187,7 +187,11 @@ pub fn start_disk_manager(
                     let in_flight = in_flight.clone();
                     std::sync::Arc::new(move || Some(in_flight.names()))
                 }),
-                ineffective_flag: Some(state.metrics().purge_ineffective_flag()),
+                // Not the recordings manager's `purge_ineffective_flag` (N25-10):
+                // the ephemeral stream directory is usually a RAM disk far below
+                // the threshold and would otherwise overwrite the recordings
+                // manager's latched alert every 60 s.
+                ineffective_flag: None,
                 stream_retention_secs: retention,
                 stream_max_bytes: max_mb.saturating_mul(1024 * 1024),
                 // Raw segments carry no species; oldest-first is right here.

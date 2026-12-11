@@ -98,7 +98,7 @@ msrv_gate() {
     local declared
     declared=$(awk '/^\[workspace\.package\]/{f=1; next} /^\[/{f=0} f && /^rust-version = /{gsub(/[" ]/, "", $3); print $3; exit}' Cargo.toml)
     [ -n "$declared" ] || { echo "preflight: no rust-version in Cargo.toml" >&2; return 1; }
-    rustup toolchain list | grep -q "^$declared" \
+    grep -q "^$declared" < <(rustup toolchain list) \
         || { echo "preflight: install it first: rustup toolchain install $declared --profile minimal" >&2; return 1; }
     RUSTUP_TOOLCHAIN=$declared CARGO_TARGET_DIR="${PREFLIGHT_MSRV_TARGET_DIR:-target/msrv}" \
         cargo check --workspace --all-features --all-targets --locked
@@ -127,9 +127,8 @@ if [ "$run_msrv" = 1 ]; then
     gate "MSRV check (ci.yml: MSRV)" msrv_gate
 fi
 if [ "$run_tests" = 1 ]; then
-    gate "unit tests (ci.yml: Tests)" cargo test --workspace --lib --bins
-    gate "integration tests (ci.yml: Tests)" cargo test --workspace --tests
-    gate "full suite, all features (ci.yml: Tests)" cargo test --workspace --all-features
+    gate "unit tests, all features (ci.yml: Tests)" cargo test --workspace --all-features --lib --bins
+    gate "integration tests, all features (ci.yml: Tests)" cargo test --workspace --all-features --tests
 fi
 
 echo

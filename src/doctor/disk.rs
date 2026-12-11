@@ -24,7 +24,9 @@ pub(super) fn check_disk_space(cli: &Cli, config: Option<&Config>) -> Vec<Check>
     )];
     // The stream directory too, when it is a different filesystem — a full
     // tmpfs stalls capture just as surely — reported under its own name so the
-    // two cannot be mistaken for each other.
+    // two cannot be mistaken for each other. Graded as a transient capture
+    // buffer (installer mounts 256 MiB tmpfs; a 4 GiB Pi 4B /tmp is ~1.9 GiB),
+    // not as permanent multi-GiB clip archive storage.
     let scratch = cli
         .watch_dir
         .clone()
@@ -34,9 +36,7 @@ pub(super) fn check_disk_space(cli: &Cli, config: Option<&Config>) -> Vec<Check>
         && !same_filesystem(&scratch, &data_dir)
         && let Some(bytes) = disk_free_bytes(&scratch)
     {
-        let mut check = grade_free_space(bytes, &scratch);
-        "Disk space (stream directory)".clone_into(&mut check.name);
-        out.push(check);
+        out.push(grade_stream_free_space(bytes, &scratch));
     }
     out
 }
@@ -177,6 +177,57 @@ fn grade_free_space(bytes: u64, dir: &Path) -> Check {
             ),
             "if this persists the purge is not keeping up: lower MAX_FILES_SPECIES, \
              lower DISK_PURGE_THRESHOLD, or move RECS_DIR to larger storage",
+        )
+    }
+}
+
+/// Grade free space on a separate transient stream directory (typically a
+/// RAM-backed `tmpfs` holding in-flight 15 s WAV segments deleted right after
+/// analysis).
+///
+/// The installer's own systemd mount unit sizes `/tmp/birdnet-stream` at
+/// `256 MiB`, and a 4 GiB Raspberry Pi 4B's `/tmp` tmpfs is ~`1.9 GiB`.
+/// Grading that with [`grade_free_space`]'s 5 GiB permanent-storage bar warned
+/// on every Pi 4B and suggested `--max-files-per-species`, which does not
+/// touch the stream directory. A 15 s 48 kHz mono WAV is ~1.4 MiB (stereo
+/// ~2.9 MiB), so 128 MiB holds > 40 queued segments comfortably.
+fn grade_stream_free_space(bytes: u64, dir: &Path) -> Check {
+    const STREAM_NAME: &str = "Disk space (stream directory)";
+    const PASS_MIB: u64 = 128;
+    const LOW_MIB: u64 = 32;
+    let mib = bytes / (1024 * 1024);
+    if mib >= PASS_MIB {
+        let free_label = if mib >= 1024 {
+            let tenths_gib = (mib * 10) / 1024;
+            format!("{}.{} GiB", tenths_gib / 10, tenths_gib % 10)
+        } else {
+            format!("{mib} MiB")
+        };
+        Check::pass(
+            STREAM_NAME,
+            format!(
+                "{free_label} free on {} (transient capture buffer)",
+                dir.display()
+            ),
+        )
+    } else if mib >= LOW_MIB {
+        Check::warn(
+            STREAM_NAME,
+            format!(
+                "only {mib} MiB free on {} (transient capture buffer)",
+                dir.display()
+            ),
+            "analysis may be falling behind capture or the stream tmpfs is undersized; \
+             check service logs or raise the tmpfs size",
+        )
+    } else {
+        Check::warn(
+            STREAM_NAME,
+            format!(
+                "less than {LOW_MIB} MiB ({mib} MiB) free on {} — capture will pause if the stream buffer fills",
+                dir.display()
+            ),
+            "check whether analysis is stalled or raise the stream tmpfs size",
         )
     }
 }
@@ -488,5 +539,39 @@ mod tests {
              {delta} bytes (doctor {doctor}, capture {capture}) — that is too \
              large to be concurrent writes and looks like a second parser"
         );
+    }
+
+    #[test]
+    fn stream_directory_tmpfs_is_graded_as_transient_buffer_not_clip_archive() {
+        let tmp = Path::new("/tmp/birdnet-stream");
+        // Installer's own 256 MiB tmpfs unit and a 4 GiB Pi 4B's 1.9 GiB /tmp must pass.
+        let pi_unit = super::grade_stream_free_space(256 * 1024 * 1024, tmp);
+        assert_eq!(pi_unit.status, super::super::Status::Pass, "{pi_unit:?}");
+        assert_eq!(pi_unit.name, "Disk space (stream directory)");
+        assert!(pi_unit.message.contains("256 MiB"), "{pi_unit:?}");
+
+        let pi4_tmp = super::grade_stream_free_space(1900 * 1024 * 1024, tmp);
+        assert_eq!(pi4_tmp.status, super::super::Status::Pass, "{pi4_tmp:?}");
+        assert!(pi4_tmp.message.contains("1.8 GiB"), "{pi4_tmp:?}");
+
+        // Tight headroom warns with stream-buffer guidance, never --max-files-per-species.
+        let tight = super::grade_stream_free_space(64 * 1024 * 1024, tmp);
+        assert_eq!(tight.status, super::super::Status::Warn, "{tight:?}");
+        assert!(
+            !tight
+                .remediation
+                .as_deref()
+                .unwrap_or("")
+                .contains("max-files-per-species"),
+            "stream buffer remedy must not suggest clip-archive flags: {tight:?}"
+        );
+
+        let nearly_full = super::grade_stream_free_space(16 * 1024 * 1024, tmp);
+        assert_eq!(
+            nearly_full.status,
+            super::super::Status::Warn,
+            "{nearly_full:?}"
+        );
+        assert!(nearly_full.message.contains("16 MiB"), "{nearly_full:?}");
     }
 }

@@ -79,7 +79,7 @@ moved_v3_config() {
         -e "s|${dir}/${FLOW_GEO_LEGACY_LABELS}|${dir}/${FLOW_GEO_LABELS}|" "${FIXTURE}"
 }
 seed_v24_station() { # a fresh V2.4 install by this installer, then the binary
-    flow_run "${SB}" >/dev/null 2>&1
+    flow_run "${SB}" --classifier birdnet-v24 >/dev/null 2>&1
     flow_seed_binary "${SB}"
     : >"${SB}/requests.log"
 }
@@ -114,10 +114,10 @@ no_legacy_left "${SB}" && pass "the old names are gone" || fail "old names left:
     || fail "the binary was asked for: $(asked "${SB}")"
 [ "$(models_matching "${SB}" 'birdnet-v24')" = 0 ] && pass "no V2.4 file appeared in the models directory" \
     || fail "V2.4 files were installed beside a V3.0 station: $(ls "$(flow_models_dir "${SB}")" | tr '\n' ' ')"
-grep -qE 'Classifier: BirdNET\+ V3\.0 preview.*' "${SB}/out.log" && grep -q 'kept from' "${SB}/out.log" \
+grep -qE 'Classifier: BirdNET\+ V3\.0\.1.*' "${SB}/out.log" && grep -q 'kept from' "${SB}/out.log" \
     && pass "the update says the classifier is kept" || fail "the update did not say which classifier it kept"
-grep -qE '^ +Model: +BirdNET\+ V3\.0 preview' "${SB}/out.log" \
-    && pass "the summary names the V3.0 preview" || fail "the summary does not name the V3.0 preview"
+grep -qE '^ +Model: +BirdNET\+ V3\.0\.1' "${SB}/out.log" \
+    && pass "the summary names BirdNET+ V3.0.1" || fail "the summary does not name BirdNET+ V3.0.1"
 # Counterpart: updated again, there is nothing left to move.
 before="$(digest "${SB}")"
 : >"${SB}/requests.log"
@@ -223,7 +223,7 @@ fi
 # ── K7 ──────────────────────────────────────────────────────────────────────
 echo "=== K7. a V2.4 station whose range filter failed gets it on the next run, and nothing else changes ==="
 new_sandbox
-FLOW_FAIL_RANGE=1 flow_run "${SB}" >/dev/null 2>&1
+FLOW_FAIL_RANGE=1 flow_run "${SB}" --classifier birdnet-v24 >/dev/null 2>&1
 flow_seed_binary "${SB}"
 : >"${SB}/requests.log"
 grep -qE '^# METADATA_MODEL_PATH=$' "$(flow_config "${SB}")" && pass "precondition: the first install left the empty placeholder" \
@@ -284,7 +284,7 @@ fi
 # ── K10 ──────────────────────────────────────────────────────────────────────
 echo "=== K10. a range filter the operator commented out stays commented ==="
 new_sandbox
-FLOW_FAIL_RANGE=1 flow_run "${SB}" >/dev/null 2>&1
+FLOW_FAIL_RANGE=1 flow_run "${SB}" --classifier birdnet-v24 >/dev/null 2>&1
 flow_seed_binary "${SB}"
 sed -i "s|^# METADATA_MODEL_PATH=\$|# METADATA_MODEL_PATH=/srv/models/their-own-filter.onnx|" "$(flow_config "${SB}")"
 before="$(digest "${SB}")"

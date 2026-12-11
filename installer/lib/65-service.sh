@@ -166,11 +166,10 @@ WatchdogSec=120
 # Resource ceilings — cap a runaway process without starving the workload.
 # The bundled DuckDB analytics engine is on by default and its queries can be
 # memory-hungry under load. The FP32 model is NOT mmap'd: ONNX Runtime loads
-# its weights into anonymous memory, measured with the 541 MB BirdNET+ V3.0
-# model at ~575 MB idle and ~650 MB while analysing with analytics on, so 1 GiB
-# is headroom, not slack for that classifier. (The default, BirdNET V2.4, is a
-# 54 MB model and has not been measured here; the ceiling stays sized for the
-# larger opt-in.) On a
+# its weights into anonymous memory, measured with BirdNET+ V3.0.1 (the default
+# classifier) at ~575 MB idle and ~650 MB while analysing with analytics on, so
+# 1 GiB is headroom, not slack. (BirdNET V2.4 is a smaller ~54 MB model; the
+# ceiling stays sized for V3.0.1.) On a
 # multi-GB Pi this is the binding limit; on a 512 MB board physical RAM + zram
 # bind first, so raising the cgroup ceiling here is harmless there.
 MemoryHigh=768M
@@ -188,7 +187,7 @@ OOMPolicy=stop
 # (see ExecStartPre= above); listing it here would break namespace setup.
 ProtectSystem=strict
 ProtectHome=read-only
-ReadWritePaths=${DATA_DIR} ${CONFIG_DIR} /run /var/log
+ReadWritePaths=${DATA_DIR} ${CONFIG_DIR}
 PrivateTmp=yes
 ProtectKernelLogs=yes
 ProtectKernelModules=yes

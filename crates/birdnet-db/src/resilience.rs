@@ -372,17 +372,32 @@ pub fn check_integrity(db_path: &Path) -> Result<bool, ResilienceError> {
     if !has_sqlite_header(db_path) {
         return Ok(false);
     }
-    let conn = open_readonly_with_busy_timeout(db_path)?;
-    let result: String = conn.query_row("PRAGMA quick_check", [], |row| row.get(0))?;
-    Ok(result == "ok")
+    let conn = match open_readonly_with_busy_timeout(db_path) {
+        Ok(c) => c,
+        Err(ResilienceError::Sqlite(rusqlite::Error::SqliteFailure(e, _)))
+            if e.code == rusqlite::ErrorCode::NotADatabase =>
+        {
+            return Ok(false);
+        }
+        Err(e) => return Err(e),
+    };
+    match conn.query_row("PRAGMA quick_check", [], |row| row.get::<_, String>(0)) {
+        Ok(result) => Ok(result == "ok"),
+        Err(rusqlite::Error::SqliteFailure(e, _))
+            if e.code == rusqlite::ErrorCode::NotADatabase =>
+        {
+            Ok(false)
+        }
+        Err(e) => Err(e.into()),
+    }
 }
 
-/// The sixteen bytes every SQLite database file begins with.
+/// Minimum byte length of SQLite's database file header.
 ///
 /// <https://www.sqlite.org/fileformat.html#the_database_header>
-const SQLITE_MAGIC: &[u8; 16] = b"SQLite format 3\0";
+const MIN_SQLITE_HEADER_BYTES: u64 = 100;
 
-/// Does this file begin with SQLite's magic string?
+/// Is this file a non-empty regular file at least as large as SQLite's header?
 ///
 /// # Why `check_integrity` cannot just ask SQLite
 ///
@@ -399,21 +414,27 @@ const SQLITE_MAGIC: &[u8; 16] = b"SQLite format 3\0";
 /// relocation produces, and what a filesystem repair leaves when an inode
 /// survives and its extents do not.
 ///
-/// A file that cannot be read at all is also not a database we can vouch for,
-/// so an I/O error here is `false` rather than a panic or a propagated error —
-/// the caller's next move (walk the backups) is the right one either way.
+/// # Why this MUST use `stat(2)` (`std::fs::metadata`) and NEVER `File::open`
+///
+/// On Linux/POSIX, closing *any* file descriptor pointing to the same inode as
+/// an open SQLite WAL connection inside the same process cancels **all** POSIX
+/// `fcntl` advisory locks held by SQLite on that database file across every
+/// connection in the process (SQLite "How To Corrupt An SQLite Database File"
+/// §2.2.1). Previously this function called `std::fs::File::open(db_path)` and
+/// dropped the handle — wiping out the live daemon's `SHARED_FIRST` lock on
+/// `birds.db` at the very first scheduled integrity check (5 minutes after
+/// startup). Any external reader (`--doctor`, `--check-db`, `sqlite3`) then
+/// acquired an exclusive lock, concluded no other process was attached, and
+/// unlinked `birds.db-wal` and `birds.db-shm` out from under the running
+/// station — silently sending subsequent detections to a deleted `-wal` inode
+/// and failing later maintenance connections with `SQLITE_IOERR`.
+///
+/// Checking `metadata().len() >= 100` catches zero-byte truncation and short
+/// non-databases with zero `open`/`close` syscalls; any `>= 100`-byte file
+/// without `"SQLite format 3\0"` is rejected safely via `SQLITE_NOTADB` inside
+/// SQLite's own lock-refcounted VFS when the `PRAGMA` executes.
 fn has_sqlite_header(db_path: &Path) -> bool {
-    use std::io::Read as _;
-
-    let Ok(mut f) = std::fs::File::open(db_path) else {
-        return false;
-    };
-    let mut head = [0_u8; 16];
-    match f.read_exact(&mut head) {
-        Ok(()) => &head == SQLITE_MAGIC,
-        // Shorter than the header — including empty — is not a database.
-        Err(_) => false,
-    }
+    std::fs::metadata(db_path).is_ok_and(|m| m.is_file() && m.len() >= MIN_SQLITE_HEADER_BYTES)
 }
 
 /// Run full integrity check (slower but more thorough).
@@ -440,7 +461,15 @@ pub fn full_integrity_check(db_path: &Path) -> Result<bool, ResilienceError> {
     if !has_sqlite_header(db_path) {
         return Ok(false);
     }
-    let conn = open_readonly_with_busy_timeout(db_path)?;
+    let conn = match open_readonly_with_busy_timeout(db_path) {
+        Ok(c) => c,
+        Err(ResilienceError::Sqlite(rusqlite::Error::SqliteFailure(e, _)))
+            if e.code == rusqlite::ErrorCode::NotADatabase =>
+        {
+            return Ok(false);
+        }
+        Err(e) => return Err(e),
+    };
     // `integrity_check(1)` rather than the unbounded form: every caller of this
     // function wants a boolean and none reads the error list, so stopping at
     // the first fault is the honest shape. It costs the same on a healthy
@@ -448,8 +477,17 @@ pub fn full_integrity_check(db_path: &Path) -> Result<bool, ResilienceError> {
     // against 7 223 ms on 95 MB — and is far cheaper on a corrupt one, which
     // matters now that `check_and_recover` may run this over a whole ring of
     // backups.
-    let result: String = conn.query_row("PRAGMA integrity_check(1)", [], |row| row.get(0))?;
-    Ok(result == "ok")
+    match conn.query_row("PRAGMA integrity_check(1)", [], |row| {
+        row.get::<_, String>(0)
+    }) {
+        Ok(result) => Ok(result == "ok"),
+        Err(rusqlite::Error::SqliteFailure(e, _))
+            if e.code == rusqlite::ErrorCode::NotADatabase =>
+        {
+            Ok(false)
+        }
+        Err(e) => Err(e.into()),
+    }
 }
 
 /// Create a backup of the database using the `SQLite` backup API.
@@ -1262,5 +1300,77 @@ mod tests {
             check_and_recover(tmp.path(), &backup_dir),
             Err(ResilienceError::NoBackup)
         ));
+    }
+
+    #[test]
+    fn integrity_checks_reject_large_non_sqlite_and_zero_filled_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let zeros = dir.path().join("zeros.db");
+        std::fs::write(&zeros, vec![0_u8; 4096]).unwrap();
+        assert!(!check_integrity(&zeros).unwrap());
+        assert!(!full_integrity_check(&zeros).unwrap());
+
+        let garbage = dir.path().join("garbage.db");
+        std::fs::write(&garbage, vec![b'X'; 4096]).unwrap();
+        assert!(!check_integrity(&garbage).unwrap());
+        assert!(!full_integrity_check(&garbage).unwrap());
+    }
+
+    /// Regression for SQLite §2.2.1 POSIX `fcntl` lock cancellation discovered
+    /// live on Raspberry Pi 4B: calling `full_integrity_check`, `check_integrity`,
+    /// or `backup_database` while a live WAL connection is open in the same
+    /// process must NEVER drop SQLite's POSIX `SHARED` lock on `birds.db` (if
+    /// dropped, the next external reader unlinks `-wal` and `-shm` out from
+    /// under the live daemon).
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn integrity_checks_preserve_live_wal_posix_locks() {
+        use std::os::unix::fs::MetadataExt as _;
+
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("birds.db");
+        let backups = dir.path().join("backups");
+        let live = open_or_create(&db).unwrap();
+        live.execute(
+            "INSERT INTO detections \
+             (Date, Time, Sci_Name, Com_Name, Confidence, Lat, Lon, Cutoff, Week, Sens, Overlap, File_Name) \
+             VALUES ('2026-12-10', '11:56:42', 'Cyanistes caeruleus', 'Eurasian Blue Tit', 0.875, 52.52, 13.40, 0.5, 46, 1.0, 0.0, 'tit.wav')",
+            [],
+        )
+        .unwrap();
+
+        let ino = std::fs::metadata(&db).unwrap().ino();
+        let pid = std::process::id();
+        let has_db_posix_lock = || {
+            let locks = std::fs::read_to_string("/proc/locks").unwrap();
+            let pid_tok = format!(" {pid} ");
+            let ino_tok = format!(":{ino} ");
+            locks
+                .lines()
+                .any(|l| l.contains("POSIX") && l.contains(&pid_tok) && l.contains(&ino_tok))
+        };
+
+        assert!(
+            has_db_posix_lock(),
+            "precondition: live WAL connection must hold a POSIX lock on birds.db (ino {ino})"
+        );
+
+        assert!(full_integrity_check(&db).unwrap());
+        assert!(
+            has_db_posix_lock(),
+            "full_integrity_check canceled SQLite's POSIX lock on birds.db!"
+        );
+
+        assert!(check_integrity(&db).unwrap());
+        assert!(
+            has_db_posix_lock(),
+            "check_integrity canceled SQLite's POSIX lock on birds.db!"
+        );
+
+        let _backup = backup_database(&db, &backups).unwrap();
+        assert!(
+            has_db_posix_lock(),
+            "backup_database canceled SQLite's POSIX lock on birds.db!"
+        );
     }
 }

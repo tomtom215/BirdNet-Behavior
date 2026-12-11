@@ -319,6 +319,22 @@ fn all_pages() -> Vec<Entry> {
             &["photo", "image", "gallery"],
         ),
         make(
+            "❖",
+            "Wildlife",
+            "beyond birds",
+            "/species?view=wildlife",
+            &[
+                "wildlife",
+                "amphibian",
+                "frog",
+                "insect",
+                "cicada",
+                "mammal",
+                "bat",
+                "non-bird",
+            ],
+        ),
+        make(
             "⚑",
             "Review",
             "rare-bird queue",

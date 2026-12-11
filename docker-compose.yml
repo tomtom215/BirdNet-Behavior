@@ -79,8 +79,10 @@ services:
       # the container still runs on UTC — and now says so at every start.
       # TZ
 
-      # Data paths inside the container (change only if you remap the volumes)
-      BIRDNET_WATCH_DIR: /data/recordings
+      # Data paths inside the container (change only if you remap the volumes).
+      # Ephemeral 15s capture segments go to RAM-backed /tmp/birdnet-stream so
+      # flash/SD cards do not absorb ~5,760 raw WAV writes per day per source.
+      BIRDNET_WATCH_DIR: /tmp/birdnet-stream
       BIRDNET_ANALYTICS_DB: /data/analytics.db
       BIRDNET_IMAGE_CACHE_DIR: /data/cache
 
@@ -96,15 +98,17 @@ services:
 
       # Detection
       BIRDNET_OVERLAP: ${BIRDNET_OVERLAP:-0.0}
-      BIRDNET_SF_THRESH: ${BIRDNET_SF_THRESH:-0.03}
-      BIRDNET_PRIVACY_THRESHOLD: ${BIRDNET_PRIVACY_THRESHOLD:-0.0}
-      # Not given a default here (an environment variable wins over the build's
-      # default, which is BirdNET-Pi's 10): set it in .env only to pin it.
+      # Not given defaults here: an environment variable wins over both the
+      # model-family defaults (Geomodel V4.0: SF_THRESH=0.10, V3.0.1:
+      # PRIVACY_THRESHOLD=0.25 & PRIVACY_RANK=0; V2.4: 0.03 / 0.0 / 10) and
+      # /admin/settings. Set in .env only to pin them.
+      # BIRDNET_SF_THRESH
+      # BIRDNET_PRIVACY_THRESHOLD
       # BIRDNET_PRIVACY_RANK
-      BIRDNET_LANG: ${BIRDNET_LANG:-en}
       # Not given defaults here: an environment variable wins over
-      # /admin/settings, so a default here made the page's choice of schedule
-      # and segment length do nothing. Set them in .env only to pin them.
+      # /admin/settings, so defaults here silently discarded settings saved in
+      # the browser (and broke MQTT TLS auto-port 8883). Set in .env only to pin.
+      # BIRDNET_LANG
       # BIRDNET_RECORDING_SCHEDULE
       # BIRDNET_SEGMENT_DURATION
 
@@ -112,7 +116,7 @@ services:
       # BIRDNET_BIRDWEATHER_TOKEN
       # BIRDNET_APPRISE_URL
       # BIRDNET_MQTT_HOST
-      BIRDNET_MQTT_PORT: ${BIRDNET_MQTT_PORT:-1883}
+      # BIRDNET_MQTT_PORT
       BIRDNET_MQTT_TOPIC_PREFIX: ${BIRDNET_MQTT_TOPIC_PREFIX:-birdnet}
       # BIRDNET_MQTT_HA_DISCOVERY
       # BIRDNET_HEARTBEAT_URL
@@ -133,6 +137,16 @@ services:
       # Web UI — http://localhost:8502 (or your Pi's IP)
       # Change the left side to use a different host port, e.g. "8080:8502"
       - "${BIRDNET_PORT:-8502}:8502"
+
+    # -------------------------------------------------------------------------
+    # Hardening & ephemeral scratch
+    # -------------------------------------------------------------------------
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    tmpfs:
+      - /tmp:size=128m,mode=1777
 
     # -------------------------------------------------------------------------
     # Volumes

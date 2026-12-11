@@ -45,11 +45,11 @@ FLOW_V3_MODEL="birdnet-v3.onnx"
 FLOW_V3_LABELS="birdnet-v3_labels.csv"
 FLOW_GEO_MODEL="birdnet-v3-geomodel.onnx"
 FLOW_GEO_LABELS="birdnet-v3-geomodel_labels.txt"
-# The names the installer gave the V3.0 files before the binary installed them.
-FLOW_V3_LEGACY_MODEL="BirdNET+_V3.0-preview3_Global_11K_FP32.onnx"
-FLOW_V3_LEGACY_LABELS="BirdNET+_V3.0-preview3_Global_11K_Labels.csv"
-FLOW_GEO_LEGACY_MODEL="BirdNET+_Geomodel_V3.0.2_Global_12K_FP32.onnx"
-FLOW_GEO_LEGACY_LABELS="BirdNET+_Geomodel_V3.0.2_Global_12K_Labels.txt"
+# Upstream filenames adopted in place by the binary.
+FLOW_V3_LEGACY_MODEL="BirdNET+_V3.0_Global_12K_FP16.onnx"
+FLOW_V3_LEGACY_LABELS="BirdNET+_V3.0_Global_12K_Labels.csv"
+FLOW_GEO_LEGACY_MODEL="BirdNET+_Geomodel_V4.0_Global_17K_FP16.onnx"
+FLOW_GEO_LEGACY_LABELS="BirdNET+_Geomodel_V4.0_Global_17K_Labels.txt"
 
 # Fixed bodies. Distinct, so a file in the wrong place is visible by content.
 FLOW_BODY_V24_MODEL="fake BirdNET V2.4 classifier"
@@ -181,12 +181,12 @@ case "${id}" in
     birdnet-v3)
         model="birdnet-v3.onnx"; body="fake BirdNET+ V3.0 classifier"
         labels="birdnet-v3_labels.csv"; lbody="fake BirdNET+ V3.0 labels"
-        legacy="BirdNET+_V3.0-preview3_Global_11K_FP32.onnx"; legacy_labels="BirdNET+_V3.0-preview3_Global_11K_Labels.csv"
+        legacy="BirdNET+_V3.0_Global_12K_FP16.onnx"; legacy_labels="BirdNET+_V3.0_Global_12K_Labels.csv"
         fail="${FLOW_FAIL_V3_MODEL:-0}" ;;
     birdnet-v3-geomodel)
         model="birdnet-v3-geomodel.onnx"; body="fake BirdNET geomodel"
         labels="birdnet-v3-geomodel_labels.txt"; lbody="fake BirdNET geomodel labels"
-        legacy="BirdNET+_Geomodel_V3.0.2_Global_12K_FP32.onnx"; legacy_labels="BirdNET+_Geomodel_V3.0.2_Global_12K_Labels.txt"
+        legacy="BirdNET+_Geomodel_V4.0_Global_17K_FP16.onnx"; legacy_labels="BirdNET+_Geomodel_V4.0_Global_17K_Labels.txt"
         fail="${FLOW_FAIL_GEO:-0}" ;;
     *)
         echo "Install failed: no model called ${id}" >&2

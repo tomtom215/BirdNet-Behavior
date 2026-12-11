@@ -31,6 +31,10 @@ pub struct TumblingSpec {
     pub granularity: Granularity,
     /// ISO-8601 date string for the start of the range (inclusive).
     pub from_date: Option<String>,
+    /// Trailing lookback window in days (`CURRENT_DATE - INTERVAL {n} DAYS`),
+    /// kept separate from [`Self::from_date`] so SQL expressions are never
+    /// wrapped in single quotes as date literals.
+    pub trailing_days: Option<u32>,
     /// ISO-8601 date string for the end of the range (inclusive).
     pub to_date: Option<String>,
     /// Filter to a single species common name, or `None` for all.
@@ -44,6 +48,7 @@ impl Default for TumblingSpec {
         Self {
             granularity: Granularity::Hour,
             from_date: None,
+            trailing_days: None,
             to_date: None,
             species: None,
             limit: 500,
@@ -53,10 +58,11 @@ impl Default for TumblingSpec {
 
 impl TumblingSpec {
     /// Convenience constructor for the last N days at a given granularity.
-    pub fn last_n_days(n: u32, granularity: Granularity) -> Self {
+    pub const fn last_n_days(n: u32, granularity: Granularity) -> Self {
         Self {
             granularity,
-            from_date: Some(format!("CURRENT_DATE - INTERVAL {n} DAYS")),
+            from_date: None,
+            trailing_days: Some(n),
             to_date: None,
             species: None,
             limit: 500,
@@ -79,6 +85,11 @@ impl WindowSpec for TumblingSpec {
         };
 
         let mut where_clauses = Vec::new();
+        if let Some(days) = self.trailing_days {
+            where_clauses.push(format!(
+                "detection_date >= CURRENT_DATE - INTERVAL {days} DAYS"
+            ));
+        }
         // Quoted, as the fields' docs promise ISO-8601 dates. They were
         // spliced in raw, so `2026-01-01` reached DuckDB as the integer
         // `2026 - 1 - 1` and the query failed to bind ("Cannot compare values

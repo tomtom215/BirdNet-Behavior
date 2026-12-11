@@ -30,7 +30,9 @@ use axum::{Router, routing::get};
 use super::station::station_head;
 use crate::auth_middleware::RequestUser;
 use crate::routes::admin::settings::extra::Group;
-use crate::routes::admin::settings::render::{SETTINGS_FORM_CSS, Section, render_section_form};
+use crate::routes::admin::settings::render::{
+    SETTINGS_FORM_CSS, Section, render_section_form_with,
+};
 use crate::routes::pages::render_page_for_request;
 use crate::state::AppState;
 
@@ -124,10 +126,11 @@ fn build_capture(
     allow: Option<&str>,
 ) -> String {
     let settings = crate::routes::admin::settings::handler::load_settings_for(state, Some(user));
+    let defaults = state.classifier_setup().model_defaults();
     let section_form = |sections: &[Section]| {
         settings.as_ref().map_or_else(
             |e| crate::routes::admin::settings::handler::unreadable_notice(e),
-            |s| render_section_form(s, sections, state.names()),
+            |s| render_section_form_with(s, sections, state.names(), defaults),
         )
     };
     format!(
@@ -180,10 +183,11 @@ async fn alerts_page(
 
 fn build_alerts(state: &AppState, user: &crate::auth_middleware::RequestUser) -> String {
     let settings = crate::routes::admin::settings::handler::load_settings_for(state, Some(user));
+    let defaults = state.classifier_setup().model_defaults();
     let section_form = |sections: &[Section]| {
         settings.as_ref().map_or_else(
             |e| crate::routes::admin::settings::handler::unreadable_notice(e),
-            |s| render_section_form(s, sections, state.names()),
+            |s| render_section_form_with(s, sections, state.names(), defaults),
         )
     };
     format!(
@@ -232,9 +236,17 @@ async fn data_page(
 
 fn build_data(state: &AppState, user: &crate::auth_middleware::RequestUser) -> String {
     let settings = crate::routes::admin::settings::handler::load_settings_for(state, Some(user));
+    let defaults = state.classifier_setup().model_defaults();
     let schedule = settings.as_ref().map_or_else(
         |e| crate::routes::admin::settings::handler::unreadable_notice(e),
-        |s| render_section_form(s, &[Section::Extra(Group::Backups)], state.names()),
+        |s| {
+            render_section_form_with(
+                s,
+                &[Section::Extra(Group::Backups)],
+                state.names(),
+                defaults,
+            )
+        },
     );
     format!(
         r#"{tabs}
@@ -280,10 +292,11 @@ async fn settings_page(
 
 fn build_settings(state: &AppState, user: &crate::auth_middleware::RequestUser) -> String {
     let settings = crate::routes::admin::settings::handler::load_settings_for(state, Some(user));
+    let defaults = state.classifier_setup().model_defaults();
     let section_form = |sections: &[Section]| {
         settings.as_ref().map_or_else(
             |e| crate::routes::admin::settings::handler::unreadable_notice(e),
-            |s| render_section_form(s, sections, state.names()),
+            |s| render_section_form_with(s, sections, state.names(), defaults),
         )
     };
     format!(

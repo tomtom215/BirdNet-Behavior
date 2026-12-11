@@ -47,10 +47,10 @@ V3_MODEL="birdnet-v3.onnx"
 V3_LABELS="birdnet-v3_labels.csv"
 GEO_MODEL="birdnet-v3-geomodel.onnx"
 GEO_LABELS="birdnet-v3-geomodel_labels.txt"
-OLD_V3_MODEL="BirdNET+_V3.0-preview3_Global_11K_FP32.onnx"
-OLD_V3_LABELS="BirdNET+_V3.0-preview3_Global_11K_Labels.csv"
-OLD_GEO_MODEL="BirdNET+_Geomodel_V3.0.2_Global_12K_FP32.onnx"
-OLD_GEO_LABELS="BirdNET+_Geomodel_V3.0.2_Global_12K_Labels.txt"
+OLD_V3_MODEL="BirdNET+_V3.0_Global_12K_FP16.onnx"
+OLD_V3_LABELS="BirdNET+_V3.0_Global_12K_Labels.csv"
+OLD_GEO_MODEL="BirdNET+_Geomodel_V4.0_Global_17K_FP16.onnx"
+OLD_GEO_LABELS="BirdNET+_Geomodel_V4.0_Global_17K_Labels.txt"
 
 STUB="${WORK}/binary-stub"
 cat >"${STUB}" <<'SH'
@@ -85,9 +85,9 @@ case "${id}" in
     birdnet-v24) model=birdnet-v24.onnx; labels=birdnet-v24_labels.txt; old=""; old_labels="" ;;
     birdnet-v24-range-v2) model=birdnet-v24-range-v2.onnx; labels=""; old=""; old_labels="" ;;
     birdnet-v3) model=birdnet-v3.onnx; labels=birdnet-v3_labels.csv
-        old="BirdNET+_V3.0-preview3_Global_11K_FP32.onnx"; old_labels="BirdNET+_V3.0-preview3_Global_11K_Labels.csv" ;;
+        old="BirdNET+_V3.0_Global_12K_FP16.onnx"; old_labels="BirdNET+_V3.0_Global_12K_Labels.csv" ;;
     birdnet-v3-geomodel) model=birdnet-v3-geomodel.onnx; labels=birdnet-v3-geomodel_labels.txt
-        old="BirdNET+_Geomodel_V3.0.2_Global_12K_FP32.onnx"; old_labels="BirdNET+_Geomodel_V3.0.2_Global_12K_Labels.txt" ;;
+        old="BirdNET+_Geomodel_V4.0_Global_17K_FP16.onnx"; old_labels="BirdNET+_Geomodel_V4.0_Global_17K_Labels.txt" ;;
     *) echo "Install failed: no model called ${id}" >&2; exit 1 ;;
 esac
 # The "pinned" body of every file is "pinned <name>".
@@ -170,50 +170,60 @@ echo "=== 1. a new volume runs BirdNET V2.4 and its range filter, both installed
 vol="${WORK}/new"
 run_entrypoint "${vol}"; rc=$?
 [ "${rc}" -eq 0 ] && started && pass "the entrypoint ran on to the daemon" || { fail "exit ${rc}"; sed 's/^/        /' "${WORK}/e2e.out"; }
-[ "$(asked)" = "birdnet-v24 birdnet-v24-range-v2 " ] && grep -qx "STUB-INSTALL: birdnet-v24 (dir=${vol})" "${WORK}/stub.log" \
-    && pass "the binary was asked for birdnet-v24 and birdnet-v24-range-v2, into the model directory" \
+[ "$(asked)" = "birdnet-v3 birdnet-v3-geomodel " ] && grep -qx "STUB-INSTALL: birdnet-v3 (dir=${vol})" "${WORK}/stub.log" \
+    && pass "the binary was asked for birdnet-v3 and birdnet-v3-geomodel, into the model directory" \
     || fail "binary calls: $(asked)"
-[ "$(denv BIRDNET_MODEL)" = "${vol}/${V24_MODEL}" ] && [ "$(denv BIRDNET_LABELS)" = "${vol}/${V24_LABELS}" ] \
-    && [ "$(denv BIRDNET_METADATA_MODEL)" = "${vol}/${V24_RANGE}" ] && [ -z "$(denv BIRDNET_METADATA_LABELS)" ] \
-    && pass "the daemon starts with the V2.4 model, labels and range filter, and no filter labels" \
+[ "$(denv BIRDNET_MODEL)" = "${vol}/${V3_MODEL}" ] && [ "$(denv BIRDNET_LABELS)" = "${vol}/${V3_LABELS}" ] \
+    && [ "$(denv BIRDNET_METADATA_MODEL)" = "${vol}/${GEO_MODEL}" ] && [ "$(denv BIRDNET_METADATA_LABELS)" = "${vol}/${GEO_LABELS}" ] \
+    && pass "the daemon starts with BirdNET+ V3.0.1, its labels, and Geomodel V4.0 + labels" \
     || fail "daemon env: model '$(denv BIRDNET_MODEL)' filter '$(denv BIRDNET_METADATA_MODEL)'"
-[ "$(classifier_lines)" = 1 ] && grep -q 'Classifier: BirdNET V2.4' "${WORK}/e2e.out" \
-    && grep 'Classifier:' "${WORK}/e2e.out" | grep -q 'BIRDNET_CLASSIFIER=birdnet-v3' \
-    && pass "one Classifier line, V2.4, saying how to choose the other" || fail "Classifier lines: $(grep 'Classifier:' "${WORK}/e2e.out")"
+[ "$(classifier_lines)" = 1 ] && grep -q 'Classifier: BirdNET+ V3.0.1' "${WORK}/e2e.out" \
+    && grep -q 'BIRDNET_CLASSIFIER=birdnet-v24' < <(grep 'Classifier:' "${WORK}/e2e.out") \
+    && pass "one Classifier line, V3.0.1, saying how to choose V2.4" || fail "Classifier lines: $(grep 'Classifier:' "${WORK}/e2e.out")"
 grep -q 'DAEMON-ARGS: --some-arg' "${WORK}/e2e.out" && pass "extra arguments are forwarded" || fail "arguments were not forwarded"
 no_downloads_of_its_own "new volume"
 assert_unmixed "new volume"
 
 echo "=== 1b. the next start re-checks the files through the binary and downloads nothing ==="
 run_entrypoint "${vol}"; rc=$?
-if [ "${rc}" -eq 0 ] && [ "$(asked)" = "birdnet-v24 birdnet-v24-range-v2 " ] && [ "$(wrote)" = 0 ] \
-    && [ "$(denv BIRDNET_METADATA_MODEL)" = "${vol}/${V24_RANGE}" ]; then
+if [ "${rc}" -eq 0 ] && [ "$(asked)" = "birdnet-v3 birdnet-v3-geomodel " ] && [ "$(wrote)" = 0 ] \
+    && [ "$(denv BIRDNET_METADATA_MODEL)" = "${vol}/${GEO_MODEL}" ]; then
     pass "every start hands the files to the binary's check (a cached file is not trusted for being there), nothing is fetched, and the filter is on"
 else
     fail "second start: exit ${rc}; calls: $(tr '\n' ';' <"${WORK}/stub.log")"
 fi
 echo "=== 1c. counterpart: a missing or damaged file IS fetched, and only that one ==="
 vol="${WORK}/missing-model"
-seed "${vol}" "${V24_LABELS}" "${V24_RANGE}"
+seed "${vol}" "${V3_LABELS}" "${GEO_MODEL}" "${GEO_LABELS}"
 run_entrypoint "${vol}"
-[ "$(wrote)" = 1 ] && grep -qx "STUB-WROTE: ${V24_MODEL}" "${WORK}/stub.log" \
+[ "$(wrote)" = 1 ] && grep -qx "STUB-WROTE: ${V3_MODEL}" "${WORK}/stub.log" \
     && pass "a volume without the model gets the model, and keeps the rest" || fail "calls: $(tr '\n' ';' <"${WORK}/stub.log")"
 vol="${WORK}/damaged-model"
-seed "${vol}" "${V24_LABELS}" "${V24_RANGE}"
-echo "truncated" >"${vol}/${V24_MODEL}"
+seed "${vol}" "${V3_LABELS}" "${GEO_MODEL}" "${GEO_LABELS}"
+echo "truncated" >"${vol}/${V3_MODEL}"
 run_entrypoint "${vol}"
-grep -qx "STUB-WROTE: ${V24_MODEL}" "${WORK}/stub.log" && pass "a model with the wrong bytes is replaced" \
+grep -qx "STUB-WROTE: ${V3_MODEL}" "${WORK}/stub.log" && pass "a model with the wrong bytes is replaced" \
     || fail "a damaged model was trusted: $(tr '\n' ';' <"${WORK}/stub.log")"
 
-echo "=== 1d. a range filter put on the volume since the last start is switched on by this one ==="
+echo "=== 1d. a geomodel put on the volume since the last start is switched on by this one ==="
 vol="${WORK}/filter-later"
-seed "${vol}" "${V24_MODEL}" "${V24_LABELS}"
-run_entrypoint "${vol}" STUB_FAIL=birdnet-v24-range-v2
+seed "${vol}" "${V3_MODEL}" "${V3_LABELS}"
+run_entrypoint "${vol}" STUB_FAIL=birdnet-v3-geomodel
 [ -z "$(denv BIRDNET_METADATA_MODEL)" ] && pass "precondition: without the file, no filter" || fail "precondition: a filter was claimed"
-seed "${vol}" "${V24_RANGE}"
-run_entrypoint "${vol}" STUB_FAIL=birdnet-v24-range-v2
-[ "$(denv BIRDNET_METADATA_MODEL)" = "${vol}/${V24_RANGE}" ] && pass "with it verified on the volume, the daemon is pointed at it" \
+seed "${vol}" "${GEO_MODEL}" "${GEO_LABELS}"
+run_entrypoint "${vol}" STUB_FAIL=birdnet-v3-geomodel
+[ "$(denv BIRDNET_METADATA_MODEL)" = "${vol}/${GEO_MODEL}" ] && pass "with it verified on the volume, the daemon is pointed at it" \
     || fail "the filter on the volume was not exported: '$(denv BIRDNET_METADATA_MODEL)'"
+
+echo "=== 1e. an existing V2.4 volume keeps running V2.4 on image upgrade ==="
+vol="${WORK}/existing-v24"
+seed "${vol}" "${V24_MODEL}" "${V24_LABELS}" "${V24_RANGE}"
+run_entrypoint "${vol}"; rc=$?
+[ "${rc}" -eq 0 ] && [ "$(denv BIRDNET_MODEL)" = "${vol}/${V24_MODEL}" ] \
+    && [ "$(denv BIRDNET_METADATA_MODEL)" = "${vol}/${V24_RANGE}" ] && [ "$(wrote)" = 0 ] \
+    && grep -q 'keeps running it' < <(grep 'Classifier:' "${WORK}/e2e.out") \
+    && pass "an existing V2.4 volume keeps V2.4 untouched on upgrade" \
+    || fail "existing V2.4 volume: model '$(denv BIRDNET_MODEL)' calls '$(asked)'"
 
 echo "=== 2. a volume an earlier image left with the V3.0 files keeps running V3.0, and keeps the files ==="
 vol="${WORK}/old-v3"
@@ -232,9 +242,8 @@ run_entrypoint "${vol}"; rc=$?
 left=""
 for f in "${vol}"/BirdNET+_*; do [ -e "${f}" ] && left="${left} ${f##*/}"; done
 if [ -n "${left}" ]; then fail "old names left:${left}"; else pass "the old names are gone"; fi
-if [ "$(classifier_lines)" = 1 ] && grep 'Classifier:' "${WORK}/e2e.out" | grep -q 'keeps running it' \
-    && grep 'Classifier:' "${WORK}/e2e.out" | grep -q 'BIRDNET_CLASSIFIER=birdnet-v24'; then
-    pass "exactly one log line says it kept V3.0 and how to move to V2.4"
+if [ "$(classifier_lines)" = 1 ] && grep -q 'keeps running it' < <(grep 'Classifier:' "${WORK}/e2e.out"); then
+    pass "exactly one log line says it kept V3.0"
 else
     fail "the notice: $(grep 'Classifier:' "${WORK}/e2e.out")"
 fi
@@ -256,7 +265,7 @@ run_entrypoint "${vol}" BIRDNET_CLASSIFIER=birdnet-v3
 [ "$(denv BIRDNET_MODEL)" = "${vol}/${V3_MODEL}" ] && [ "$(denv BIRDNET_METADATA_MODEL)" = "${vol}/${GEO_MODEL}" ] \
     && [ "$(asked)" = "birdnet-v3 birdnet-v3-geomodel " ] \
     && pass "the binary installed the V3.0 model and the geomodel" || fail "model '$(denv BIRDNET_MODEL)' calls '$(asked)'"
-grep 'Classifier:' "${WORK}/e2e.out" | grep -q 'BIRDNET_CLASSIFIER=birdnet-v3' && pass "the log credits BIRDNET_CLASSIFIER" || fail "the log does not credit BIRDNET_CLASSIFIER"
+grep -q 'BIRDNET_CLASSIFIER=birdnet-v3' < <(grep 'Classifier:' "${WORK}/e2e.out") && pass "the log credits BIRDNET_CLASSIFIER" || fail "the log does not credit BIRDNET_CLASSIFIER"
 no_downloads_of_its_own "explicit V3.0"
 assert_unmixed "explicit V3.0"
 
@@ -278,7 +287,7 @@ else
 fi
 vol="${WORK}/blank"
 run_entrypoint "${vol}" BIRDNET_CLASSIFIER=; rc=$?
-[ "${rc}" -eq 0 ] && [ "$(denv BIRDNET_MODEL)" = "${vol}/${V24_MODEL}" ] \
+[ "${rc}" -eq 0 ] && [ "$(denv BIRDNET_MODEL)" = "${vol}/${V3_MODEL}" ] \
     && pass "a blank BIRDNET_CLASSIFIER (what Compose's \${VAR:-} makes of an unset one) means unset" || fail "exit ${rc}; model '$(denv BIRDNET_MODEL)'"
 vol="${WORK}/unset"
 run_entrypoint "${vol}" BIRDNET_CLASSIFIER=birdnet-v24; rc=$?
@@ -299,36 +308,36 @@ else
 fi
 vol="${WORK}/own-v24"
 run_entrypoint "${vol}" BIRDNET_MODEL="${vol}/${V24_MODEL}"
-grep 'Classifier:' "${WORK}/e2e.out" | grep -q 'BIRDNET_MODEL is the V2.4 file' \
+grep -q 'BIRDNET_MODEL is the V2.4 file' < <(grep 'Classifier:' "${WORK}/e2e.out") \
     && pass "BIRDNET_MODEL naming the V2.4 file is V2.4" || fail "selected: $(grep 'Classifier:' "${WORK}/e2e.out")"
 
 echo "=== 7. an operator-set BIRDNET_METADATA_MODEL is theirs ==="
 vol="${WORK}/own-filter"
 run_entrypoint "${vol}" BIRDNET_METADATA_MODEL=/data/mine/filter.onnx
-[ "$(denv BIRDNET_METADATA_MODEL)" = "/data/mine/filter.onnx" ] && [ "$(asked)" = "birdnet-v24 " ] \
-    && pass "the range filter was not installed over it" || fail "filter '$(denv BIRDNET_METADATA_MODEL)', calls '$(asked)'"
+[ "$(denv BIRDNET_METADATA_MODEL)" = "/data/mine/filter.onnx" ] && [ "$(asked)" = "birdnet-v3 " ] \
+    && pass "the geomodel was not installed over it" || fail "filter '$(denv BIRDNET_METADATA_MODEL)', calls '$(asked)'"
 
-echo "=== 8. BIRDNET_METADATA_LABELS beside the range filter is flagged, not silently paired ==="
+echo "=== 8. BIRDNET_METADATA_LABELS beside the V2.4 range filter is flagged, not silently paired ==="
 vol="${WORK}/labels-beside-range"
-run_entrypoint "${vol}" BIRDNET_METADATA_LABELS=/data/mine/geo-labels.txt
+run_entrypoint "${vol}" BIRDNET_CLASSIFIER=birdnet-v24 BIRDNET_METADATA_LABELS=/data/mine/geo-labels.txt
 grep -q 'WARNING: BIRDNET_METADATA_LABELS is set, but the V2.4 range filter' "${WORK}/e2e.out" \
     && pass "a warning says the V2.4 range filter needs no labels file" || fail "no warning for a label file set beside the V2.4 range filter"
 
 echo "=== 9. BIRDNET_SKIP_MODEL_DOWNLOAD=1 installs nothing and still says which classifier ==="
 vol="${WORK}/skip"
 run_entrypoint "${vol}" BIRDNET_SKIP_MODEL_DOWNLOAD=1
-[ ! -s "${WORK}/stub.log" ] && [ "$(denv BIRDNET_MODEL)" = "${vol}/${V24_MODEL}" ] && [ -z "$(denv BIRDNET_METADATA_MODEL)" ] && [ "$(classifier_lines)" = 1 ] \
-    && pass "no install, the V2.4 paths are set, no filter is claimed, one Classifier line" \
+[ ! -s "${WORK}/stub.log" ] && [ "$(denv BIRDNET_MODEL)" = "${vol}/${V3_MODEL}" ] && [ -z "$(denv BIRDNET_METADATA_MODEL)" ] && [ "$(classifier_lines)" = 1 ] \
+    && pass "no install, the V3.0.1 paths are set, no filter is claimed, one Classifier line" \
     || fail "skip handling: calls '$(asked)' model '$(denv BIRDNET_MODEL)' filter '$(denv BIRDNET_METADATA_MODEL)'"
 vol="${WORK}/skip-old-v3"
 seed "${vol}" "${OLD_V3_MODEL}:${V3_MODEL}"
 run_entrypoint "${vol}" BIRDNET_SKIP_MODEL_DOWNLOAD=1
-grep 'Classifier:' "${WORK}/e2e.out" | grep -q 'keeps running it' && [ ! -s "${WORK}/stub.log" ] \
+grep -q 'keeps running it' < <(grep 'Classifier:' "${WORK}/e2e.out") && [ ! -s "${WORK}/stub.log" ] \
     && pass "a volume holding the old V3.0 model is still recognised as V3.0" || fail "$(grep 'Classifier:' "${WORK}/e2e.out")"
 
 echo "=== 10. the filter failing leaves a working container without it ==="
 vol="${WORK}/range-fails"
-run_entrypoint "${vol}" STUB_FAIL=birdnet-v24-range-v2; rc=$?
+run_entrypoint "${vol}" BIRDNET_CLASSIFIER=birdnet-v24 STUB_FAIL=birdnet-v24-range-v2; rc=$?
 [ "${rc}" -eq 0 ] && started && [ -z "$(denv BIRDNET_METADATA_MODEL)" ] && [ "$(denv BIRDNET_MODEL)" = "${vol}/${V24_MODEL}" ] \
     && grep -q 'species occurrence filtering is OFF' "${WORK}/e2e.out" \
     && pass "the classifier is configured, no filter is claimed, and the log says filtering is off" \
@@ -354,16 +363,16 @@ for id in birdnet-v24 birdnet-v3; do
 done
 vol="${WORK}/default-waits"
 run_entrypoint "${vol}"
-grep -qx 'STUB-WAITS: birdnet-v24 <unset>' "${WORK}/stub.log" \
+grep -qx 'STUB-WAITS: birdnet-v3 <unset>' "${WORK}/stub.log" \
     && pass "unset, the schedule is the binary's own default (30 90)" || fail "$(grep WAITS "${WORK}/stub.log")"
 ! grep -q 'NOT DETECTING' "${WORK}/e2e.out" && pass "counterpart: an install that works gives no warning" || fail "a working install warned"
 
 echo "=== 12. a local model file is handed to the binary's own check ==="
 vol="${WORK}/local"
-echo "pinned ${V24_MODEL}" >"${WORK}/local.onnx"
+echo "pinned ${V3_MODEL}" >"${WORK}/local.onnx"
 run_entrypoint "${vol}" BIRDNET_LOCAL_MODEL="${WORK}/local.onnx"; rc=$?
-if [ "${rc}" -eq 0 ] && grep -qx "STUB-INSTALL: birdnet-v24 (dir=${vol}) from=${WORK}/local.onnx" "${WORK}/stub.log" \
-    && [ -s "${vol}/${V24_MODEL}" ] && [ -z "$(denv BIRDNET_LOCAL_MODEL)" ] && ! grep -q 'STUB-SAW-BIRDNET_LOCAL_MODEL' "${WORK}/stub.log"; then
+if [ "${rc}" -eq 0 ] && grep -qx "STUB-INSTALL: birdnet-v3 (dir=${vol}) from=${WORK}/local.onnx" "${WORK}/stub.log" \
+    && [ -s "${vol}/${V3_MODEL}" ] && [ -z "$(denv BIRDNET_LOCAL_MODEL)" ] && ! grep -q 'STUB-SAW-BIRDNET_LOCAL_MODEL' "${WORK}/stub.log"; then
     pass "BIRDNET_LOCAL_MODEL is installed through --from-file, and passed to neither the binary's environment nor the daemon"
 else
     fail "BIRDNET_LOCAL_MODEL: exit ${rc}; calls: $(tr '\n' ';' <"${WORK}/stub.log")"
@@ -371,7 +380,7 @@ fi
 vol="${WORK}/local-wrong"
 echo "something else" >"${WORK}/wrong.onnx"
 run_entrypoint "${vol}" BIRDNET_LOCAL_MODEL="${WORK}/wrong.onnx"; rc=$?
-[ "${rc}" -eq 0 ] && [ ! -e "${vol}/${V24_MODEL}" ] && grep -q 'was refused' "${WORK}/e2e.out" && started \
+[ "${rc}" -eq 0 ] && [ ! -e "${vol}/${V3_MODEL}" ] && grep -q 'was refused' "${WORK}/e2e.out" && started \
     && pass "a local file that does not match is refused, nothing is installed, and the container still starts" \
     || fail "a wrong BIRDNET_LOCAL_MODEL: exit ${rc}"
 

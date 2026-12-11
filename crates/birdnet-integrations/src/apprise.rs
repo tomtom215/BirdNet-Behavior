@@ -375,7 +375,8 @@ impl Client {
             return Err(AppriseError::NoUrl);
         }
 
-        let http = reqwest::Client::builder()
+        let http = crate::egress_guard::guarded_client_builder()
+            .redirect(crate::egress_guard::same_origin_redirects())
             .timeout(DEFAULT_TIMEOUT)
             .build()
             .map_err(|e| AppriseError::Http(crate::http_error_text(e)))?;
@@ -406,7 +407,8 @@ impl Client {
         config_file: PathBuf,
         notify_config: NotifyConfig,
     ) -> Result<Self, AppriseError> {
-        let http = reqwest::Client::builder()
+        let http = crate::egress_guard::guarded_client_builder()
+            .redirect(crate::egress_guard::same_origin_redirects())
             .timeout(DEFAULT_TIMEOUT)
             .build()
             .map_err(|e| AppriseError::Http(crate::http_error_text(e)))?;

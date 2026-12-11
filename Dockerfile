@@ -114,6 +114,8 @@ ARG BUILD_FEATURES="analytics"
 # full fat-LTO profile for maximum runtime performance.
 ENV CARGO_PROFILE_RELEASE_LTO=off \
     CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16 \
+    CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS="-C link-arg=-fuse-ld=mold" \
+    CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUSTFLAGS="-C link-arg=-fuse-ld=mold" \
     CARGO_TERM_COLOR=never \
     CARGO_INCREMENTAL=0 \
     RUST_BACKTRACE=1
@@ -129,6 +131,7 @@ RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
         g++ \
         imagemagick \
         libasound2-dev \
+        mold \
         pkg-config \
         pngquant
 
@@ -137,7 +140,9 @@ RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
 # dependency is pre-compiled; the final `cargo build --bin` below will
 # reuse the warm artefacts without rebuilding anything.
 COPY --from=planner /build/recipe.json recipe.json
-RUN set -eu; \
+RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
+    --mount=type=cache,target=/root/.cache/ort.pyke.io,sharing=locked \
+    set -eu; \
     if [ -n "${BUILD_FEATURES}" ]; then \
         cargo chef cook --release --recipe-path recipe.json \
             --features "${BUILD_FEATURES}"; \
@@ -199,7 +204,9 @@ ARG BEHAVIORAL_EXTENSION_OPTIONAL=""
 # graded), so a lock that disagrees with a manifest fails the build instead of
 # being rewritten. `cargo chef cook` above is not, because it builds a skeleton
 # whose manifests are not the real ones.
-RUN set -eu; \
+RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
+    --mount=type=cache,target=/root/.cache/ort.pyke.io,sharing=locked \
+    set -eu; \
     ext_target="${BEHAVIORAL_EXTENSION_TARGET}"; \
     if [ -z "$ext_target" ]; then \
         arch="${TARGETARCH:-}"; \
@@ -315,8 +322,7 @@ ARG BUILD_FEATURES="analytics"
 # the image doesn't carry, so /help/* would 404.
 ENV BIRDNET_LISTEN=0.0.0.0:8502 \
     BIRDNET_MODEL_DIR=/data/model \
-    BNB_HELP_DIR=/usr/local/share/birdnet-behavior/help \
-    RUST_BACKTRACE=1
+    BNB_HELP_DIR=/usr/local/share/birdnet-behavior/help
 
 # Install runtime packages and create a non-root user in a single layer so
 # the image stays small and layer metadata is tidy.
@@ -430,8 +436,12 @@ EXPOSE 8502/tcp
 # models already on the volume (seconds for V2.4, longer for V3.0's 541 MB) and
 # download nothing, so this window has no steady-state cost.
 HEALTHCHECK --interval=30s --timeout=5s --start-period=15m --retries=3 \
-    CMD curl --fail --silent --show-error --max-time 4 \
-             "http://127.0.0.1:${BIRDNET_LISTEN##*:}/api/v2/health?strict=1" \
+    CMD sh -c 'scheme=http; extra=""; \
+        if [ -n "${BIRDNET_TLS_MODE:-}" ] && [ "${BIRDNET_TLS_MODE}" != "off" ]; then \
+            scheme=https; extra="-k"; \
+        fi; \
+        curl --fail --silent --show-error --max-time 4 $extra \
+             "${scheme}://127.0.0.1:${BIRDNET_LISTEN##*:}/api/v2/health?strict=1"' \
         || exit 1
 
 USER birdnet:birdnet

@@ -27,6 +27,7 @@ FAILED=0
 CI_TESTS=(
     admin-login-summary.sh
     alsa-device-detect.sh
+    alsa-mixer-check.sh
     binary-swap-atomicity.sh
     blank-env-opt-outs.sh
     checksum-refusals.sh
@@ -47,6 +48,7 @@ CI_TESTS=(
     quickstart-env.sh
     release-tag-gate.sh
     rollback-geomodel.sh
+    rootfs-expansion.sh
     service-owner-preserved.sh
     service-unit.sh
     timezone-location.sh

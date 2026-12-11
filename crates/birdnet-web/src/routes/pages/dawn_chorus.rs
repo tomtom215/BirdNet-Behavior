@@ -251,11 +251,19 @@ async fn polar_partial(State(state): State<AppState>) -> impl IntoResponse {
 
     let (ribbons, sky, slots) = match result {
         Ok((Ok(slots), (Ok(r), sky))) if !r.is_empty() => (r, sky, slots),
+        Ok((Ok(_), (Ok(_), _))) => return ok_html(super::empty_states::no_chorus()),
         Ok((Err(e), _)) => {
             tracing::warn!(error = %e, "dawn chorus: the species colours could not be read");
             return super::error_states::failed_partial("the dawn chorus");
         }
-        _ => return ok_html(super::empty_states::no_chorus()),
+        Ok((_, (Err(e), _))) => {
+            tracing::warn!(error = %e, "dawn chorus: query failed");
+            return super::error_states::failed_partial("the dawn chorus");
+        }
+        Err(e) => {
+            tracing::warn!(error = %e, "dawn chorus: task failed");
+            return super::error_states::failed_partial("the dawn chorus");
+        }
     };
 
     // `sky_over` reads the station's configured coordinates and returns **local** hours, the
@@ -746,11 +754,19 @@ async fn list_partial(State(state): State<AppState>) -> impl IntoResponse {
     .await;
     let (ribbons, sky, slots) = match result {
         Ok((Ok(slots), (Ok(r), sky))) if !r.is_empty() => (r, sky, slots),
+        Ok((Ok(_), (Ok(_), _))) => return ok_html(super::empty_states::no_chorus()),
         Ok((Err(e), _)) => {
             tracing::warn!(error = %e, "dawn chorus: the species colours could not be read");
             return super::error_states::failed_partial("each bird's day");
         }
-        _ => return ok_html(super::empty_states::no_chorus()),
+        Ok((_, (Err(e), _))) => {
+            tracing::warn!(error = %e, "dawn chorus list: query failed");
+            return super::error_states::failed_partial("each bird's day");
+        }
+        Err(e) => {
+            tracing::warn!(error = %e, "dawn chorus list: task failed");
+            return super::error_states::failed_partial("each bird's day");
+        }
     };
     ok_html(day_strips(&ribbons, sky, &names, &slots))
 }
@@ -1626,5 +1642,41 @@ mod tests {
             !joined.contains("SCAN detections"),
             "the chorus window is scanning the detections table: {joined}"
         );
+    }
+
+    /// N25-04: a failed chorus query must render the honest error partial,
+    /// never the empty-state "The chorus hasn't started" message.
+    #[tokio::test]
+    async fn a_failed_chorus_read_renders_an_error_not_empty_state() {
+        use axum::body::to_bytes;
+        use tower::ServiceExt as _;
+        // An unmigrated in-memory database has no `detections` table or index,
+        // so `collect_chorus` fails while `station_slots` fails or succeeds.
+        // Drop only the index/table after creating settings so slots succeeds
+        // and `collect_chorus` is specifically the failing read.
+        let conn = rusqlite::Connection::open_in_memory().expect("open");
+        birdnet_db::migration::migrate(&conn).expect("migrate");
+        conn.execute("DROP INDEX idx_detections_date_species", [])
+            .expect("drop index so INDEXED BY fails");
+        let state = AppState::from_connection(conn, std::path::PathBuf::from(":memory:"));
+        let app = router().with_state(state);
+        for path in ["/pages/dawn-polar", "/pages/dawn-list"] {
+            let resp = app
+                .clone()
+                .oneshot(
+                    axum::http::Request::builder()
+                        .uri(path)
+                        .body(axum::body::Body::empty())
+                        .expect("req"),
+                )
+                .await
+                .expect("response");
+            let body = to_bytes(resp.into_body(), 1024 * 1024).await.expect("body");
+            let html = String::from_utf8_lossy(&body);
+            assert!(
+                html.contains("couldn't load") && !html.contains("The chorus hasn't started"),
+                "{path} turned a failed chorus read into empty state: {html}"
+            );
+        }
     }
 }

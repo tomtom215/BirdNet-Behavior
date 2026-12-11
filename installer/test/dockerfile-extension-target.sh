@@ -23,11 +23,18 @@ FAILED=0
 pass() { printf '  PASS  %s\n' "$*"; }
 fail() { printf '  FAIL  %s\n' "$*"; FAILED=1; }
 
-# The shell of the RUN that fetches the extension, from `RUN set -eu; \` up to
+# The shell of the RUN that fetches the extension, from `RUN ... set -eu; \`
+# (tolerating BuildKit `--mount=...` flags between `RUN` and `set -eu;`) up to
 # and including the `url=` line, continuation backslashes removed.
 prologue="$(awk '
-    /^RUN set -eu; \\$/ { grab = 1; buf = "" }
-    grab { line = $0; sub(/[[:space:]]*\\$/, "", line); sub(/^RUN /, "", line); buf = buf line "\n" }
+    /^RUN / { in_run = 1; grab = 0; buf = "" }
+    in_run && /^[[:space:]]*(RUN[[:space:]]+)?set -eu;[[:space:]]*\\$/ { grab = 1; buf = "" }
+    grab {
+        line = $0
+        sub(/[[:space:]]*\\$/, "", line)
+        sub(/^RUN /, "", line)
+        buf = buf line "\n"
+    }
     grab && /url="https:\/\/community-extensions\.duckdb\.org\// { print buf; exit }
 ' "${DOCKERFILE}")"
 if [ -z "${prologue}" ]; then
@@ -39,17 +46,19 @@ fi
 args="$(sed -nE 's/^ARG ((BEHAVIORAL_EXTENSION_|BUILD_FEATURES)[A-Z_]*)=(.*)$/\1=\3/p' "${DOCKERFILE}")"
 
 # The whole RUN that fetches the extensions, not just its prologue: from its
-# `RUN set -eu; \` through the last line of the continuation, which is the
+# `set -eu; \` through the last line of the continuation, which is the
 # `cargo build` that ends it. (Other RUNs also open with `set -eu;`; the one
 # that names the registry is the one wanted.)
 whole="$(awk '
-    /^RUN set -eu; \\$/ { grab = 1; buf = "" }
+    /^RUN / { in_run = 1; grab = 0; buf = "" }
+    in_run && /^[[:space:]]*(RUN[[:space:]]+)?set -eu;[[:space:]]*\\$/ { grab = 1; buf = "" }
     grab {
         line = $0; cont = (line ~ /\\$/)
         sub(/[[:space:]]*\\$/, "", line); sub(/^RUN /, "", line)
         buf = buf line "\n"
         if (!cont) {
             grab = 0
+            in_run = 0
             if (buf ~ /community-extensions\.duckdb\.org/) { print buf; exit }
         }
     }

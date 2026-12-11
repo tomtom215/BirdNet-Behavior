@@ -4,7 +4,6 @@
 //! inference on audio chunks. Designed for the `BirdNET` model family and
 //! compatible architectures.
 
-pub mod classifier;
 pub mod health;
 pub mod identity;
 pub mod labels;

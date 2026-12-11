@@ -78,6 +78,19 @@ impl Network {
             .user_agent(USER_AGENT)
             .connect_timeout(self.policy.connect_timeout)
             .timeout(self.policy.stall_timeout)
+            .dns_resolver(std::sync::Arc::new(crate::egress_guard::GuardedResolver))
+            .redirect(reqwest::redirect::Policy::custom(|attempt| {
+                if attempt.previous().len() >= crate::egress_guard::MAX_REDIRECTS {
+                    return attempt.error(format!(
+                        "more than {} redirects",
+                        crate::egress_guard::MAX_REDIRECTS
+                    ));
+                }
+                match crate::egress_guard::check_url(attempt.url()) {
+                    Ok(()) => attempt.follow(),
+                    Err(refused) => attempt.error(refused),
+                }
+            }))
             .build()
             .map_err(|e| InstallError::Network(describe(&e)))?;
         self.client = Some(built.clone());
@@ -114,18 +127,19 @@ impl Network {
                 if refused[i] {
                     continue;
                 }
-                tracing::info!(url = %url, round = round + 1, "downloading");
+                let safe_url = super::policy::redact_url(url);
+                tracing::info!(url = %safe_url, round = round + 1, "downloading");
                 let stall = self.policy.stall_timeout;
                 match attempt_origin(&client, url, spec, stall, &mut staging, progress) {
                     Ok(()) => return staging.finish(dest),
                     Err(Failure::Fatal(e)) => return Err(e),
                     Err(Failure::Refused(e)) => {
-                        tracing::warn!(url = %url, error = %e, "this origin will not serve the pinned file; not asking it again");
+                        tracing::warn!(url = %safe_url, error = %e, "this origin will not serve the pinned file; not asking it again");
                         refused[i] = true;
                         last[i] = Some(e);
                     }
                     Err(Failure::Transient(e) | Failure::ResumedBadly(e)) => {
-                        tracing::warn!(url = %url, error = %e, "this attempt failed; what arrived is kept for the next");
+                        tracing::warn!(url = %safe_url, error = %e, "this attempt failed; what arrived is kept for the next");
                         last[i] = Some(e);
                     }
                 }
@@ -156,7 +170,7 @@ fn collect(spec: &FileSpec, last: Vec<Option<InstallError>>) -> InstallError {
         .origins
         .iter()
         .zip(last)
-        .filter_map(|(url, e)| e.map(|e| (url.clone(), e)))
+        .filter_map(|(url, e)| e.map(|e| (super::policy::redact_url(url), e)))
         .collect();
     if tried.len() == 1 {
         return tried.remove(0).1;
@@ -198,7 +212,8 @@ fn attempt_origin(
 ) -> Result<(), Failure> {
     match attempt(client, url, spec, stall, staging, progress) {
         Err(Failure::ResumedBadly(e)) => {
-            tracing::warn!(url, error = %e, "the resumed file did not verify; discarded, fetching it again from the start");
+            let safe_url = super::policy::redact_url(url);
+            tracing::warn!(url = %safe_url, error = %e, "the resumed file did not verify; discarded, fetching it again from the start");
             attempt(client, url, spec, stall, staging, progress).map_err(|f| match f {
                 // From the start, the wrong bytes are the origin's.
                 Failure::ResumedBadly(e) => Failure::Refused(e),
@@ -227,10 +242,18 @@ fn attempt(
         // A complete file that was never renamed: no request needed.
         return staging.verify(spec, have > 0);
     }
+    let safe_url = super::policy::redact_url(url);
+    if let Ok(parsed) = reqwest::Url::parse(url)
+        && let Err(refused) = crate::egress_guard::check_url(&parsed)
+    {
+        return Err(Failure::Refused(InstallError::Network(format!(
+            "{safe_url}: {refused}"
+        ))));
+    }
     let mut request = client.get(url);
     if have > 0 {
         tracing::info!(
-            url,
+            url = %safe_url,
             from_byte = have,
             of = spec.bytes,
             "resuming the download"
@@ -246,14 +269,14 @@ fn attempt(
             if content_range_start(&resp) != Some(have) {
                 staging.restart().map_err(Failure::Fatal)?;
                 return Err(Failure::Transient(InstallError::Network(format!(
-                    "{url} answered a range other than the one asked for; starting the file again"
+                    "{safe_url} answered a range other than the one asked for; starting the file again"
                 ))));
             }
             true
         }
         200 => {
             if have > 0 {
-                tracing::info!(url, "this origin does not resume; starting the file again");
+                tracing::info!(url = %safe_url, "this origin does not resume; starting the file again");
                 staging.restart().map_err(Failure::Fatal)?;
             }
             false
@@ -261,17 +284,17 @@ fn attempt(
         416 => {
             staging.restart().map_err(Failure::Fatal)?;
             return Err(Failure::Transient(InstallError::Network(format!(
-                "{url} could not serve the rest of the file; starting it again"
+                "{safe_url} could not serve the rest of the file; starting it again"
             ))));
         }
         404 | 410 => {
             return Err(Failure::Refused(InstallError::Network(format!(
-                "{url} answered {status}"
+                "{safe_url} answered {status}"
             ))));
         }
         _ => {
             return Err(Failure::Transient(InstallError::Network(format!(
-                "{url} answered {status}"
+                "{safe_url} answered {status}"
             ))));
         }
     };

@@ -105,54 +105,70 @@ pub const MIN_PER_CLASS: usize = 2;
 /// that discards fewest future detections is the one to suggest.
 #[must_use]
 pub fn suggest_threshold(reviews: &[ReviewedDetection]) -> Option<ThresholdSuggestion> {
-    if reviews.len() < MIN_VERDICTS {
+    // Discard any non-finite confidences before sorting so NaN/Inf can never
+    // poison comparisons or produce an unserializable threshold.
+    let mut sorted: Vec<ReviewedDetection> = reviews
+        .iter()
+        .copied()
+        .filter(|r| r.confidence.is_finite())
+        .map(|mut r| {
+            // Canonicalize -0.0 to +0.0 so identical numeric values group cleanly.
+            if r.confidence == 0.0 {
+                r.confidence = 0.0;
+            }
+            r
+        })
+        .collect();
+    if sorted.len() < MIN_VERDICTS {
         return None;
     }
-    let confirmed = reviews.iter().filter(|r| r.confirmed).count();
-    let rejected = reviews.len() - confirmed;
-    if confirmed < MIN_PER_CLASS || rejected < MIN_PER_CLASS {
+    let total_confirmed = sorted.iter().filter(|r| r.confirmed).count();
+    let total_rejected = sorted.len() - total_confirmed;
+    if total_confirmed < MIN_PER_CLASS || total_rejected < MIN_PER_CLASS {
         return None;
     }
 
-    let mut candidates: Vec<f64> = reviews.iter().map(|r| r.confidence).collect();
-    candidates.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
-    candidates.dedup_by(|a, b| (*a - *b).abs() < f64::EPSILON);
+    sorted.sort_by(|a, b| a.confidence.total_cmp(&b.confidence));
+
+    // O(N log N) sweep across ascending unique observed confidences.
+    // At threshold `t`, every review with `confidence >= t` is admitted
+    // (`confirmed_kept`, `rejected_kept`), matching the inclusive downstream gate.
+    let mut confirmed_kept = total_confirmed;
+    let mut confirmed_lost = 0_usize;
+    let mut rejected_kept = total_rejected;
+    let mut rejected_caught = 0_usize;
 
     let mut best: Option<ThresholdSuggestion> = None;
-    for &t in &candidates {
-        let split = split_at(reviews, t);
+    let mut idx = 0_usize;
+    while idx < sorted.len() {
+        let t = sorted[idx].confidence;
+        let split = ThresholdSuggestion {
+            threshold: t,
+            confirmed_kept,
+            confirmed_lost,
+            rejected_caught,
+            rejected_kept,
+        };
         let j = split.youden_j();
         // Strictly greater, so the first (lowest) of equally good candidates
-        // wins — `candidates` is sorted ascending.
+        // wins — `sorted` is ascending.
         if best.as_ref().is_none_or(|b| j > b.youden_j()) {
             best = Some(split);
         }
-    }
-    best
-}
 
-/// Count the four outcomes of admitting at `threshold`.
-#[must_use]
-fn split_at(reviews: &[ReviewedDetection], threshold: f64) -> ThresholdSuggestion {
-    let mut s = ThresholdSuggestion {
-        threshold,
-        confirmed_kept: 0,
-        confirmed_lost: 0,
-        rejected_caught: 0,
-        rejected_kept: 0,
-    };
-    for r in reviews {
-        // `>=` matches how the threshold is applied downstream: a detection at
-        // exactly the threshold is admitted. A `>` here would make the
-        // suggestion disagree with the gate it is a suggestion for.
-        match (r.confidence >= threshold, r.confirmed) {
-            (true, true) => s.confirmed_kept += 1,
-            (false, true) => s.confirmed_lost += 1,
-            (false, false) => s.rejected_caught += 1,
-            (true, false) => s.rejected_kept += 1,
+        // Advance past every review tied at `t`, moving them below the next threshold.
+        while idx < sorted.len() && sorted[idx].confidence.to_bits() == t.to_bits() {
+            if sorted[idx].confirmed {
+                confirmed_kept -= 1;
+                confirmed_lost += 1;
+            } else {
+                rejected_kept -= 1;
+                rejected_caught += 1;
+            }
+            idx += 1;
         }
     }
-    s
+    best
 }
 
 #[cfg(test)]
@@ -345,5 +361,19 @@ mod tests {
             rejected_kept: 0,
         };
         assert!(s.youden_j().abs() < f64::EPSILON, "J was {}", s.youden_j());
+    }
+
+    #[test]
+    fn non_finite_review_confidences_are_ignored_without_panicking() {
+        let r = reviews(&[
+            many(2, f64::NAN, true),
+            many(2, f64::INFINITY, false),
+            many(3, 0.50, false),
+            many(3, 0.90, true),
+        ]);
+        let s = suggest_threshold(&r).expect("finite subset still yields a suggestion");
+        assert!((s.threshold - 0.90).abs() < f64::EPSILON);
+        assert_eq!(s.confirmed_kept, 3);
+        assert_eq!(s.rejected_caught, 3);
     }
 }

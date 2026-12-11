@@ -196,30 +196,38 @@ pub(super) async fn export_ebird(
             )?;
             // The model each row was made with, to name in the comment.
             let runs = birdnet_db::sqlite::run_models(conn)?;
-            Ok::<_, birdnet_db::sqlite::DbError>((configured, station_name, rows, runs))
+            let run_classifiers = birdnet_db::sqlite::run_classifier_models(conn)?;
+            Ok::<_, birdnet_db::sqlite::DbError>((
+                configured,
+                station_name,
+                rows,
+                runs,
+                run_classifiers,
+            ))
         })
     })
     .await;
 
-    let (configured, station_name, (mut detections, truncated), runs) = match result {
-        Ok(Ok(v)) => v,
-        Ok(Err(e)) => {
-            return (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                [(header::CONTENT_TYPE, "application/json")],
-                json!({"error": crate::routes::log_internal("internal error", &e)}).to_string(),
-            )
-                .into_response();
-        }
-        Err(e) => {
-            return (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                [(header::CONTENT_TYPE, "application/json")],
-                json!({"error": crate::routes::log_internal("internal error", &e)}).to_string(),
-            )
-                .into_response();
-        }
-    };
+    let (configured, station_name, (mut detections, truncated), runs, run_classifiers) =
+        match result {
+            Ok(Ok(v)) => v,
+            Ok(Err(e)) => {
+                return (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    [(header::CONTENT_TYPE, "application/json")],
+                    json!({"error": crate::routes::log_internal("internal error", &e)}).to_string(),
+                )
+                    .into_response();
+            }
+            Err(e) => {
+                return (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    [(header::CONTENT_TYPE, "application/json")],
+                    json!({"error": crate::routes::log_internal("internal error", &e)}).to_string(),
+                )
+                    .into_response();
+            }
+        };
     if truncated {
         return export_too_large();
     }
@@ -247,7 +255,7 @@ pub(super) async fn export_ebird(
         complete: query.complete.unwrap_or(false),
     };
 
-    let csv = detections_to_ebird_csv(&detections, &runs, &effort);
+    let csv = detections_to_ebird_csv(&detections, &runs, &run_classifiers, &effort);
     let filename = date_for_filename.as_deref().unwrap_or("all");
     (
         StatusCode::OK,
@@ -303,8 +311,15 @@ fn format_coordinate(value: Option<f64>) -> String {
 fn model_of(
     row: &birdnet_db::sqlite::DetectionRow,
     runs: &HashMap<i64, birdnet_db::sqlite::RunModel>,
+    run_classifiers: &HashMap<(i64, String), birdnet_db::sqlite::RunModel>,
 ) -> String {
-    row.run_id.and_then(|id| runs.get(&id)).map_or_else(
+    birdnet_db::sqlite::resolve_run_model(
+        runs,
+        run_classifiers,
+        row.run_id,
+        row.model_id.as_deref(),
+    )
+    .map_or_else(
         || "a model this station did not record".to_owned(),
         |m| {
             let name: String = m
@@ -337,6 +352,7 @@ struct HourTally {
 fn detections_to_ebird_csv(
     rows: &[birdnet_db::sqlite::DetectionRow],
     runs: &HashMap<i64, birdnet_db::sqlite::RunModel>,
+    run_classifiers: &HashMap<(i64, String), birdnet_db::sqlite::RunModel>,
     effort: &ChecklistEffort,
 ) -> String {
     // Keyed (date, hour, common name, scientific name) so the output order is
@@ -356,7 +372,7 @@ fn detections_to_ebird_csv(
         if row.review_verdict.as_deref() == Some("confirmed") {
             entry.confirmed += 1;
         }
-        entry.models.insert(model_of(row, runs));
+        entry.models.insert(model_of(row, runs, run_classifiers));
     }
 
     let lat = format_coordinate(effort.lat);

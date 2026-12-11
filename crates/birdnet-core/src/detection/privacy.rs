@@ -148,14 +148,21 @@ impl PrivacyFilter {
 
         let flagged = self.masked_windows(chunks);
 
-        detections()
+        chunks
+            .iter()
             .zip(flagged)
             .map(|(chunk, flagged)| {
                 if flagged {
-                    tracing::debug!("privacy filter: suppressing chunk with human voice");
+                    tracing::debug!(
+                        human_score = chunk.human_score,
+                        human_rank = ?chunk.human_rank,
+                        threshold = self.threshold,
+                        rank_cutoff = self.rank_cutoff,
+                        "privacy filter: suppressing chunk with human voice"
+                    );
                     Vec::new()
                 } else {
-                    chunk
+                    chunk.detections.clone()
                 }
             })
             .collect()
@@ -331,8 +338,7 @@ mod tests {
         ChunkPrediction {
             detections: vec![make_detection("Turdus merula", "Eurasian Blackbird", 0.9)],
             human_score,
-            human_rank: None,
-            loudest_noise: None,
+            ..ChunkPrediction::default()
         }
     }
 
@@ -372,8 +378,7 @@ mod tests {
                     ..make_detection("Turdus merula", "Blackbird", 0.9)
                 }],
                 human_score: if speech.contains(&i) { 0.8 } else { 0.0 },
-                human_rank: None,
-                loudest_noise: None,
+                ..ChunkPrediction::default()
             })
             .collect();
         (starts, chunks)
@@ -461,8 +466,7 @@ mod tests {
         let human_in_list = vec![ChunkPrediction {
             detections: vec![make_detection("Homo sapiens", "Human", 0.02)],
             human_score: 0.02,
-            human_rank: None,
-            loudest_noise: None,
+            ..ChunkPrediction::default()
         }];
         assert!(
             !PrivacyFilter::new(0.05).filter_predictions(&human_in_list)[0].is_empty(),

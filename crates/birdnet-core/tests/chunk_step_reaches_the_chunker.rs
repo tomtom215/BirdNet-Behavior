@@ -46,7 +46,6 @@ fn spans(step: Option<f32>) -> Vec<(f32, f32)> {
         chunk_duration_secs: LONGEST_SECS,
         chunk_overlap_secs: 0.0,
         chunk_step_secs: step,
-        raw_audio_input: true,
         ..PipelineConfig::default()
     };
     pipeline::process_file(&path, &cfg)

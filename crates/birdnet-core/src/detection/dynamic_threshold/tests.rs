@@ -498,3 +498,11 @@ fn half_an_hour_of_confirmations_leaves_a_default_station_at_or_above_one_half()
     let t = d.effective_threshold("Pica pica", 0.70, 2 * LEARN_COOLDOWN_MS + 1);
     assert!(t >= 0.5, "the effective threshold fell to {t}");
 }
+
+#[test]
+fn non_finite_confidence_never_lowers_dynamic_threshold() {
+    let mut d = DynamicThresholds::new(on());
+    assert!(!d.observe("Strix aluco", f32::NAN, 0));
+    assert!(!d.observe("Strix aluco", f32::INFINITY, 0));
+    assert_eq!(d.tracked_count(), 0);
+}

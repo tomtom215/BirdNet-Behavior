@@ -48,9 +48,11 @@ on:
       - ".github/workflows/model-e2e.yml"
   workflow_dispatch:
 
+# A scheduled or manually dispatched run has its own group so pushes to `main`
+# never cancel the Tuesday live-origin check.
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  group: "${{ github.workflow }}-${{ (github.event_name == 'push' || github.event_name == 'pull_request') && github.ref || github.event_name }}"
+  cancel-in-progress: ${{ github.event_name == 'push' || github.event_name == 'pull_request' }}
 
 permissions:
   contents: read
@@ -58,12 +60,17 @@ permissions:
 env:
   CARGO_TERM_COLOR: always
   CARGO_INCREMENTAL: 0
+  # Keep the release-mode test build fast on CI runners (same overrides as
+  # Dockerfile; release.yml retains full fat-LTO for shipped release artifacts).
+  CARGO_PROFILE_RELEASE_LTO: "off"
+  CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
+  CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: -C link-arg=-fuse-ld=mold
 
 jobs:
   systemd:
     name: Install, detect and repair under systemd
     runs-on: ubuntu-24.04
-    timeout-minutes: 120
+    timeout-minutes: 120  # observed 30m40s
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -73,10 +80,26 @@ jobs:
         with:
           toolchain: stable
 
+      - name: Install mold linker
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends cmake g++ mold
+
       - name: Cache Cargo
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           shared-key: model-e2e
+
+      - name: Cache ONNX Runtime prebuilt binaries
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/ort.pyke.io
+          key: ${{ runner.os }}-${{ runner.arch }}-ort-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-${{ runner.arch }}-ort-
+
+      - name: Clean incomplete cached DuckDB source unpacks
+        run: bash tools/ci/clean-duckdb-sources.sh
 
       - name: Verify install.sh is in sync with installer/lib
         run: bash installer/build.sh --check
@@ -102,18 +125,31 @@ jobs:
             CANDIDATE_TARBALL="${{ steps.pkg.outputs.tarball }}" \
             bash installer/test/model-e2e.sh
 
+      - name: Cache the V2.4 repair-test models (non-schedule runs)
+        if: github.event_name != 'schedule'
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/v24-models
+          key: model-e2e-v24-3b72e88b3ad0c310a41adabccf8cf75b1a05daeeb40884ebd38038c91d0e423d
+
       - name: The repair tests against a loopback mirror, with the real V2.4 files
-        # The files the e2e just installed, each verified against the pins.
+        # Default installs now pull BirdNET+ V3.0.1 + Geomodel V4.0, so install
+        # the pinned V2.4 files into a scratch directory with the installed
+        # binary before running the V2.4 mirror-repair integration tests.
         shell: bash
         run: |
           set -eu
-          models="$(getent passwd bnbmodels | cut -d: -f6)/BirdNet-Behavior/models"
-          sudo cp "$models/birdnet-v24.onnx" "$models/birdnet-v24-range-v2.onnx" \
-            "$models/birdnet-v24_labels.txt" "$RUNNER_TEMP/"
-          sudo chmod a+r "$RUNNER_TEMP"/birdnet-v24*
-          BIRDNET_TEST_V24_MODEL="$RUNNER_TEMP/birdnet-v24.onnx" \
-          BIRDNET_TEST_V24_LABELS="$RUNNER_TEMP/birdnet-v24_labels.txt" \
-          BIRDNET_TEST_V24_MDATA="$RUNNER_TEMP/birdnet-v24-range-v2.onnx" \
+          v24_dir="$RUNNER_TEMP/v24-models"
+          mkdir -p "$v24_dir"
+          if [ ! -f "$v24_dir/birdnet-v24.onnx" ] || [ ! -f "$v24_dir/birdnet-v24_labels.txt" ]; then
+            BIRDNET_MODEL_DIR="$v24_dir" /usr/local/bin/birdnet-behavior --config /dev/null --install-model birdnet-v24
+          fi
+          if [ ! -f "$v24_dir/birdnet-v24-range-v2.onnx" ]; then
+            BIRDNET_MODEL_DIR="$v24_dir" /usr/local/bin/birdnet-behavior --config /dev/null --install-model birdnet-v24-range-v2
+          fi
+          BIRDNET_TEST_V24_MODEL="$v24_dir/birdnet-v24.onnx" \
+          BIRDNET_TEST_V24_LABELS="$v24_dir/birdnet-v24_labels.txt" \
+          BIRDNET_TEST_V24_MDATA="$v24_dir/birdnet-v24-range-v2.onnx" \
           BIRDNET_REQUIRE_V24_MODEL=1 \
             cargo test --release --locked --test a_station_fetches_its_damaged_models_again \
               --test a_stop_keeps_the_detections_it_has_not_processed -- --nocapture

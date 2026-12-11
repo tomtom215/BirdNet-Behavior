@@ -2,8 +2,71 @@
 # Detect and configure the audio device + station location
 # ---------------------------------------------------------------------------
 
-# Returns the first detected ALSA capture device as "plughw:<card>,<device>",
-# or an empty string if none found / arecord not available.
+# Lists detected ALSA capture devices ordered for zero-config onboarding:
+#   tier 0: USB audio microphones/interfaces
+#   tier 1: generic external / HAT capture devices (e.g. I2S voiceHAT)
+#   tier 2: onboard/virtual cards (HDA Intel PCH, bcm2835, HDMI, Loopback, Dummy)
+#
+# Within each tier, `arecord -l` order is preserved. Each output line is
+# tab-separated:  <tier>\t<spec>\t<friendly_name>\t<raw_arecord_line>
+# where <spec> prefers the reboot-stable `plughw:CARD=<id>,DEV=<n>` form unless
+# the id is ambiguous (shared by >1 card) or contains non-portable characters.
+# Pure POSIX/mawk-compatible awk (no gawk-only 3-arg match).
+list_audio_capture_devices() {
+    command -v arecord &>/dev/null || return 0
+    local listing
+    listing="$(arecord -l 2>/dev/null)"
+    [ -n "${listing}" ] || return 0
+
+    printf '%s\n' "${listing}" | awk '
+        /^card [0-9]+:/ {
+            n++
+            line[n] = $0
+            cnum[n] = $2
+            sub(/:$/, "", cnum[n])
+            cid[n] = $3
+            id_count[cid[n]]++
+
+            if (match($0, /device [0-9]+/)) {
+                dnum[n] = substr($0, RSTART + 7, RLENGTH - 7)
+            } else {
+                dnum[n] = "0"
+            }
+
+            if (match($0, /\[[^]]*\]/)) {
+                cname[n] = substr($0, RSTART + 1, RLENGTH - 2)
+            } else {
+                cname[n] = cid[n]
+            }
+
+            low = tolower($0)
+            if (low ~ /(loopback|dummy|vc4hdmi|hdmi|bcm2835|hda intel|pch)/) {
+                tier[n] = 2
+            } else if (low ~ /usb/) {
+                tier[n] = 0
+            } else {
+                tier[n] = 1
+            }
+        }
+        END {
+            for (t = 0; t <= 2; t++) {
+                for (i = 1; i <= n; i++) {
+                    if (tier[i] != t) continue
+                    if (cid[i] != "" && cid[i] ~ /^[A-Za-z0-9_-]+$/ && id_count[cid[i]] == 1) {
+                        spec = "plughw:CARD=" cid[i] ",DEV=" dnum[i]
+                    } else {
+                        spec = "plughw:" cnum[i] "," dnum[i]
+                    }
+                    printf "%d\t%s\t%s\t%s\n", t, spec, cname[i], line[i]
+                }
+            }
+        }
+    '
+}
+
+# Returns the best detected ALSA capture device as "plughw:CARD=<id>,DEV=<n>"
+# (or "plughw:<card>,<device>" when the id is ambiguous/unportable), prioritizing
+# USB microphones ahead of onboard/virtual cards, or empty if none found.
 detect_first_audio_device() {
     # No arecord means no card list AND no capture backend. check_required_tools
     # tries to install alsa-utils before we get here, so reaching this branch
@@ -15,62 +78,172 @@ detect_first_audio_device() {
         warn "  sudo bash install.sh repair"
         return 0
     fi
-    # arecord -l output looks like:
-    #   card 1: PRO [Comica_Traxshot PRO], device 0: USB Audio [USB Audio]
-    #          ^index ^ALSA card id
-    local listing first_card first_id first_device
-    listing="$(arecord -l 2>/dev/null)"
-    [ -n "${listing}" ] || return 0
+    local first_row
+    first_row="$(list_audio_capture_devices | awk 'NR==1 { print }')"
+    [ -n "${first_row}" ] || return 0
+    printf '%s\n' "${first_row}" | awk -F '\t' '{ print $2 }'
+}
 
-    first_card="$(printf '%s\n' "${listing}" | awk '/^card /{ print $2; exit }' | tr -d ':')"
-    [ -n "${first_card}" ] || return 0
-    first_id="$(printf '%s\n' "${listing}" | awk '/^card /{ print $3; exit }')"
-    # 2-arg match() (RSTART/RLENGTH) is POSIX; the 3-arg capture form is a gawk
-    # extension that errors on mawk (the default awk on Debian / Raspberry Pi OS).
-    first_device="$(printf '%s\n' "${listing}" \
-        | awk '/^card /{ if (match($0, /device [0-9]+/)) print substr($0, RSTART + 7, RLENGTH - 7); exit }')"
+# ALSA capture mixer check and automatic unmute for the chosen ALSA device.
+# Fresh Raspberry Pi OS + USB mic setups frequently boot with the microphone
+# capture control muted ([off]) or at 0% (e.g. MOVO X1 MINI defaults to 0% /
+# -31 dB), causing silent recordings with zero errors from arecord. When every
+# capture control on the card is muted or at 0%, automatically unmute and set
+# it to a CAP_PERCENT-safe 70% (landing at 69% on 0..16-step mics, below
+# `--doctor`'s 75% cap) and persist with `alsactl store`. Falls back to an
+# actionable manual `amixer` warning if automatic adjustment is disabled
+# (`BIRDNET_NO_AUTO_MIXER=1`) or fails.
+check_audio_mixer_capture() {
+    local spec="${1:-}"
+    [ -n "${spec}" ] || return 0
+    command -v amixer &>/dev/null || return 0
 
-    # Prefer the card's ALSA *id* over its *index*.
-    #
-    # A card index is assigned in detection order and is not stable: it changes
-    # when USB devices are re-enumerated, which a reboot is free to do. Measured
-    # on a Raspberry Pi 4 during the acceptance run — the same microphone was
-    # `card 1: PRO` before a cold reboot and `card 3: PRO` after it. The index
-    # moved; the id did not. A station configured with the index came back from
-    # that reboot serving a healthy dashboard and recording nothing, retrying a
-    # device that no longer existed, forever.
-    #
-    # `plughw:CARD=<id>,DEV=<n>` addresses the card by that id. alsa-lib's own
-    # alsa.conf declares `pcm.plughw { @args [ CARD DEV SUBDEV ] }` with
-    # `@args.CARD { type string }`, forwarded to a `type hw` slave as
-    # `card $CARD`, so a name is a first-class argument rather than a trick.
-    #
-    # This is the same identity `usb-audio-mapper` pins via a udev rule
-    # (`ATTR{id}="<friendly_name>"`), so a station set up with that tool gets a
-    # name the operator chose, and one that survives identical devices being
-    # swapped between ports. See docs/book/admin/audio.md.
-    #
-    # Fall back to the index when the id cannot be trusted to identify one card:
-    # two cards sharing an id would make `CARD=` ambiguous, and a non-portable
-    # id would need quoting we cannot guarantee downstream.
-    local id_count=0
-    if [ -n "${first_id}" ]; then
-        id_count="$(printf '%s\n' "${listing}" \
-            | awk -v id="${first_id}" '$1 == "card" && $3 == id { n++ } END { print n+0 }')"
+    local card=""
+    case "${spec}" in
+        *CARD=*)
+            card="${spec#*CARD=}"
+            card="${card%%,*}"
+            ;;
+        plughw:[0-9]* | hw:[0-9]*)
+            card="${spec#*:}"
+            card="${card%%,*}"
+            ;;
+        *)
+            return 0
+            ;;
+    esac
+    [ -n "${card}" ] || return 0
+
+    local mixer_out
+    mixer_out="$(amixer -c "${card}" scontents 2>/dev/null || true)"
+    [ -n "${mixer_out}" ] || return 0
+
+    # Parse simple mixer controls with capture capabilities (cvolume/cswitch).
+    # Only act when capture controls exist AND none of them is active/non-zero.
+    local bad_ctrl
+    bad_ctrl="$(printf '%s\n' "${mixer_out}" | awk '
+        function flush() {
+            if (!is_cap || ctrl == "") return
+            cap_total++
+            if (is_muted || (has_pct && max_pct == 0)) {
+                if (first_bad == "") {
+                    first_bad = ctrl
+                    first_reason = is_muted ? "muted" : "0% capture volume"
+                }
+            } else {
+                cap_ok++
+            }
+        }
+        /^Simple mixer control / {
+            flush()
+            ctrl = $0
+            sub(/^Simple mixer control \047/, "", ctrl)
+            sub(/\047.*$/, "", ctrl)
+            is_cap = 0; is_muted = 0; has_pct = 0; max_pct = 0
+            next
+        }
+        /Capabilities:/ {
+            if ($0 ~ /(cvolume|cswitch)/) is_cap = 1
+            next
+        }
+        /Capture/ {
+            if ($0 ~ /\[off\]/) is_muted = 1
+            if (match($0, /\[[0-9]+%\]/)) {
+                pct = substr($0, RSTART + 1, RLENGTH - 3) + 0
+                has_pct = 1
+                if (pct > max_pct) max_pct = pct
+            }
+            next
+        }
+        END {
+            flush()
+            if (cap_total > 0 && cap_ok == 0 && first_bad != "") {
+                printf "%s\t%s\n", first_bad, first_reason
+            }
+        }
+    ')"
+    [ -n "${bad_ctrl}" ] || return 0
+
+    local ctrl_name reason
+    IFS=$'\t' read -r ctrl_name reason <<<"${bad_ctrl}"
+    if [ "${BIRDNET_NO_AUTO_MIXER:-0}" != "1" ] \
+        && amixer -c "${card}" -- sset "${ctrl_name}" cap 70% >/dev/null 2>&1; then
+        if command -v alsactl &>/dev/null; then
+            alsactl store "${card}" >/dev/null 2>&1 || alsactl store >/dev/null 2>&1 || true
+        fi
+        success "ALSA capture control '${ctrl_name}' on card '${card}' was ${reason} — unmuted and set to 70% (saved with alsactl)."
+        return 0
     fi
-    if [ -n "${first_id}" ] \
-        && grep -qE '^[A-Za-z0-9_-]+$' <<<"${first_id}" \
-        && [ "${id_count}" = "1" ]; then
-        echo "plughw:CARD=${first_id},DEV=${first_device:-0}"
-    else
-        echo "plughw:${first_card},${first_device:-0}"
-    fi
+    warn "ALSA capture control '${ctrl_name}' on card '${card}' appears to be ${reason}."
+    warn "  Recordings may be silent until you unmute / raise capture gain (kept ≤ 75% cap):"
+    warn "    amixer -c ${card} -- sset '${ctrl_name}' cap 70% && sudo alsactl store   # or: alsamixer -c ${card} -V capture"
+}
+
+# Best-effort approximate location from the station's public IP over HTTPS only,
+# matching the exact two providers vetted in birdnet-web (`ipwho.is` -> fallback
+# `get.geojs.io`). Prints "<lat>\t<lon>\t<label>" (or nothing on failure/opt-out).
+# Skipped when BIRDNET_OFFLINE=1, BIRDNET_SKIP_GEO=1, or LOCAL_MODEL is set.
+detect_approximate_location() {
+    [ "${BIRDNET_OFFLINE:-0}" = "1" ] && return 0
+    [ "${BIRDNET_SKIP_GEO:-0}" = "1" ] && return 0
+    [ -n "${LOCAL_MODEL:-}" ] && return 0
+    command -v curl &>/dev/null || return 0
+
+    local body="" parsed=""
+    for url in "https://ipwho.is/" "https://get.geojs.io/v1/ip/geo.json"; do
+        body="$(curl -fsSL --proto '=https' --proto-redir '=https' \
+            --connect-timeout 3 --max-time 4 "${url}" 2>/dev/null || true)"
+        [ -n "${body}" ] || continue
+        parsed="$(printf '%s' "${body}" | LC_ALL=C awk '
+            function extract_num(s, key,   pat, tmp) {
+                pat = "\"" key "\"[[:space:]]*:[[:space:]]*\"?[-+]?[0-9]+(\\.[0-9]+)?\"?"
+                if (match(s, pat)) {
+                    tmp = substr(s, RSTART, RLENGTH)
+                    sub(/^[^:]*:[[:space:]]*"?/, "", tmp)
+                    sub(/"$/, "", tmp)
+                    return tmp
+                }
+                return ""
+            }
+            function extract_str(s, key,   pat, tmp) {
+                pat = "\"" key "\"[[:space:]]*:[[:space:]]*\"[^\"]*\""
+                if (match(s, pat)) {
+                    tmp = substr(s, RSTART, RLENGTH)
+                    sub(/^[^:]*:[[:space:]]*"/, "", tmp)
+                    sub(/"$/, "", tmp)
+                    gsub(/[[:cntrl:]]/, "", tmp)
+                    return tmp
+                }
+                return ""
+            }
+            { all = all $0 }
+            END {
+                if (all ~ /"success"[[:space:]]*:[[:space:]]*false/) exit
+                lat = extract_num(all, "latitude")
+                lon = extract_num(all, "longitude")
+                if (lat == "" || lon == "") exit
+                if (lat + 0 < -90 || lat + 0 > 90 || lon + 0 < -180 || lon + 0 > 180) exit
+                if ((lat + 0) == 0 && (lon + 0) == 0) exit
+                city = extract_str(all, "city")
+                country = extract_str(all, "country")
+                lbl = city
+                if (city != "" && country != "") lbl = city ", " country
+                else if (country != "") lbl = country
+                printf "%.4f\t%.4f\t%s\n", lat + 0, lon + 0, lbl
+            }
+        ')"
+        if [ -n "${parsed}" ]; then
+            printf '%s\n' "${parsed}"
+            return 0
+        fi
+    done
+    return 0
 }
 
 # True (0) if v is a decimal number within [lo, hi]. Used to sanity-check
 # latitude/longitude so a typo doesn't get written into the config.
 valid_coord() {
-    awk -v v="$1" -v lo="$2" -v hi="$3" \
+    LC_ALL=C awk -v v="$1" -v lo="$2" -v hi="$3" \
         'BEGIN { if (v ~ /^[-+]?([0-9]+\.?[0-9]*|\.[0-9]+)$/ && v+0 >= lo && v+0 <= hi) exit 0; exit 1 }'
 }
 
@@ -277,25 +450,70 @@ prompt_station_settings() {
         if [ -n "${candidate}" ]; then
             ALSA_CARD_VALUE="${candidate}"
             info "Auto-detected ALSA device: ${candidate}"
+            check_audio_mixer_capture "${ALSA_CARD_VALUE}"
         else
             warn "No ALSA device detected — set ALSA_CARD or RTSP_URL in ${CONFIG_FILE}."
+        fi
+        if [ "${BIRDNET_AUTO_LOCATION:-0}" = "1" ] && [ -z "${LATITUDE_VALUE}" ]; then
+            local auto_geo auto_lat auto_lon auto_lbl
+            auto_geo="$(detect_approximate_location || true)"
+            if [ -n "${auto_geo}" ]; then
+                IFS=$'\t' read -r auto_lat auto_lon auto_lbl <<<"${auto_geo}"
+                LATITUDE_VALUE="${auto_lat}"
+                LONGITUDE_VALUE="${auto_lon}"
+                info "Auto-detected approximate location: ${LATITUDE_VALUE}, ${LONGITUDE_VALUE}${auto_lbl:+ (${auto_lbl})}"
+                warn_if_timezone_mismatches_location "${LATITUDE_VALUE}" "${LONGITUDE_VALUE}"
+            fi
         fi
         return 0
     fi
 
     # ---- Audio source ----
     printf '\n  Audio source\n' >/dev/tty
-    if [ -n "${candidate}" ]; then
-        arecord -l 2>/dev/null | grep '^card' | sed 's/^/    /' >/dev/tty || true
-        # Ask by the name on the box (`arecord -l` prints it in brackets), not
-        # by the ALSA address the station stores. The id is the part between
-        # `CARD=` and the comma of what detect_first_audio_device returns.
-        local card_id card_name
-        card_id="${candidate#plughw:CARD=}"
-        card_id="${card_id%%,*}"
-        card_name="$(arecord -l 2>/dev/null \
-            | sed -n "/^card [0-9]*: ${card_id} \[/{s/^card [0-9]*: ${card_id} \[\([^]]*\)\].*/\1/p;q;}" || true)"
-        yesno "  Use the microphone '${card_name:-${candidate}}'?" y && ALSA_CARD_VALUE="${candidate}"
+    local -a dev_tiers=() dev_specs=() dev_names=() dev_raws=()
+    local _t _s _n _r
+    while IFS=$'\t' read -r _t _s _n _r; do
+        [ -n "${_s}" ] || continue
+        dev_tiers+=("${_t}")
+        dev_specs+=("${_s}")
+        dev_names+=("${_n}")
+        dev_raws+=("${_r}")
+    done < <(list_audio_capture_devices)
+
+    if [ "${#dev_specs[@]}" -eq 1 ]; then
+        printf '    %s\n' "${dev_raws[0]}" >/dev/tty
+        yesno "  Use the microphone '${dev_names[0]:-${dev_specs[0]}}'?" y \
+            && ALSA_CARD_VALUE="${dev_specs[0]}"
+    elif [ "${#dev_specs[@]}" -gt 1 ]; then
+        local idx tag pick
+        for idx in "${!dev_specs[@]}"; do
+            tag=""
+            if [ "${idx}" -eq 0 ] && [ "${dev_tiers[idx]}" = "0" ]; then
+                tag=" (USB — recommended)"
+            elif [ "${dev_tiers[idx]}" = "0" ]; then
+                tag=" (USB)"
+            elif [ "${dev_tiers[idx]}" = "2" ]; then
+                tag=" (onboard/virtual)"
+            fi
+            printf '    [%d] %s%s — %s\n' "$((idx + 1))" "${dev_names[idx]:-${dev_specs[idx]}}" "${tag}" "${dev_specs[idx]}" >/dev/tty
+        done
+        printf '    [0] None of these (enter an RTSP camera URL or configure later)\n' >/dev/tty
+        while :; do
+            pick="$(ask "  Choose a microphone [1-${#dev_specs[@]}, or 0 to skip]" "1")"
+            case "${pick}" in
+                0)
+                    break ;;
+                '' | *[!0-9]*)
+                    warn "  Enter a number from 0 to ${#dev_specs[@]}." ;;
+                *)
+                    if [ "${pick}" -ge 1 ] && [ "${pick}" -le "${#dev_specs[@]}" ]; then
+                        ALSA_CARD_VALUE="${dev_specs[pick - 1]}"
+                        break
+                    fi
+                    warn "  Enter a number from 0 to ${#dev_specs[@]}."
+                    ;;
+            esac
+        done
     else
         printf '  No microphone found.\n' >/dev/tty
     fi
@@ -323,6 +541,7 @@ prompt_station_settings() {
     fi
     if [ -n "${ALSA_CARD_VALUE}" ]; then
         success "Audio source: ALSA ${ALSA_CARD_VALUE}"
+        check_audio_mixer_capture "${ALSA_CARD_VALUE}"
     elif [ -n "${RTSP_URL_VALUE}" ]; then
         success "Audio source: RTSP ${RTSP_URL_VALUE}"
     else
@@ -337,20 +556,35 @@ prompt_station_settings() {
     # the operator answered the question, the station recorded no location, and
     # nothing said so again until the species filter silently stayed off.
     printf '\n  Where is the microphone? (so the station names only birds that live near you)\n' >/dev/tty
-    printf '  Tip: right-click your spot on https://openstreetmap.org and read off the coordinates.\n' >/dev/tty
-    printf '  Paste both at once (49.4521, 8.6724) or enter them one at a time.\n' >/dev/tty
+    local auto_geo="" auto_lat="" auto_lon="" auto_lbl="" auto_default=""
+    auto_geo="$(detect_approximate_location || true)"
+    if [ -n "${auto_geo}" ]; then
+        IFS=$'\t' read -r auto_lat auto_lon auto_lbl <<<"${auto_geo}"
+        auto_default="${auto_lat}, ${auto_lon}"
+        printf '  Approximate location from this network: %s%s\n' "${auto_default}" "${auto_lbl:+ (${auto_lbl})}" >/dev/tty
+        printf '  Press Enter to accept, paste exact coordinates (e.g. from https://openstreetmap.org), or type '\''skip'\''.\n' >/dev/tty
+    else
+        printf '  Tip: right-click your spot on https://openstreetmap.org and read off the coordinates.\n' >/dev/tty
+        printf '  Paste both at once (49.4521, 8.6724) or enter them one at a time.\n' >/dev/tty
+    fi
     printf '  A decimal comma (49,4521) is fine.\n' >/dev/tty
+    local skip_hint="press Enter to skip"
+    [ -n "${auto_default}" ] && skip_hint="type 'skip'"
     local coord_in lon_in coords
     while :; do
-        coord_in="$(ask "  Latitude — or both coordinates (Enter to skip)" "")"
-        if [ -z "${coord_in}" ]; then
+        if [ -n "${auto_default}" ]; then
+            coord_in="$(ask "  Location (Enter for ${auto_default}, or 'skip')" "${auto_default}")"
+        else
+            coord_in="$(ask "  Latitude — or both coordinates (Enter to skip)" "")"
+        fi
+        if [ -z "${coord_in}" ] || [ "${coord_in}" = "skip" ] || [ "${coord_in}" = "SKIP" ]; then
             warn "No location set — species filtering stays off until you set one."
             warn "  Add LATITUDE/LONGITUDE to ${CONFIG_FILE}, or use the dashboard's setup wizard."
             break
         fi
         coords="$(parse_coords "${coord_in}")"
         if [ -z "${coords}" ]; then
-            warn "  Could not read '${coord_in}' as coordinates — try again, or press Enter to skip."
+            warn "  Could not read '${coord_in}' as coordinates — try again, or ${skip_hint}."
             continue
         fi
         # A lone latitude: collect its other half, then re-parse the two
@@ -371,7 +605,7 @@ prompt_station_settings() {
                 break
                 ;;
             *)
-                warn "  A latitude on its own does not locate the station — try again, or press Enter to skip."
+                warn "  A latitude on its own does not locate the station — try again, or ${skip_hint}."
                 ;;
         esac
     done

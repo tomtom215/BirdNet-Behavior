@@ -27,13 +27,15 @@
 //! | `provider`   | `ImageProvider` trait                                |
 //! | `wikipedia`  | `WikipediaClient` implementing `ImageProvider`       |
 //! | `flickr`     | `FlickrClient`, needs a key                          |
-//! | `avicommons` | `AviCommonsClient`, no key; CC0/BY/BY-SA images only |
-//! | `cache`      | `DiskCache` — on-disk image storage and indexing     |
+//! | `avicommons`  | `AviCommonsClient`, no key; CC0/BY/BY-SA images only  |
+//! | `inaturalist` | `INaturalistClient`, no key; all taxa, CC0/BY/BY-SA   |
+//! | `cache`       | `DiskCache` — on-disk image storage and indexing      |
 
 pub mod avicommons;
 pub mod cache;
 pub mod chain;
 pub mod flickr;
+pub mod inaturalist;
 pub mod plates;
 pub mod provider;
 pub mod types;
@@ -43,6 +45,7 @@ pub use avicommons::AviCommonsClient;
 pub use cache::DiskCache;
 pub use chain::FallbackProvider;
 pub use flickr::FlickrClient;
+pub use inaturalist::INaturalistClient;
 pub use plates::{PLATE_WIDTH, Plate, PlateIndex, PlateProvider, Work};
 pub use provider::ImageProvider;
 pub use types::{ImageCredit, ImageError, SpeciesImage, licence_is_restricted, strip_html};
@@ -220,18 +223,30 @@ impl ImageCache {
         Self::new(cache_dir, Arc::new(client), width)
     }
 
+    /// Build the default no-key chain (`Wikipedia -> iNaturalist`) so birds,
+    /// amphibians, insects, mammals, and reptiles that lack a free Wikipedia
+    /// thumbnail still receive a CC0/CC-BY/CC-BY-SA photograph and summary.
+    fn wikipedia_then_inaturalist(thumb_width: u32) -> Result<Box<dyn ImageProvider>, ImageError> {
+        Ok(Box::new(FallbackProvider::new(
+            Box::new(WikipediaClient::with_thumb_width(thumb_width)?),
+            Box::new(INaturalistClient::with_thumb_width(thumb_width)?),
+        )))
+    }
+
     /// Build the provider a configuration asks for, and the cache around it.
     ///
-    /// `provider` is `"flickr"`, `"avicommons"` or anything else, which means
-    /// Wikipedia — the default has to be the one that needs no key, so a station
-    /// with a typo in this setting still shows photographs. AviCommons needs no
-    /// key either; it keeps its index in `cache_dir`.
+    /// `provider` is `"flickr"`, `"avicommons"`, `"inaturalist"`, or anything
+    /// else, which means Wikipedia backed by iNaturalist — the default has to
+    /// need no key, so a station with a typo in this setting still shows
+    /// photographs for both birds and non-bird wildlife. AviCommons and
+    /// iNaturalist need no key either; AviCommons keeps its index in `cache_dir`.
     ///
-    /// Choosing Flickr or AviCommons gives a *chain*, not a replacement: that
-    /// provider first, Wikipedia behind it. See [`chain`] for why "choose one" is the wrong
-    /// shape, and note that the cache key is the species name alone, so a
-    /// station that switches provider keeps every image it has already
-    /// downloaded rather than re-fetching nine thousand thumbnails.
+    /// Choosing Flickr, AviCommons, or iNaturalist gives a *chain*, not a
+    /// replacement: that provider first, Wikipedia and iNaturalist behind it.
+    /// See [`chain`] for why "choose one" is the wrong shape, and note that
+    /// the cache key is the species name alone, so a station that switches
+    /// provider keeps every image it has already downloaded rather than
+    /// re-fetching eleven thousand thumbnails.
     ///
     /// # Errors
     ///
@@ -249,6 +264,13 @@ impl ImageCache {
         if provider.trim().eq_ignore_ascii_case("avicommons") {
             let chained = FallbackProvider::new(
                 Box::new(AviCommonsClient::new(cache_dir, thumb_width)?),
+                Self::wikipedia_then_inaturalist(thumb_width)?,
+            );
+            return Self::new(cache_dir, Arc::new(chained), thumb_width);
+        }
+        if provider.trim().eq_ignore_ascii_case("inaturalist") {
+            let chained = FallbackProvider::new(
+                Box::new(INaturalistClient::with_thumb_width(thumb_width)?),
                 Box::new(WikipediaClient::with_thumb_width(thumb_width)?),
             );
             return Self::new(cache_dir, Arc::new(chained), thumb_width);
@@ -256,7 +278,7 @@ impl ImageCache {
         if !provider.trim().eq_ignore_ascii_case("flickr") {
             return Self::new(
                 cache_dir,
-                Arc::new(WikipediaClient::with_thumb_width(thumb_width)?),
+                Arc::from(Self::wikipedia_then_inaturalist(thumb_width)?),
                 thumb_width,
             );
         }
@@ -267,7 +289,7 @@ impl ImageCache {
         }
         let chained = FallbackProvider::new(
             Box::new(flickr),
-            Box::new(WikipediaClient::with_thumb_width(thumb_width)?),
+            Self::wikipedia_then_inaturalist(thumb_width)?,
         );
         Self::new(cache_dir, Arc::new(chained), thumb_width)
     }
@@ -510,6 +532,18 @@ mod tests {
         for name in ["avicommons", "AviCommons", " avicommons "] {
             assert!(
                 ImageCache::from_settings(&tmpdir("avi"), name, None, None, 300).is_ok(),
+                "{name:?}"
+            );
+        }
+    }
+
+    /// iNaturalist needs no key and covers birds, amphibians, insects, mammals,
+    /// and reptiles, so choosing it (in any case) always builds.
+    #[test]
+    fn inaturalist_needs_no_key_and_builds() {
+        for name in ["inaturalist", "iNaturalist", " INATURALIST "] {
+            assert!(
+                ImageCache::from_settings(&tmpdir("inat"), name, None, None, 300).is_ok(),
                 "{name:?}"
             );
         }

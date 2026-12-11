@@ -439,10 +439,13 @@ pub async fn start(config: ServerConfig) -> Result<(), ServerError> {
         .await
         .map_err(|e| ServerError::Bind(e.to_string()))?;
 
-    axum::serve(listener, app)
-        .with_graceful_shutdown(shutdown_signal())
-        .await
-        .map_err(|e| ServerError::Runtime(e.to_string()))?;
+    axum::serve(
+        listener,
+        app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+    )
+    .with_graceful_shutdown(shutdown_signal())
+    .await
+    .map_err(|e| ServerError::Runtime(e.to_string()))?;
 
     tracing::info!("web server stopped");
     Ok(())

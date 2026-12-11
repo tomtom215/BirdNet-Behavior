@@ -24,8 +24,8 @@
 //!
 //! * the primary classifier the configuration names, when it is a catalogue
 //!   model at the name an install gives it — the V3.0 model on a V3.0 station,
-//!   never V2.4 — and the default V2.4 classifier on a station that names
-//!   none;
+//!   never V2.4 — and the default classifier ([`DEFAULT_CLASSIFIER_ID`]) on a
+//!   station that names none;
 //! * each further classifier (`MODEL_2_PATH`, …) that is a catalogue model;
 //! * the occurrence filter that belongs to that primary
 //!   ([`occurrence_filter_for`]): the configured one when it is the
@@ -126,6 +126,40 @@ struct Inner {
     /// process started, by `(id, directory)`. The running station loaded what
     /// was there before them, so they are "installed, restart to use them".
     installed: Vec<(&'static str, PathBuf)>,
+}
+
+/// Model-family defaults displayed by the settings forms and onboarding wizard
+/// so the browser matches what the detection daemon applies when a key is unset.
+///
+/// BirdNET+ V3.0.1 emits calibrated probabilities (`CONFIDENCE=0.50`,
+/// `SENSITIVITY=1.00`) and pairs with Geomodel V4.0 (`SF_THRESH=0.10`), whereas
+/// BirdNET V2.4 keeps BirdNET-Pi parity (`0.70`, `1.25`, `0.03`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct ModelDefaults {
+    /// Whether the active primary classifier is BirdNET+ V3.0.1.
+    pub is_v301: bool,
+    /// Whether the active species-occurrence filter is BirdNET+ Geomodel V4.0.
+    pub is_geomodel_v4: bool,
+}
+
+impl ModelDefaults {
+    /// Legacy BirdNET V2.4 / BirdNET-Pi parity defaults (`0.70`, `1.25`, `0.03`).
+    #[must_use]
+    pub const fn v24() -> Self {
+        Self {
+            is_v301: false,
+            is_geomodel_v4: false,
+        }
+    }
+
+    /// BirdNET+ V3.0.1 + Geomodel V4.0 defaults (`0.50`, `1.00`, `0.10`).
+    #[must_use]
+    pub const fn v301() -> Self {
+        Self {
+            is_v301: true,
+            is_geomodel_v4: true,
+        }
+    }
 }
 
 /// The shared setup state: written once at start-up, read by every request.
@@ -480,6 +514,28 @@ impl ClassifierSetup {
         }
     }
 
+    /// Resolve the detection-threshold defaults (`CONFIDENCE`, `SENSITIVITY`,
+    /// `SF_THRESH`) that belong to this station's configured primary classifier
+    /// and occurrence filter.
+    ///
+    /// When no layout has been configured (for example, bare test fixtures),
+    /// returns [`ModelDefaults::v24`] so legacy expectations stay stable. Once
+    /// a layout is configured, an unset `model` path adopts
+    /// [`DEFAULT_CLASSIFIER_ID`] (`birdnet-v3`, i.e. V3.0.1).
+    #[must_use]
+    pub fn model_defaults(&self) -> ModelDefaults {
+        let layout = {
+            let inner = self
+                .inner
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            inner.layout.clone()
+        };
+        layout
+            .as_ref()
+            .map_or_else(ModelDefaults::v24, model_defaults_for_layout)
+    }
+
     /// Start installing every file the station is set up for that is missing
     /// or damaged ([`Snapshot::to_install`]), each into its own directory.
     /// Returns the ids it will fetch, in order.
@@ -604,6 +660,55 @@ fn run_job(
 fn file_name(p: &Path) -> String {
     p.file_name()
         .map_or_else(String::new, |n| n.to_string_lossy().into_owned())
+}
+
+/// Determine whether a configured [`Layout`] runs BirdNET+ V3.0.1 and/or
+/// Geomodel V4.0, matching catalogue ids first and falling back to filename
+/// hints for operator-placed model files.
+fn model_defaults_for_layout(layout: &Layout) -> ModelDefaults {
+    let is_v301 = layout.model.as_deref().map_or_else(
+        || is_v3_catalogue_id(DEFAULT_CLASSIFIER_ID),
+        |path| {
+            catalogue_file_at(path)
+                .filter(|(e, _)| e.usage != Use::RangeFilter)
+                .map_or_else(
+                    || path_looks_like_v3_classifier(path),
+                    |(entry, _)| is_v3_catalogue_id(entry.id),
+                )
+        },
+    );
+    let is_geomodel_v4 = layout.range_filter.as_deref().map_or(is_v301, |path| {
+        catalogue_file_at(path)
+            .filter(|(e, _)| e.usage == Use::RangeFilter)
+            .map_or_else(
+                || path_looks_like_geomodel_v4(path),
+                |(entry, _)| entry.id.starts_with("birdnet-v3-geomodel"),
+            )
+    });
+    ModelDefaults {
+        is_v301,
+        is_geomodel_v4,
+    }
+}
+
+fn is_v3_catalogue_id(id: &str) -> bool {
+    id == "birdnet-v3" || id.starts_with("birdnet-v3-")
+}
+
+fn path_looks_like_v3_classifier(path: &Path) -> bool {
+    let name = file_name(path).to_ascii_lowercase();
+    if name.contains("v2.4") || name.contains("v24") {
+        return false;
+    }
+    name.contains("v3.0") || name.contains("v30") || name.contains("v3-") || name.contains("v3_")
+}
+
+fn path_looks_like_geomodel_v4(path: &Path) -> bool {
+    let name = file_name(path).to_ascii_lowercase();
+    if name.contains("v2.4") || name.contains("v24") || name.contains("mdata") {
+        return false;
+    }
+    name.contains("geomodel") && (name.contains("v4") || name.contains("v3"))
 }
 
 /// The catalogue entry whose installed model file is `path`, with the
@@ -929,10 +1034,10 @@ mod tests {
         assert!(snap.to_install().next().is_none());
 
         // The engine started with them, the filter on.
-        let model = dir.path().join("birdnet-v24.onnx");
+        let model = dir.path().join(format!("{DEFAULT_CLASSIFIER_ID}.onnx"));
         let started = Layout {
             model: Some(model.clone()),
-            range_filter: Some(dir.path().join("birdnet-v24-range-v2.onnx")),
+            range_filter: Some(dir.path().join(format!("{DEFAULT_RANGE_FILTER_ID}.onnx"))),
             started: true,
             ..layout(dir.path())
         };
@@ -944,7 +1049,10 @@ mod tests {
         );
         let snap = setup(started.clone()).snapshot(true, &on);
         assert_eq!(snap.phase, Phase::Ready);
-        assert_eq!(snap.in_use.as_deref(), Some("birdnet-v24.onnx"));
+        assert_eq!(
+            snap.in_use.as_deref(),
+            Some(format!("{DEFAULT_CLASSIFIER_ID}.onnx").as_str())
+        );
         assert_eq!(
             ids(&snap),
             [
@@ -987,10 +1095,10 @@ mod tests {
     fn the_filter_is_in_use_only_when_the_station_says_it_is_filtering() {
         let dir = tempfile::tempdir().expect("tempdir");
         put_default(dir.path());
-        let model = dir.path().join("birdnet-v24.onnx");
+        let model = dir.path().join(format!("{DEFAULT_CLASSIFIER_ID}.onnx"));
         let started = Layout {
             model: Some(model.clone()),
-            range_filter: Some(dir.path().join("birdnet-v24-range-v2.onnx")),
+            range_filter: Some(dir.path().join(format!("{DEFAULT_RANGE_FILTER_ID}.onnx"))),
             started: true,
             ..layout(dir.path())
         };
@@ -1172,7 +1280,7 @@ mod tests {
     fn a_labels_file_named_elsewhere_is_not_offered_for_repair() {
         let dir = tempfile::tempdir().expect("tempdir");
         put_default(dir.path());
-        let model = dir.path().join("birdnet-v24.onnx");
+        let model = dir.path().join(format!("{DEFAULT_CLASSIFIER_ID}.onnx"));
         let mut failed = ModelsState {
             classifiers: vec![classifier(
                 "birdnet",
@@ -1205,10 +1313,10 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let ok = |_: &str, _: &Path, _: &mut dyn FnMut(&Progress)| Ok(());
         put_default(dir.path());
-        let model = dir.path().join("birdnet-v24.onnx");
+        let model = dir.path().join(format!("{DEFAULT_CLASSIFIER_ID}.onnx"));
         let started = Layout {
             model: Some(model.clone()),
-            range_filter: Some(dir.path().join("birdnet-v24-range-v2.onnx")),
+            range_filter: Some(dir.path().join(format!("{DEFAULT_RANGE_FILTER_ID}.onnx"))),
             started: true,
             ..layout(dir.path())
         };
@@ -1334,8 +1442,12 @@ mod tests {
                 .and_then(|f| f.set_len(e.model_bytes))
                 .map_err(|e| e.to_string())?;
             if let Some(l) = labels {
-                std::fs::write(l, e.labels_embedded.unwrap_or_default())
-                    .map_err(|e| e.to_string())?;
+                match e.labels_embedded {
+                    Some(text) => std::fs::write(l, text).map_err(|e| e.to_string())?,
+                    None => std::fs::File::create(&l)
+                        .and_then(|f| f.set_len(e.labels_bytes))
+                        .map_err(|e| e.to_string())?,
+                }
             }
             Ok(())
         }
@@ -1381,7 +1493,7 @@ mod tests {
     fn a_filter_installed_beside_a_running_station_waits_for_a_restart() {
         let dir = tempfile::tempdir().expect("tempdir");
         put(dir.path(), DEFAULT_CLASSIFIER_ID);
-        let model = dir.path().join("birdnet-v24.onnx");
+        let model = dir.path().join(format!("{DEFAULT_CLASSIFIER_ID}.onnx"));
         let started = Layout {
             model: Some(model.clone()),
             started: true,
@@ -1485,5 +1597,57 @@ mod tests {
         wait_until("the retry", || {
             s.snapshot(false, &none()).phase == Phase::NeedsRestart
         });
+    }
+
+    #[test]
+    fn model_defaults_track_configured_classifier_and_filter() {
+        let dir = tempfile::tempdir().expect("tempdir");
+
+        // Unconfigured setup defaults to V2.4 so bare test fixtures stay stable.
+        let bare = ClassifierSetup::default();
+        assert_eq!(bare.model_defaults(), ModelDefaults::v24());
+
+        // Configured layout with no explicit model adopts DEFAULT_CLASSIFIER_ID (birdnet-v3).
+        let default_station = setup(layout(dir.path()));
+        assert_eq!(default_station.model_defaults(), ModelDefaults::v301());
+
+        // Catalogue V3.0.1 pruned + INT8 geomodel -> V3.0.1 + Geomodel V4.0.
+        let v3_pruned = setup(Layout {
+            model_dir: dir.path().to_path_buf(),
+            model: Some(dir.path().join("birdnet-v3-pruned.onnx")),
+            range_filter: Some(dir.path().join("birdnet-v3-geomodel-int8.onnx")),
+            started: true,
+            web_only: false,
+        });
+        assert_eq!(v3_pruned.model_defaults(), ModelDefaults::v301());
+
+        // Catalogue V2.4 + V2.4 range filter -> V2.4 defaults.
+        let v24 = setup(Layout {
+            model_dir: dir.path().to_path_buf(),
+            model: Some(dir.path().join("birdnet-v24.onnx")),
+            range_filter: Some(dir.path().join("birdnet-v24-range-v2.onnx")),
+            started: true,
+            web_only: false,
+        });
+        assert_eq!(v24.model_defaults(), ModelDefaults::v24());
+
+        // Custom operator filenames follow the filename hints.
+        let custom_v3 = setup(Layout {
+            model_dir: dir.path().to_path_buf(),
+            model: Some(PathBuf::from("/opt/models/BirdNET_v3.0.1_Global_12K.onnx")),
+            range_filter: Some(PathBuf::from("/opt/models/BirdNET_Geomodel_V4.onnx")),
+            started: true,
+            web_only: false,
+        });
+        assert_eq!(custom_v3.model_defaults(), ModelDefaults::v301());
+
+        let custom_v24 = setup(Layout {
+            model_dir: dir.path().to_path_buf(),
+            model: Some(PathBuf::from("/opt/models/BirdNET_GLOBAL_6K_V2.4.onnx")),
+            range_filter: Some(PathBuf::from("/opt/models/BirdNET_V2.4_MData.onnx")),
+            started: true,
+            web_only: false,
+        });
+        assert_eq!(custom_v24.model_defaults(), ModelDefaults::v24());
     }
 }

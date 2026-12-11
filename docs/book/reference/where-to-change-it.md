@@ -151,6 +151,7 @@ Every key `birdnet.conf` can carry (`KNOWN_CONFIG_KEYS`). A settings key bridged
 | `AUDIOFMT` | Settings → Capture → Audio Capture → Extracted Clip Format (`audio_format`) | |
 | `AUDIO_FORMAT` | Settings → Capture → Audio Capture → Extracted Clip Format (`audio_format`) (the same setting under its other spelling) | |
 | `BACKUP_SCHEDULE` | Settings → Data → Backups → Back up the database (`backup_schedule`) | |
+| `BIRDNET_CAPTURE_EMBEDDINGS` | — | Opt-in research flag that stores L2-normalized 1,280-dim f16 embeddings (~2.5 KB/detection) for kept detections; configured in birdnet.conf or the environment and applied at daemon startup. |
 | `BIRDNET_DYNAMIC_THRESHOLD` | — | Dynamic thresholds are being given their own page and list/reset controls (gap P-11); this setting will live there, not on the settings form. |
 | `BIRDNET_DYNAMIC_THRESHOLD_HOURS` | — | Part of the dynamic-threshold feature; see BIRDNET_DYNAMIC_THRESHOLD. |
 | `BIRDNET_DYNAMIC_THRESHOLD_MIN` | — | Part of the dynamic-threshold feature; see BIRDNET_DYNAMIC_THRESHOLD. |
@@ -405,6 +406,7 @@ Every flag `birdnet-behavior --help` lists, the environment variable that sets i
 | `--stream-max-mb` | `BIRDNET_STREAM_MAX_MB` | Settings → General → System & Display → Streaming Folder Limit (MB) (`stream_max_mb`) (the same as `STREAM_MAX_MB`) | |
 | `--stream-retention-secs` | `BIRDNET_STREAM_RETENTION_SECS` | Settings → General → System & Display → Raw Segment Retention (seconds) (`stream_retention_secs`) (the same as `STREAM_RETENTION_SECS`) | |
 | `--support-bundle` | — | Settings → Health → Diagnostics → Download a support bundle |  |
+| `--switch-classifier` | — | — | One-shot CLI command that SHA-256-verifies an installed catalogue classifier on disk and atomically rewrites `birdnet.conf` with a `.bak` backup before restarting the service. |
 | `--tls-cert` | `BIRDNET_TLS_CERT` | — | Changes how the page itself is served (the address it listens on, HTTPS, the certificate). A wrong value leaves no page to correct it from, so it is chosen where the program is started. |
 | `--tls-days` | `BIRDNET_TLS_DAYS` | — | Changes how the page itself is served (the address it listens on, HTTPS, the certificate). A wrong value leaves no page to correct it from, so it is chosen where the program is started. |
 | `--tls-dir` | `BIRDNET_TLS_DIR` | — | Changes how the page itself is served (the address it listens on, HTTPS, the certificate). A wrong value leaves no page to correct it from, so it is chosen where the program is started. |

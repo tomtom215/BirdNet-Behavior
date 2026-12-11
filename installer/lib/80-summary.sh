@@ -95,10 +95,9 @@ print_admin_login() {
 # script (EXIT_NO_CLASSIFIER, 10-config.sh).
 #
 # It does not name the dashboard's install button, which is there for some
-# stations and not others: the button installs the default classifier (V2.4)
-# where the configuration names no model or names the place that classifier
-# installs to, so a V2.4 station has it and a V3.0 station is told its file is
-# missing instead. The commands below work for both.
+# stations and not others: the button installs the station's configured
+# catalogue classifier (default V3.0.1) where the configuration names no model
+# or names a catalogue path. The commands below work for every station.
 print_classifier_missing() {
     [ "${CLASSIFIER_MISSING}" = 1 ] || return 0
     local local_hint="${MODEL_FILE}"

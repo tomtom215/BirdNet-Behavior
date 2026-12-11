@@ -105,44 +105,50 @@ async fn poll_loop(
     interval: Duration,
 ) {
     loop {
-        match client.fetch_hourly(lat, lon).await {
-            Ok(rows) if !rows.is_empty() => {
-                let normalised: Vec<WeatherRow> = rows.into_iter().map(normalise_row).collect();
-                let row_count = normalised.len();
-                let state2 = state.clone();
-                let res = tokio::task::spawn_blocking(move || -> (usize, usize) {
-                    state2.with_db(|conn| {
-                        let mut written = 0;
-                        for row in &normalised {
-                            if conn.upsert(row).is_ok() {
-                                written += 1;
-                            }
-                        }
-                        // Date-relative, so it takes the same clock guard the
-                        // other retention jobs do (RC-17).
-                        let pruned = if crate::maintenance::clock_is_safe_for_retention() {
-                            conn.prune_older_than_days(RETENTION_DAYS).unwrap_or(0)
-                        } else {
-                            0
-                        };
-                        (written, pruned)
-                    })
-                })
-                .await;
-                match res {
-                    Ok((written, pruned)) => tracing::debug!(
-                        written,
-                        pruned,
-                        fetched = row_count,
-                        "weather rows refreshed"
-                    ),
-                    Err(e) => tracing::warn!(error = %e, "weather DB write task failed"),
-                }
-            }
-            Ok(_) => tracing::debug!("weather fetch returned no rows"),
-            Err(e) => tracing::warn!(error = %e, "weather fetch failed (will retry)"),
-        }
+        fetch_and_store(&client, lat, lon, &state).await;
         tokio::time::sleep(interval).await;
+    }
+}
+
+/// Fetch one hourly weather batch, normalise timestamps, upsert into SQLite,
+/// and prune expired rows when the host clock is safe.
+async fn fetch_and_store(client: &upstream::Client, lat: f64, lon: f64, state: &AppState) {
+    match client.fetch_hourly(lat, lon).await {
+        Ok(rows) if !rows.is_empty() => {
+            let normalised: Vec<WeatherRow> = rows.into_iter().map(normalise_row).collect();
+            let row_count = normalised.len();
+            let state2 = state.clone();
+            let res = tokio::task::spawn_blocking(move || -> (usize, usize) {
+                state2.with_db(|conn| {
+                    let mut written = 0;
+                    for row in &normalised {
+                        if conn.upsert(row).is_ok() {
+                            written += 1;
+                        }
+                    }
+                    // Date-relative, so it takes the same clock guard the
+                    // other retention jobs do (RC-17).
+                    let pruned = if crate::maintenance::clock_is_safe_for_retention() {
+                        conn.prune_older_than_days(RETENTION_DAYS).unwrap_or(0)
+                    } else {
+                        0
+                    };
+                    (written, pruned)
+                })
+            })
+            .await;
+            match res {
+                Ok((written, pruned)) => tracing::debug!(
+                    written,
+                    pruned,
+                    fetched = row_count,
+                    "weather rows refreshed"
+                ),
+                Err(e) => tracing::warn!(error = %e, "weather DB write task failed"),
+            }
+        }
+        Ok(_) => tracing::debug!("weather fetch returned no rows"),
+        Err(e) => tracing::warn!(error = %e, "weather fetch failed (will retry)"),
     }
 }
 
@@ -318,5 +324,82 @@ mod tests {
         if std::env::var("BNB_STATION_LON").is_err() {
             assert_eq!(resolve_lon(None), None);
         }
+        let cfg = crate::integrations::test_support::config_with(&[
+            ("LATITUDE", "52.52"),
+            ("LONGITUDE", "13.40"),
+        ]);
+        if std::env::var("BNB_STATION_LAT").is_err() {
+            assert_eq!(resolve_lat(Some(&cfg)), Some(52.52));
+        }
+        if std::env::var("BNB_STATION_LON").is_err() {
+            assert_eq!(resolve_lon(Some(&cfg)), Some(13.40));
+        }
+    }
+
+    #[tokio::test]
+    async fn fetch_and_store_normalises_upserts_and_handles_empty_or_error_responses() {
+        use std::io::{Read as _, Write as _};
+        let stub = |status: &'static str, body: &'static str| -> String {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            std::thread::spawn(move || {
+                for stream in listener.incoming() {
+                    let Ok(mut s) = stream else { return };
+                    let mut buf = [0_u8; 4096];
+                    let _ = s.read(&mut buf);
+                    let reply = format!(
+                        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\n\
+                         Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = s.write_all(reply.as_bytes());
+                }
+            });
+            format!("http://{addr}")
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let state = AppState::new(dir.path().join("birds.db")).unwrap();
+
+        // Disabled by default when BNB_WEATHER_ENABLED is unset.
+        if !upstream::is_enabled() {
+            assert!(spawn_weather_poll(None, state.clone()).is_none());
+        }
+
+        // 1. Valid hourly forecast -> normalised timestamps stored in SQLite.
+        let body = r#"{"hourly":{"time":["2026-12-09T10:00","2026-12-09T11:00"],
+            "temperature_2m":[5.5,6.0],"precipitation":[0.0,0.2],"wind_speed_10m":[2.0,3.0],
+            "wind_direction_10m":[180,190],"pressure_msl":[1015.0,1014.5],"cloud_cover":[20,30],
+            "weather_code":[1,2]}}"#;
+        let ok_client =
+            upstream::Client::new_for(upstream::Provider::OpenMeteo, Some(stub("200 OK", body)))
+                .unwrap();
+        fetch_and_store(&ok_client, 52.52, 13.40, &state).await;
+        let latest = state
+            .with_db(birdnet_db::weather::WeatherStore::latest)
+            .expect("query latest")
+            .expect("rows stored");
+        assert_eq!(latest.at, "2026-12-09T11:00:00Z");
+
+        // 2. Empty response & 500 error leave stored rows intact.
+        let empty_client = upstream::Client::new_for(
+            upstream::Provider::OpenMeteo,
+            Some(stub("200 OK", r#"{"hourly":{"time":[]}}"#)),
+        )
+        .unwrap();
+        fetch_and_store(&empty_client, 52.52, 13.40, &state).await;
+
+        let err_client = upstream::Client::new_for(
+            upstream::Provider::OpenMeteo,
+            Some(stub("500 Internal Server Error", "")),
+        )
+        .unwrap();
+        fetch_and_store(&err_client, 52.52, 13.40, &state).await;
+        assert!(
+            state
+                .with_db(birdnet_db::weather::WeatherStore::latest)
+                .unwrap()
+                .is_some()
+        );
     }
 }

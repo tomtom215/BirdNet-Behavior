@@ -99,6 +99,9 @@ impl StationLedger {
     /// seconds, a date short of the floor reads zero. Empty when the ledger holds no row in
     /// the period (unknown).
     pub fn judged(&self, from: &str, to: &str) -> BTreeMap<String, f64> {
+        if from > to {
+            return BTreeMap::new();
+        }
         self.daily
             .range(from.to_owned()..=to.to_owned())
             .map(|(d, s)| {
@@ -178,8 +181,12 @@ pub fn listened_on(
 }
 
 /// The first date of the `days` ending on `end`, as `YYYY-MM-DD`.
+///
+/// A zero-day window has no first date and returns `None` rather than shifting
+/// forward to `end + 1`, which would invert `from..=end` and panic `BTreeMap::range`.
 pub fn first_date(end: &str, days: usize) -> Option<String> {
-    let (y, m, d) = kit::shift_date(end, -(days as i64 - 1))?;
+    let span = days.checked_sub(1)?;
+    let (y, m, d) = kit::shift_date(end, -i64::try_from(span).ok()?)?;
     Some(format!("{y:04}-{m:02}-{d:02}"))
 }
 
@@ -355,6 +362,18 @@ mod tests {
     fn the_period_starts_where_the_chart_does() {
         assert_eq!(first_date("2026-10-21", 7).as_deref(), Some("2026-10-15"));
         assert_eq!(first_date("2026-03-02", 5).as_deref(), Some("2026-02-26"));
+        assert_eq!(first_date("2026-12-10", 1).as_deref(), Some("2026-12-10"));
+        assert_eq!(first_date("2026-12-10", 0), None);
         assert_eq!(first_date("nonsense", 5), None);
+    }
+
+    /// Regression for Pi 4B live crash: an inverted `from > to` range on a
+    /// non-empty effort ledger used to panic `BTreeMap::range` and abort the
+    /// release server with SIGABRT during analytics prewarm on 0-detection stations.
+    #[test]
+    fn inverted_range_returns_empty_without_panicking() {
+        let (_dir, conn) = station(&[("2026-12-10".to_string(), "local", 300.0)]);
+        let effort = effort_by_date(&conn, "2026-12-11", "2026-12-10").expect("read");
+        assert!(effort.is_empty());
     }
 }

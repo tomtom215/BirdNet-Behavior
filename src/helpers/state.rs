@@ -203,11 +203,29 @@ fn default_image_cache_dir(db_path: &std::path::Path) -> PathBuf {
 /// read here because this runs from `serve`, an async function, and a database
 /// read on a runtime worker is what `database_work_stays_off_the_async_runtime`
 /// exists to refuse.
+#[cfg(test)]
 pub fn init_i18n(
     state: birdnet_web::state::AppState,
     cli: &Cli,
     config: Option<&birdnet_core::config::Config>,
     observed: &[(String, String)],
+) -> birdnet_web::state::AppState {
+    let label_file_text =
+        classifier_label_path(cli, config).and_then(|path| std::fs::read_to_string(&path).ok());
+    init_i18n_with_label_text(state, cli, config, observed, label_file_text.as_deref())
+}
+
+/// Choose the language species common names are shown in.
+///
+/// Async-safe companion accepting already-read classifier label file text so
+/// async callers can load the file via `tokio::fs::read_to_string` without
+/// blocking a runtime worker.
+pub fn init_i18n_with_label_text(
+    state: birdnet_web::state::AppState,
+    cli: &Cli,
+    config: Option<&birdnet_core::config::Config>,
+    observed: &[(String, String)],
+    label_file_text: Option<&str>,
 ) -> birdnet_web::state::AppState {
     use birdnet_core::i18n::{ENGLISH, LanguagePack, NameLocalizer, find_language};
 
@@ -226,31 +244,40 @@ pub fn init_i18n(
         ENGLISH
     };
 
+    let labels = label_file_text
+        .and_then(|content| birdnet_core::inference::labels::LabelSet::load_from_str(content).ok());
+
     let labels_dir = cli
         .labels_dir
         .clone()
         .or_else(|| config?.get("LABELS_DIR").map(PathBuf::from));
-    let pack = LanguagePack::bundled_with_overrides(code, labels_dir.as_deref(), |e| {
-        tracing::warn!(
-            lang = code,
-            error = %e,
-            "the labels file in LABELS_DIR could not be used; the bundled names are shown"
-        );
-    })
+    let pack = LanguagePack::bundled_with_csv_and_overrides(
+        code,
+        Some(configured),
+        label_file_text,
+        labels_dir.as_deref(),
+        |e| {
+            tracing::warn!(
+                lang = code,
+                error = %e,
+                "the labels file in LABELS_DIR could not be used; the bundled names are shown"
+            );
+        },
+    )
     .unwrap_or_else(|e| {
         tracing::warn!(lang = code, error = %e, "species names are unavailable; showing them as stored");
         LanguagePack::bundled(ENGLISH).expect("English is always bundled")
     });
 
-    let labels = classifier_label_path(cli, config)
-        .and_then(|path| birdnet_core::inference::labels::LabelSet::load(&path).ok());
     // The names actually stored — an import's, an earlier model's — as well as the
     // label file's, so a page that has only the stored name can still translate it.
-    let names = NameLocalizer::new(pack, labels.as_ref()).with_observed_names(
-        observed
-            .iter()
-            .map(|(sci, com)| (sci.as_str(), com.as_str())),
-    );
+    let names = NameLocalizer::new(pack, labels.as_ref())
+        .with_csv_coverage(label_file_text, labels.as_ref())
+        .with_observed_names(
+            observed
+                .iter()
+                .map(|(sci, com)| (sci.as_str(), com.as_str())),
+        );
     match names.coverage() {
         Some(c) => tracing::info!(
             lang = names.language().code,
@@ -272,7 +299,7 @@ pub fn init_i18n(
 }
 
 /// `(scientific name, common name)` for every species the database holds, for
-/// [`init_i18n`]. Blocks on the database: call it through
+/// [`init_i18n_with_label_text`]. Blocks on the database: call it through
 /// `AppState::run_blocking` from async code.
 ///
 /// A database that cannot be read gives an empty list and a warning: the names
@@ -308,7 +335,7 @@ pub fn language_setting(cli: &Cli, config: Option<&birdnet_core::config::Config>
 
 /// Where the classifier's label file is, resolved as the daemon resolves it
 /// (`--labels`, else `LABELS_PATH`).
-fn classifier_label_path(
+pub fn classifier_label_path(
     cli: &Cli,
     config: Option<&birdnet_core::config::Config>,
 ) -> Option<PathBuf> {
@@ -363,49 +390,70 @@ pub fn info_site(cli: &Cli, config: Option<&birdnet_core::config::Config>) -> St
 }
 
 /// Load the eBird species codes for the species page's "View on eBird" link
-/// (NP-1), from the metadata model's label file when one is configured.
+/// (NP-1), from both the classifier's label file (`--labels` / `LABELS_PATH`,
+/// where BirdNET+ V3.0.1 CSV stores its `ebird_code` column) and the metadata
+/// model's label file (`--metadata-labels` / `METADATA_LABELS_PATH`, where
+/// BirdNET V2.4 / legacy V3.0-preview3 geomodels store eBird codes).
 ///
-/// The path is resolved exactly as the daemon resolves it
-/// (`--metadata-labels`, else `METADATA_LABELS_PATH`). A file that does not
-/// parse is reported and skipped here: the daemon refuses to start on it with
-/// its own message, and the web layer's only stake is the link.
+/// A file that does not parse is reported and skipped here: the daemon refuses
+/// to start on it with its own message, and the web layer's only stake is the
+/// link.
 pub fn init_species_codes(
     state: birdnet_web::state::AppState,
     cli: &Cli,
     config: Option<&birdnet_core::config::Config>,
 ) -> birdnet_web::state::AppState {
-    let path = cli
+    let classifier_path = classifier_label_path(cli, config);
+    let metadata_path = cli
         .metadata_labels
         .clone()
         .or_else(|| config?.get("METADATA_LABELS_PATH").map(PathBuf::from));
-    let Some(path) = path else {
-        tracing::info!(
-            "no metadata label file configured: species pages will not link to eBird (the geomodel's label file supplies the species codes)"
-        );
+
+    let mut sources: Vec<PathBuf> = Vec::with_capacity(2);
+    if let Some(p) = classifier_path {
+        sources.push(p);
+    }
+    if let Some(p) = metadata_path
+        && !sources.contains(&p)
+    {
+        sources.push(p);
+    }
+
+    if sources.is_empty() {
+        tracing::info!("no label files configured: species pages will not link to eBird");
         return state;
-    };
-    match birdnet_core::inference::labels::LabelSet::load(&path) {
-        Ok(labels) => {
-            let codes: Vec<(String, String)> = labels
-                .species_codes()
-                .map(|(sci, code)| (sci.to_string(), code.to_string()))
-                .collect();
-            tracing::info!(
-                path = %path.display(),
-                species_with_code = codes.len(),
-                "eBird species codes loaded for the species page link"
-            );
-            state.with_species_codes(codes)
-        }
-        Err(e) => {
-            tracing::warn!(
-                path = %path.display(),
-                error = %e,
-                "metadata label file could not be read: species pages will not link to eBird"
-            );
-            state
+    }
+
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut codes: Vec<(String, String)> = Vec::new();
+    for path in &sources {
+        match birdnet_core::inference::labels::LabelSet::load(path) {
+            Ok(labels) => {
+                let mut added = 0_usize;
+                for (sci, code) in labels.species_codes() {
+                    if seen.insert(sci.to_ascii_lowercase()) {
+                        codes.push((sci.to_owned(), code.to_owned()));
+                        added += 1;
+                    }
+                }
+                if added > 0 {
+                    tracing::info!(
+                        path = %path.display(),
+                        species_with_code = added,
+                        "eBird species codes loaded for the species page link"
+                    );
+                }
+            }
+            Err(e) => {
+                tracing::warn!(
+                    path = %path.display(),
+                    error = %e,
+                    "label file could not be read: skipping it for eBird species links"
+                );
+            }
         }
     }
+    state.with_species_codes(codes)
 }
 
 /// Load the taxonomy the species pages browse by (`G-15`), from the
@@ -442,6 +490,7 @@ pub fn init_taxonomy(
                             class: l.class.clone(),
                             order: l.order.clone(),
                             genus: l.genus().map(ToOwned::to_owned),
+                            inat_id: l.inat_id.clone(),
                         },
                     )
                 })
@@ -529,13 +578,33 @@ pub fn run_verify_extension(
 ) -> Result<(), Box<dyn std::error::Error>> {
     use birdnet_behavioral::connection::AnalyticsDb;
 
-    let dir = std::env::temp_dir().join("birdnet-verify-extension");
-    std::fs::create_dir_all(&dir)
-        .map_err(|e| format!("could not create {}: {e}", dir.display()))?;
-    let path = dir.join("verify.duckdb");
-    // A stale file from a previous run would still work, but starting clean
-    // keeps the check honest about what a fresh station sees.
-    let _ = std::fs::remove_file(&path);
+    /// RAII guard for `--verify-extension`'s temporary database directory so
+    /// every invocation removes its scratch files on both success and failure.
+    struct VerifyTempDir(PathBuf);
+    impl Drop for VerifyTempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    let dir_path = std::env::temp_dir().join(format!(
+        "birdnet-verify-extension-{}-{nanos:x}",
+        std::process::id()
+    ));
+    let mut builder = std::fs::DirBuilder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt as _;
+        builder.mode(0o700);
+    }
+    builder
+        .create(&dir_path)
+        .map_err(|e| format!("could not create {}: {e}", dir_path.display()))?;
+    let _guard = VerifyTempDir(dir_path.clone());
+    let path = dir_path.join("verify.duckdb");
 
     let mut adb = AnalyticsDb::open(&path).map_err(|e| format!("DuckDB error: {e}"))?;
     let engine = adb
@@ -709,6 +778,34 @@ mod tests {
         cli.metadata_labels = Some(dir.path().join("missing.txt"));
         let state = init_species_codes(test_state(), &cli, None);
         assert_eq!(state.ebird_species_code("Buteo albonotatus"), None);
+    }
+
+    #[test]
+    fn species_codes_load_from_v301_classifier_csv_even_when_geomodel_v4_tsv_uses_birdnet_ids() {
+        let dir = tempfile::tempdir().unwrap();
+        let v301_csv = dir.path().join("birdnet-v3_labels.csv");
+        let geomodel_tsv = dir.path().join("birdnet-v3-geomodel_labels.tsv");
+        std::fs::write(
+            &v301_csv,
+            "idx;birdnet_id;ebird_code;class;order;sci_name;com_name\n\
+             0;BN00001;eurbla;Aves;Passeriformes;Turdus merula;Eurasian Blackbird\n\
+             1;BN00002;tawowl1;Aves;Strigiformes;Strix aluco;Tawny Owl\n",
+        )
+        .unwrap();
+        std::fs::write(
+            &geomodel_tsv,
+            "BN00001\tTurdus merula\tEurasian Blackbird\n\
+             BN00002\tStrix aluco\tTawny Owl\n",
+        )
+        .unwrap();
+
+        let cfg = config_with(&[
+            ("LABELS_PATH", v301_csv.to_str().unwrap()),
+            ("METADATA_LABELS_PATH", geomodel_tsv.to_str().unwrap()),
+        ]);
+        let state = init_species_codes(test_state(), &default_cli(), Some(&cfg));
+        assert_eq!(state.ebird_species_code("Turdus merula"), Some("eurbla"));
+        assert_eq!(state.ebird_species_code("Strix aluco"), Some("tawowl1"));
     }
 
     // ── init_site_name ─────────────────────────────────────────────────
@@ -1004,5 +1101,122 @@ mod tests {
             std::path::Path::new(":memory:"),
         );
         assert!(state.image_cache().is_some());
+    }
+
+    #[test]
+    fn image_cache_falls_back_to_wikipedia_when_flickr_key_missing_and_respects_offline() {
+        let tmp = tempfile::tempdir().unwrap();
+        let db_path = tmp.path().join("birds.db");
+        let mut offline_cli = default_cli();
+        offline_cli.offline = true;
+        let state = init_image_cache(test_state(), &offline_cli, None, &db_path);
+        assert!(
+            state.image_cache().is_none(),
+            "--offline disables image cache"
+        );
+
+        // Misconfigured Flickr (no API key) falls back to Wikipedia rather than None.
+        let cli = default_cli();
+        let cfg = config_with(&[
+            ("IMAGE_CACHE_DIR", tmp.path().to_str().unwrap()),
+            ("IMAGE_PROVIDER", "flickr"),
+        ]);
+        let state = init_image_cache(test_state(), &cli, Some(&cfg), &db_path);
+        assert!(
+            state.image_cache().is_some(),
+            "misconfigured Flickr should fall back to Wikipedia"
+        );
+    }
+
+    #[test]
+    fn observed_names_reads_stored_species_and_handles_missing_table() {
+        let state = test_state();
+        state.with_db(|conn| {
+            conn.execute(
+                "INSERT INTO detections \
+                 (Date, Time, Sci_Name, Com_Name, Confidence, Lat, Lon, Cutoff, Week, Sens, Overlap, File_Name) \
+                 VALUES ('2026-06-01', '08:00:00', 'Pica pica', 'Eurasian Magpie', 0.9, 51.5, 0.0, 0.5, 22, 1.0, 0.0, 'm.wav')",
+                [],
+            )
+            .unwrap();
+        });
+        let names = super::observed_names(&state);
+        assert_eq!(
+            names,
+            vec![("Pica pica".to_owned(), "Eurasian Magpie".to_owned())]
+        );
+
+        // Dropped species_summary + detections tables degrade gracefully to an empty Vec.
+        state.with_db(|conn| {
+            conn.execute("DROP TABLE species_summary", []).unwrap();
+            conn.execute("DROP TABLE detections", []).unwrap();
+        });
+        assert!(super::observed_names(&state).is_empty());
+    }
+
+    #[test]
+    fn init_species_codes_and_taxonomy_parse_v3_csv_and_skip_missing_files() {
+        let tmp = tempfile::tempdir().unwrap();
+        let csv = tmp.path().join("v3_labels.csv");
+        std::fs::write(
+            &csv,
+            "idx;birdnet_id;sci_name;com_name;ebird_code;class;order;inat_id\n\
+             0;BN00001;Pica pica;Eurasian Magpie;eurmag1;Aves;Passeriformes;8232\n",
+        )
+        .unwrap();
+        let cfg = config_with(&[
+            ("LABELS_PATH", csv.to_str().unwrap()),
+            (
+                "METADATA_LABELS_PATH",
+                tmp.path().join("missing_meta.txt").to_str().unwrap(),
+            ),
+        ]);
+        let cli = default_cli();
+        let state = super::init_species_codes(test_state(), &cli, Some(&cfg));
+        assert_eq!(state.ebird_species_code("Pica pica"), Some("eurmag1"));
+        let state = super::init_taxonomy(state, &cli, Some(&cfg));
+        let taxon = state.taxon("Pica pica").expect("taxonomy loaded");
+        assert_eq!(taxon.class.as_deref(), Some("Aves"));
+        assert_eq!(taxon.order.as_deref(), Some("Passeriformes"));
+        assert_eq!(taxon.inat_id.as_deref(), Some("8232"));
+
+        // Unreadable classifier label file leaves taxonomy empty without erroring.
+        let bad_cfg =
+            config_with(&[("LABELS_PATH", tmp.path().join("nope.csv").to_str().unwrap())]);
+        let state = super::init_taxonomy(test_state(), &cli, Some(&bad_cfg));
+        assert!(state.taxon("Pica pica").is_none());
+    }
+
+    #[cfg(feature = "analytics")]
+    #[test]
+    fn build_state_with_analytics_respects_opt_out_and_explicit_path() {
+        let tmp = tempfile::tempdir().unwrap();
+        let db = tmp.path().join("birds.db");
+        let server_cfg = birdnet_web::server::ServerConfig {
+            addr: "127.0.0.1:0".parse().unwrap(),
+            db_path: db,
+        };
+
+        // 1. Empty --analytics-db opts out without creating a DuckDB file.
+        let mut opt_out_cli = default_cli();
+        opt_out_cli.analytics_db = Some(std::path::PathBuf::new());
+        let state = super::build_state_with_analytics(&opt_out_cli, None, &server_cfg)
+            .expect("opt-out succeeds");
+        assert!(!state.has_analytics());
+        assert!(!tmp.path().join("birds.duckdb").exists());
+
+        // 2. Explicit --analytics-db opens DuckDB analytics.
+        let analytics_file = tmp.path().join("custom.duckdb");
+        let mut cli = default_cli();
+        cli.analytics_db = Some(analytics_file.clone());
+        let state = super::build_state_with_analytics(&cli, None, &server_cfg)
+            .expect("explicit analytics path succeeds");
+        assert!(state.has_analytics());
+        assert!(analytics_file.exists());
+
+        // 3. run_refresh_extension refuses when no analytics path is configured.
+        let err = super::run_refresh_extension(&default_cli(), None)
+            .expect_err("unconfigured analytics path must fail");
+        assert!(err.to_string().contains("no analytics database configured"));
     }
 }

@@ -67,10 +67,12 @@ fn v24_reproduces_birdnet_pi_on_the_magpie_recording() {
         labels,
         ModelConfig {
             sensitivity: DEFAULT_SENSITIVITY,
+            sensitivity_explicit: true,
             confidence_threshold: 0.0,
             top_n: 10,
             num_threads: 2,
             output_scale: None,
+            ..ModelConfig::default()
         },
     )
     .expect("model");
@@ -84,7 +86,6 @@ fn v24_reproduces_birdnet_pi_on_the_magpie_recording() {
     std::fs::copy(WAV, &staged).expect("stage the recording");
     let cfg = PipelineConfig {
         target_sample_rate: model.infer_sample_rate(),
-        raw_audio_input: model.expects_raw_audio(),
         chunk_duration_secs: model.recommended_chunk_secs(),
         ..PipelineConfig::default()
     };
@@ -105,7 +106,7 @@ fn v24_reproduces_birdnet_pi_on_the_magpie_recording() {
     for (chunk, pi) in chunks.iter().zip(pi_chunks) {
         let pred = model
             .predict_chunk(
-                &chunk.spectrogram.data,
+                &chunk.primary_samples,
                 "2026-06-15",
                 "10:00:00",
                 chunk.start_secs,

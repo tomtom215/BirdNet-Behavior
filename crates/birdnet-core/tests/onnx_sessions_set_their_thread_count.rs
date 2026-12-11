@@ -85,7 +85,7 @@ fn every_onnx_session_sets_its_intra_op_thread_count() {
 
     // The scan has to have seen the two sessions the station runs, or a green
     // result says nothing.
-    for expected in ["inference/model.rs", "inference/species_filter.rs"] {
+    for expected in ["inference/model/mod.rs", "inference/species_filter.rs"] {
         assert!(
             found.iter().any(|(f, _)| f.ends_with(expected)),
             "found no Session::builder(…) in {expected}; the scan is not reading the sources"

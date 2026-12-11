@@ -63,17 +63,17 @@ new_sb() { SB="$(mktemp -d)"; SANDBOXES+=("${SB}"); mkdir -p "${SB}/home"; : >"$
 MAC() { printf '%s/home/Library/Application Support/birdnet-behavior' "$1"; }
 conf() { grep -E "^$2=" "$(MAC "$1")/birdnet.conf" | tail -n 1 | cut -d= -f2-; }
 
-echo "=== M1. no options: BirdNET V2.4 and its range filter ==="
+echo "=== M1. no options: BirdNET+ V3.0.1 and Geomodel V4.0 ==="
 new_sb
 run_macos "${SB}"
 rc=$?
 [ "${rc}" -eq 0 ] && pass "the setup succeeded" || { fail "exit ${rc}"; sed 's/^/        /' "${SB}/out.log"; }
 M="$(MAC "${SB}")/models"
-[ "$(conf "${SB}" MODEL_PATH)" = "${M}/birdnet-v24.onnx" ] && pass "MODEL_PATH is the V2.4 model" || fail "MODEL_PATH is '$(conf "${SB}" MODEL_PATH)'"
-[ "$(conf "${SB}" LABELS_PATH)" = "${M}/birdnet-v24_labels.txt" ] && pass "LABELS_PATH is the V2.4 labels" || fail "LABELS_PATH is '$(conf "${SB}" LABELS_PATH)'"
-[ "$(conf "${SB}" METADATA_MODEL_PATH)" = "${M}/birdnet-v24-range-v2.onnx" ] && pass "METADATA_MODEL_PATH is the range filter, live" || fail "METADATA_MODEL_PATH is '$(conf "${SB}" METADATA_MODEL_PATH)'"
-if grep -qx "INSTALL-MODEL birdnet-v24 dir=${M}" "${SB}/requests.log" && grep -qx "INSTALL-MODEL birdnet-v24-range-v2 dir=${M}" "${SB}/requests.log" \
-    && [ -s "${M}/birdnet-v24.onnx" ] && [ -s "${M}/birdnet-v24-range-v2.onnx" ]; then
+[ "$(conf "${SB}" MODEL_PATH)" = "${M}/birdnet-v3.onnx" ] && pass "MODEL_PATH is the V3.0.1 model" || fail "MODEL_PATH is '$(conf "${SB}" MODEL_PATH)'"
+[ "$(conf "${SB}" LABELS_PATH)" = "${M}/birdnet-v3_labels.csv" ] && pass "LABELS_PATH is the V3.0.1 labels" || fail "LABELS_PATH is '$(conf "${SB}" LABELS_PATH)'"
+[ "$(conf "${SB}" METADATA_MODEL_PATH)" = "${M}/birdnet-v3-geomodel.onnx" ] && pass "METADATA_MODEL_PATH is the geomodel, live" || fail "METADATA_MODEL_PATH is '$(conf "${SB}" METADATA_MODEL_PATH)'"
+if grep -qx "INSTALL-MODEL birdnet-v3 dir=${M}" "${SB}/requests.log" && grep -qx "INSTALL-MODEL birdnet-v3-geomodel dir=${M}" "${SB}/requests.log" \
+    && [ -s "${M}/birdnet-v3.onnx" ] && [ -s "${M}/birdnet-v3-geomodel.onnx" ]; then
     pass "the binary was asked for both, into the models directory, and wrote them"
 else
     fail "binary calls: $(tr '\n' ';' <"${SB}/requests.log")"
@@ -81,18 +81,18 @@ fi
 ! grep -q 'CHILD-SAW' "${SB}/requests.log" && pass "the binary is run without the installer's own BIRDNET_* settings" || fail "the binary saw: $(grep CHILD-SAW "${SB}/requests.log" | tr '\n' ' ')"
 if grep -q 'downloads on first run' "${SB}/out.log"; then fail "the output still says a model 'downloads on first run'"; else pass "and nothing claims the model downloads by itself"; fi
 
-echo "=== M2. counterpart: birdnet-v3 is the V3.0 preview, with its geomodel ==="
+echo "=== M2. counterpart: birdnet-v24 is BirdNET V2.4, with its range filter ==="
 new_sb
-REQUEST=birdnet-v3 run_macos "${SB}"
+REQUEST=birdnet-v24 run_macos "${SB}"
 M="$(MAC "${SB}")/models"
-[ "$(conf "${SB}" MODEL_PATH)" = "${M}/birdnet-v3.onnx" ] && [ "$(conf "${SB}" LABELS_PATH)" = "${M}/birdnet-v3_labels.csv" ] \
-    && pass "MODEL_PATH and LABELS_PATH are the V3.0 files" || fail "MODEL_PATH='$(conf "${SB}" MODEL_PATH)' LABELS_PATH='$(conf "${SB}" LABELS_PATH)'"
-[ "$(conf "${SB}" METADATA_MODEL_PATH)" = "${M}/birdnet-v3-geomodel.onnx" ] && [ "$(conf "${SB}" METADATA_LABELS_PATH)" = "${M}/birdnet-v3-geomodel_labels.txt" ] \
-    && pass "the geomodel and its labels are live: a V3.0 Mac has its occurrence filter" \
+[ "$(conf "${SB}" MODEL_PATH)" = "${M}/birdnet-v24.onnx" ] && [ "$(conf "${SB}" LABELS_PATH)" = "${M}/birdnet-v24_labels.txt" ] \
+    && pass "MODEL_PATH and LABELS_PATH are the V2.4 files" || fail "MODEL_PATH='$(conf "${SB}" MODEL_PATH)' LABELS_PATH='$(conf "${SB}" LABELS_PATH)'"
+[ "$(conf "${SB}" METADATA_MODEL_PATH)" = "${M}/birdnet-v24-range-v2.onnx" ] && [ -z "$(conf "${SB}" METADATA_LABELS_PATH)" ] \
+    && pass "the V2.4 range filter is live with no labels line" \
     || fail "METADATA_MODEL_PATH='$(conf "${SB}" METADATA_MODEL_PATH)' METADATA_LABELS_PATH='$(conf "${SB}" METADATA_LABELS_PATH)'"
-if [ "$(grep -c '^INSTALL-MODEL' "${SB}/requests.log")" = 2 ] && grep -qx "INSTALL-MODEL birdnet-v3 dir=${M}" "${SB}/requests.log" \
-    && grep -qx "INSTALL-MODEL birdnet-v3-geomodel dir=${M}" "${SB}/requests.log"; then
-    pass "the binary was asked for birdnet-v3 and birdnet-v3-geomodel"
+if [ "$(grep -c '^INSTALL-MODEL' "${SB}/requests.log")" = 2 ] && grep -qx "INSTALL-MODEL birdnet-v24 dir=${M}" "${SB}/requests.log" \
+    && grep -qx "INSTALL-MODEL birdnet-v24-range-v2 dir=${M}" "${SB}/requests.log"; then
+    pass "the binary was asked for birdnet-v24 and birdnet-v24-range-v2"
 else
     fail "binary calls: $(tr '\n' ';' <"${SB}/requests.log")"
 fi
@@ -108,7 +108,7 @@ REQUEST=birdnet-v24 run_macos "${SB}"
 
 echo "=== M3b. a kept config of ours: its models re-checked, and a filter now there switched on ==="
 new_sb
-FLOW_FAIL_RANGE=1 run_macos "${SB}"
+REQUEST=birdnet-v24 FLOW_FAIL_RANGE=1 run_macos "${SB}"
 M="$(MAC "${SB}")/models"
 grep -qE "^# METADATA_MODEL_PATH=${M}/birdnet-v24-range-v2.onnx\$" "$(MAC "${SB}")/birdnet.conf" \
     && pass "precondition: the first run left the filter commented out" || fail "precondition: $(grep METADATA "$(MAC "${SB}")/birdnet.conf")"
@@ -137,12 +137,12 @@ run_macos "${SB}"
 
 echo "=== M4. an install that fails: the config names the files, and the run ends loudly with 75 ==="
 new_sb
-FLOW_FAIL_MODEL=1 FLOW_FAIL_RANGE=1 run_macos "${SB}"
+FLOW_FAIL_V3_MODEL=1 FLOW_FAIL_GEO=1 run_macos "${SB}"
 rc=$?
 M="$(MAC "${SB}")/models"
 [ "${rc}" -eq 0 ] && pass "the setup carried on" || fail "exit ${rc}"
-[ "$(conf "${SB}" MODEL_PATH)" = "${M}/birdnet-v24.onnx" ] && pass "MODEL_PATH still names the V2.4 model, ready for a retry" || fail "MODEL_PATH is '$(conf "${SB}" MODEL_PATH)'"
-[ -z "$(conf "${SB}" METADATA_MODEL_PATH)" ] && pass "the range filter is not claimed" || fail "a range filter that is not on disk is live"
+[ "$(conf "${SB}" MODEL_PATH)" = "${M}/birdnet-v3.onnx" ] && pass "MODEL_PATH still names the V3.0.1 model, ready for a retry" || fail "MODEL_PATH is '$(conf "${SB}" MODEL_PATH)'"
+[ -z "$(conf "${SB}" METADATA_MODEL_PATH)" ] && pass "the geomodel is not claimed" || fail "a geomodel that is not on disk is live"
 grep -q 'detects nothing until they are installed' "${SB}/out.log" \
     && pass "the output says nothing detects until the files are installed" || fail "the failure was not explained"
 # The whole macOS run, through main, as the operator starts it.
@@ -157,7 +157,7 @@ new_sb
     flow_write_stub_binary "${SB}/bin/birdnet-behavior"
     uname() { [ "${1:-}" = "-s" ] && echo Darwin || command uname "$@"; }
     macos_install() { macos_setup_config_and_agent "${SB}/bin/birdnet-behavior"; }
-    FLOW_FAIL_MODEL=1 main
+    FLOW_FAIL_V3_MODEL=1 main
 ) >"${SB}/out.log" 2>&1
 rc=$?
 [ "${rc}" -eq 75 ] && pass "the macOS run exits 75 (installed, not detecting), as Linux's does" || fail "the macOS run exited ${rc}, not 75"

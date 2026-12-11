@@ -55,9 +55,6 @@ fn real_starts(overlap: f32) -> (Vec<f32>, f32) {
         // therefore exercises the same boundary arithmetic while skipping a mel
         // transform per chunk, which is the difference between this file
         // costing a second and costing a minute and a half. Checked rather than
-        // assumed: a probe ran both branches at all four overlaps and the start
-        // vectors were identical.
-        raw_audio_input: true,
         ..PipelineConfig::default()
     };
     let chunks = pipeline::process_file(&path, &cfg).expect("the bundled recording must decode");

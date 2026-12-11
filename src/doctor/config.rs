@@ -253,14 +253,44 @@ pub(super) fn check_occurrence_filter(cli: &Cli, config: Option<&Config>) -> Che
             birdnet_core::inference::vocabulary::parse_alias_file(&text).0
         });
 
+    // Live `/admin/doctor` fast path: if the running detector already loaded
+    // this exact geomodel (unchanged SHA-256 on disk vs the registered run) and
+    // both label files still parse, report active without allocating a second
+    // ONNX Runtime session inside the live process.
+    let db_path = crate::helpers::db_path_from_config(config);
+    if super::model::live_occurrence_filter_active(&model, &db_path)
+        && classifier_labels.is_some()
+        && (labels.is_none() || meta_labels.is_some())
+    {
+        let how = labels.map_or_else(
+            || " (indexed against the classifier's labels)".to_owned(),
+            |l| {
+                let mode = if birdnet_core::inference::labels::file_has_birdnet_ids(&l) {
+                    "matched by BirdNET ID"
+                } else {
+                    "matched by name"
+                };
+                format!(" ({mode} through {})", l.display())
+            },
+        );
+        return Check::pass(
+            NAME,
+            format!(
+                "active in running detector — {}{how}; loaded (reusing live session)",
+                model.display()
+            ),
+        );
+    }
+
     let mut alignment = None;
     if let Some(classifier) = classifier_labels.as_ref() {
+        let probe_cfg = species_filter_probe_config(cli, config, labels.as_deref());
         match birdnet_core::inference::species_filter::SpeciesFilter::load_with_vocabulary(
             &model,
             meta_labels,
             classifier,
             &aliases,
-            birdnet_core::inference::species_filter::SpeciesFilterConfig::default(),
+            probe_cfg,
         ) {
             Ok(filter) => alignment = filter.alignment_stats().cloned(),
             Err(e) => {
@@ -280,7 +310,14 @@ pub(super) fn check_occurrence_filter(cli: &Cli, config: Option<&Config>) -> Che
 
     let how = labels.map_or_else(
         || " (indexed against the classifier's labels)".to_owned(),
-        |l| format!(" (matched by name through {})", l.display()),
+        |l| {
+            let mode = if alignment.as_ref().is_some_and(|s| s.by_birdnet_id > 0) {
+                "matched by BirdNET ID"
+            } else {
+                "matched by name"
+            };
+            format!(" ({mode} through {})", l.display())
+        },
     );
     let loaded = if classifier_labels.is_some() {
         "; loads, and its width matches the vocabulary"
@@ -297,6 +334,22 @@ pub(super) fn check_occurrence_filter(cli: &Cli, config: Option<&Config>) -> Che
                 .map_or_else(String::new, describe_alignment)
         ),
     )
+}
+
+/// Build the `SpeciesFilterConfig` `--doctor` uses to probe the metadata model,
+/// matching the daemon's own `sf_thresh` resolution (0.10 for Geomodel V4.0,
+/// 0.03 for V2.4 range filter, or the operator's explicit `SF_THRESH`).
+fn species_filter_probe_config(
+    cli: &Cli,
+    config: Option<&Config>,
+    metadata_labels: Option<&std::path::Path>,
+) -> birdnet_core::inference::species_filter::SpeciesFilterConfig {
+    let is_geomodel_v4 =
+        metadata_labels.is_some_and(birdnet_core::inference::labels::file_has_birdnet_ids);
+    birdnet_core::inference::species_filter::SpeciesFilterConfig {
+        sf_thresh: crate::daemon::resolve_sf_thresh_for_model(cli, config, is_geomodel_v4),
+        ..birdnet_core::inference::species_filter::SpeciesFilterConfig::default()
+    }
 }
 
 /// Say which language species names will be shown in, and how much of the
@@ -320,18 +373,32 @@ pub(super) fn check_species_names(cli: &Cli, config: Option<&Config>) -> Check {
         language_from_settings(config)
             .unwrap_or_else(|| crate::helpers::language_setting(cli, config))
     };
-    let labels = cli
+    let label_text = cli
         .labels
         .clone()
         .or_else(|| config.and_then(|c| c.get("LABELS_PATH")).map(PathBuf::from))
-        .and_then(|path| birdnet_core::inference::labels::LabelSet::load(&path).ok());
-    species_names(&configured, labels.as_ref())
+        .and_then(|path| std::fs::read_to_string(&path).ok());
+    let labels = label_text
+        .as_deref()
+        .and_then(|content| birdnet_core::inference::labels::LabelSet::load_from_str(content).ok());
+    species_names_with_csv(&configured, labels.as_ref(), label_text.as_deref())
 }
 
 /// The verdict for a configured language and the classifier's label set.
+#[cfg(test)]
 fn species_names(
     configured: &str,
     labels: Option<&birdnet_core::inference::labels::LabelSet>,
+) -> Check {
+    species_names_with_csv(configured, labels, None)
+}
+
+/// The verdict for a configured language, the classifier's label set, and any
+/// multilingual V3.0.1 CSV text carried by that label file.
+fn species_names_with_csv(
+    configured: &str,
+    labels: Option<&birdnet_core::inference::labels::LabelSet>,
+    label_csv: Option<&str>,
 ) -> Check {
     use birdnet_core::i18n::{ENGLISH, LANGUAGES, LanguagePack, NameLocalizer, find_language};
 
@@ -357,7 +424,7 @@ fn species_names(
     if language.code == ENGLISH {
         return Check::pass(NAME, "shown as the classifier gives them (English)");
     }
-    let Ok(pack) = LanguagePack::bundled(language.code) else {
+    let Ok(mut pack) = LanguagePack::bundled(language.code) else {
         return Check::fail(
             NAME,
             format!(
@@ -367,7 +434,10 @@ fn species_names(
             "this is a defect in the build; please report it",
         );
     };
-    let names = NameLocalizer::new(pack, labels);
+    if let Some(csv) = label_csv {
+        pack = pack.with_csv_translations(csv, Some(configured));
+    }
+    let names = NameLocalizer::new(pack, labels).with_csv_coverage(label_csv, labels);
     names.coverage().map_or_else(
         || {
             Check::pass(
@@ -419,18 +489,25 @@ fn language_from_settings(config: Option<&Config>) -> Option<String> {
 /// is one this station cannot report at all while the filter runs, and there
 /// is nothing else that would ever say so.
 fn describe_alignment(stats: &birdnet_core::inference::vocabulary::AlignmentStats) -> String {
-    let recovered = if stats.by_common_name == 0 && stats.by_alias == 0 {
-        String::new()
-    } else {
-        format!(
-            " ({} by common name + epithet, {} by an operator alias, e.g. {})",
+    let mut parts: Vec<String> = Vec::new();
+    if stats.by_birdnet_id > 0 {
+        parts.push(format!("{} by BirdNET ID", stats.by_birdnet_id));
+    }
+    if stats.by_common_name > 0 || stats.by_alias > 0 {
+        parts.push(format!(
+            "{} by common name + epithet, {} by an operator alias, e.g. {}",
             stats.by_common_name,
             stats.by_alias,
             stats
                 .recovered_sample
                 .first()
                 .map_or("—", std::string::String::as_str)
-        )
+        ));
+    }
+    let recovered = if parts.is_empty() {
+        String::new()
+    } else {
+        format!(" ({})", parts.join("; "))
     };
     format!(
         "; {} of the metadata model's {} species map onto the classifier{recovered}, {} do not, \
@@ -1938,6 +2015,59 @@ mod occurrence_filter_gates {
                 .iter()
                 .all(|c| c.name != "Config: fallback"),
             "a good file needs no fallback line"
+        );
+    }
+
+    #[test]
+    fn describe_alignment_reports_birdnet_id_matches_when_present() {
+        let stats = birdnet_core::inference::vocabulary::AlignmentStats {
+            metadata_species: 17_612,
+            classifier_species: 11_725,
+            by_birdnet_id: 11_655,
+            by_scientific_name: 0,
+            by_common_name: 0,
+            by_alias: 0,
+            unmatched: 5_957,
+            classifier_unreachable: 70,
+            recovered_sample: Vec::new(),
+        };
+        let summary = describe_alignment(&stats);
+        assert!(summary.contains("11655 by BirdNET ID"), "{summary}");
+        assert!(
+            summary.contains("11655 of the metadata model's 17612"),
+            "{summary}"
+        );
+    }
+
+    #[test]
+    fn species_filter_probe_uses_resolved_geomodel_v4_threshold() {
+        let dir = tempfile::tempdir().unwrap();
+        let geomodel_labels = dir.path().join("birdnet-v3-geomodel_labels.txt");
+        // Geomodel V4.0 labels are tab-separated with `BN<digits>` in column 0.
+        std::fs::write(&geomodel_labels, "BN00001\tPica pica\tEurasian Magpie\n").unwrap();
+        let legacy_labels = dir.path().join("labels_v24.txt");
+        std::fs::write(&legacy_labels, "Pica pica_Eurasian Magpie\n").unwrap();
+
+        let cli = Cli::parse_tracked_from(["birdnet-behavior"]);
+        let geomodel_cfg = species_filter_probe_config(&cli, None, Some(&geomodel_labels));
+        assert!(
+            (geomodel_cfg.sf_thresh - 0.10).abs() < f32::EPSILON,
+            "Geomodel V4.0 doctor probe must use 0.10, got {}",
+            geomodel_cfg.sf_thresh
+        );
+        let legacy_cfg = species_filter_probe_config(&cli, None, Some(&legacy_labels));
+        assert!(
+            (legacy_cfg.sf_thresh - 0.03).abs() < f32::EPSILON,
+            "V2.4 doctor probe must keep 0.03, got {}",
+            legacy_cfg.sf_thresh
+        );
+        let explicit = Config::parse("SF_THRESH=0.07\n").unwrap();
+        let explicit_cfg =
+            species_filter_probe_config(&cli, Some(&explicit), Some(&geomodel_labels));
+        assert!(
+            (explicit_cfg.sf_thresh - 0.07).abs() < f32::EPSILON,
+            "explicit SF_THRESH must win over model default, got {}",
+            explicit_cfg.sf_thresh
         );
     }
 }

@@ -315,6 +315,29 @@ opt-level = 0
 # scoped to one package, because doing it workspace-wide brings the 21 GB back.
 debug = 0
 
+# Hot crypto, compression, and DSP dependencies run 20-50x slower at
+# opt-level = 0 (Argon2id alone takes 1-4s per hash in debug tests vs ~30ms
+# optimized). Compiling these leaf crates at opt-level = 3 once and caching
+# them cuts unit/integration/mutation/coverage test wall-time by minutes with
+# zero rebuild cost on workspace edits. `[profile.mutants]` inherits `dev`, so
+# mutation testing gets the same speedup automatically.
+[profile.dev.package.argon2]
+opt-level = 3
+[profile.dev.package.blake2]
+opt-level = 3
+[profile.dev.package.sha2]
+opt-level = 3
+[profile.dev.package.flate2]
+opt-level = 3
+[profile.dev.package.miniz_oxide]
+opt-level = 3
+[profile.dev.package.rubato]
+opt-level = 3
+[profile.dev.package.realfft]
+opt-level = 3
+[profile.dev.package.rustfft]
+opt-level = 3
+
 # Profile used by cargo-mutants (selected in .cargo/mutants.toml). Mutation
 # testing relinks the binary and test executables once per mutant; debug info
 # is never read in that loop and dominates the link + I/O cost (measured in

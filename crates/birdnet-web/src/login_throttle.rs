@@ -229,11 +229,22 @@ fn refusal(
 
 /// Count one failure against `ip`.
 fn charge(table: &mut Table, ip: IpAddr, now: Instant, window: Duration, max: usize) {
+    const MAX_TRACKED_IPS: usize = 8_192;
     if table.len() > PRUNE_ABOVE {
         table.retain(|_, recent| {
             expire(recent, now, window);
             !recent.is_empty()
         });
+    }
+    if table.len() >= MAX_TRACKED_IPS && !table.contains_key(&ip) {
+        // Evict the oldest-activity entry so memory remains bounded under flood.
+        if let Some(evict_ip) = table
+            .iter()
+            .min_by_key(|(_, recent)| recent.back().copied())
+            .map(|(k, _)| *k)
+        {
+            table.remove(&evict_ip);
+        }
     }
     let recent = table.entry(ip).or_default();
     expire(recent, now, window);

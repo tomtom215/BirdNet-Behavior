@@ -410,7 +410,74 @@ fn species_table() -> Vec<Species> {
             rare: true,
             intro: 287,
         },
+        // Non-bird vocal wildlife (BirdNET+ V3.0.1 multi-taxon coverage): low
+        // nocturnal weights keep the top-8 bird colour slots unchanged while
+        // giving `/species?view=wildlife`, class chips, life-list splits, and
+        // iNaturalist/GBIF links real data for every browser gate to grade.
+        Species {
+            sci: "Hyla versicolor",
+            com: "Gray Treefrog",
+            weight: 0.08,
+            base_conf: 0.81,
+            profile: Nocturnal,
+            rare: true,
+            intro: 170,
+        },
+        Species {
+            sci: "Pterophylla camellifolia",
+            com: "Common True Katydid",
+            weight: 0.06,
+            base_conf: 0.77,
+            profile: Nocturnal,
+            rare: true,
+            intro: 230,
+        },
     ]
+}
+
+/// Taxonomic metadata matching [`species_table`] so `/species` class/order
+/// chips, `/species?view=wildlife`, the life-list biodiversity split, and
+/// iNaturalist/GBIF detail links are all rendered and graded by the QA suite.
+fn seed_taxonomy() -> Vec<(String, birdnet_web::state::Taxon)> {
+    let entries: &[(&str, &str, &str, &str)] = &[
+        ("Cardinalis cardinalis", "Aves", "Passeriformes", "9083"),
+        ("Poecile atricapillus", "Aves", "Passeriformes", "144815"),
+        ("Turdus migratorius", "Aves", "Passeriformes", "12727"),
+        ("Cyanocitta cristata", "Aves", "Passeriformes", "8229"),
+        ("Zenaida macroura", "Aves", "Columbiformes", "3454"),
+        ("Spinus tristis", "Aves", "Passeriformes", "145310"),
+        ("Sitta carolinensis", "Aves", "Passeriformes", "14801"),
+        ("Melospiza melodia", "Aves", "Passeriformes", "9102"),
+        ("Baeolophus bicolor", "Aves", "Passeriformes", "144351"),
+        ("Dryobates pubescens", "Aves", "Piciformes", "558447"),
+        ("Setophaga coronata", "Aves", "Passeriformes", "145245"),
+        ("Agelaius phoeniceus", "Aves", "Passeriformes", "9744"),
+        ("Archilochus colubris", "Aves", "Apodiformes", "6394"),
+        ("Bubo virginianus", "Aves", "Strigiformes", "20044"),
+        ("Passerina ciris", "Aves", "Passeriformes", "9960"),
+        ("Hyla versicolor", "Amphibia", "Anura", "23861"),
+        (
+            "Pterophylla camellifolia",
+            "Insecta",
+            "Orthoptera",
+            "128949",
+        ),
+    ];
+    entries
+        .iter()
+        .map(|&(sci, class, order, inat)| {
+            let genus = sci.split_whitespace().next().map(ToOwned::to_owned);
+            (
+                sci.to_owned(),
+                birdnet_web::state::Taxon {
+                    class: Some(class.to_owned()),
+                    order: Some(order.to_owned()),
+                    genus,
+                    inat_id: Some(inat.to_owned()),
+                },
+            )
+        })
+        .collect()
 }
 
 /// Build a realistic capture-status snapshot for the Station Health screenshot:
@@ -702,10 +769,13 @@ fn seed(conn: &Connection, today_days: i64) {
             }
         }
 
-        // Hourly weather for the last two months, today up to the current hour.
+        // Hourly weather for the last two months, today up to the current hour
+        // (or at least `MIN_TODAY_WINDOW_SECS`, matching the detection top-up
+        // below so runs in the first hour after UTC midnight still have >= 2
+        // temperature points to draw the Today temperature line).
         if days_ago < 60 {
             let last_hour = if days_ago == 0 {
-                (cutoff_today / 3600) as usize
+                (cutoff_today.max(MIN_TODAY_WINDOW_SECS) / 3600) as usize
             } else {
                 23
             };
@@ -795,6 +865,63 @@ fn seed(conn: &Connection, today_days: i64) {
     seed_alert_rules(conn);
     seed_thresholds(conn);
     seed_audio_sources(conn);
+    seed_embeddings(conn);
+}
+
+/// Seed deterministic opt-in acoustic embeddings for the newest detection's
+/// species so the visual-QA and accessibility sweeps exercise both the
+/// Detection Detail similar-clips card and the Species Detail vocal-type
+/// clusters card (and their inline SVG).
+fn seed_embeddings(conn: &Connection) {
+    let Ok(sci_name) = conn.query_row(
+        "SELECT Sci_Name FROM detections WHERE File_Name IS NOT NULL AND File_Name != '' \
+         ORDER BY Date DESC, Time DESC LIMIT 1",
+        [],
+        |r| r.get::<_, String>(0),
+    ) else {
+        return;
+    };
+    let Ok(mut stmt) = conn.prepare(
+        "SELECT DISTINCT File_Name FROM detections \
+         WHERE Sci_Name = ?1 AND File_Name IS NOT NULL AND File_Name != '' \
+         ORDER BY Date DESC, Time DESC LIMIT 12",
+    ) else {
+        return;
+    };
+    let files: Vec<String> = stmt
+        .query_map([&sci_name], |r| r.get::<_, String>(0))
+        .ok()
+        .map_or_default(|rows| rows.flatten().collect());
+    if files.len() < 4 {
+        return;
+    }
+    // 16-dim deterministic unit vectors arranged in 3 clear acoustic clusters.
+    for (idx, file) in files.iter().enumerate() {
+        let cluster = idx % 3;
+        let mut v = [0.0_f32; 16];
+        let base = cluster * 5;
+        v[base] = 0.96;
+        v[base + 1] = 0.14 + 0.03 * ((idx / 3) as f32);
+        v[base + 2] = 0.08 * ((idx % 4) as f32);
+        let norm = v.iter().map(|x| x * x).sum::<f32>().sqrt();
+        for x in &mut v {
+            *x /= norm;
+        }
+        let bytes = birdnet_core::embeddings::encode_f16_le(&v);
+        let _ = birdnet_db::embeddings::upsert_detection_embedding(
+            conn,
+            &birdnet_db::embeddings::NewEmbedding {
+                file_name: file,
+                sci_name: &sci_name,
+                run_id: None,
+                model_id: Some("birdnet-v3"),
+                model_sha256: "fixture_v301_sha256",
+                embedding_dim: 16,
+                vector_f16: &bytes,
+                l2_norm: 1.0,
+            },
+        );
+    }
 }
 
 /// The station's location, so the sun lines and the night bands draw (see `seed`).
@@ -1833,7 +1960,9 @@ async fn main() {
     // Seed live capture-supervisor health so Station Health shows the
     // operator-grade per-source cards (this server runs no real supervisor).
     // Labels match the seeded detection sources so "detections today" merges.
-    let state = state.with_capture_status(seed_capture_status());
+    let state = state
+        .with_taxonomy(seed_taxonomy())
+        .with_capture_status(seed_capture_status());
     seed_model_health(&state);
     seed_model_state(&state, &dir.join("models"));
 
@@ -1864,6 +1993,7 @@ async fn main() {
         let learned = |name: &str, level: u8, conf: u32, expires: i64, first: i64, last: i64| {
             birdnet_db::dynamic_thresholds::LearnedThreshold {
                 sci_name: name.to_owned(),
+                model_id: None,
                 level,
                 confirmations: conf,
                 expires_at_ms: now + expires * hour,

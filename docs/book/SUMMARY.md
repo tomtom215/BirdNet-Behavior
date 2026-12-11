@@ -75,6 +75,7 @@ the manual.
 - [Design Tokens](./reference/design-tokens.md)
 - [Integrations Reference](./reference/integrations.md)
 - [Taxonomy Overlap Between Classifiers](./reference/taxonomy-overlap.md)
+- [Embedding & Individual Re-ID Benchmark](./reference/individual-reid-benchmark.md)
 - [Architecture](./reference/architecture.md)
 
 ---

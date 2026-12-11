@@ -29,14 +29,17 @@ use crate::cli::Cli;
 use crate::integrations::{AppriseHandle, EmailHandle, MqttHandle};
 
 use config::{
-    build_extraction_config, build_model_config, build_pipeline_config,
-    build_species_filter_config, resolve_required_paths, resolve_sensitivity,
-    species_lists_log_counts, species_thresholds_log_count, startup_species_thresholds,
+    build_extraction_config, build_model_config_with_explicit, build_pipeline_config,
+    build_species_filter_config, resolve_capture_embeddings_flag, resolve_confidence_for_model,
+    resolve_required_paths, resolve_sensitivity_for_model, species_lists_log_counts,
+    species_thresholds_log_count, startup_species_thresholds,
 };
 use processor::event_processor;
 
 mod config;
 
+#[cfg(test)]
+pub use config::resolve_confidence;
 /// Shared with `crate::doctor::config` and `crate::helpers::settings_overlay`
 /// so the diagnostic, the settings bridge and the detection daemon resolve
 /// these through one function each rather than their own copies. The doc on
@@ -44,8 +47,8 @@ mod config;
 /// of these rules was duplicated: a diagnostic that read the setting the
 /// runtime ignores reports on a station that does not exist.
 pub use config::{
-    clip_format, resolve_confidence, resolve_confirmation_level, resolve_f32_with_default,
-    resolve_i64_with_default, resolve_station_coords,
+    clip_format, resolve_confirmation_level, resolve_f32_with_default, resolve_i64_with_default,
+    resolve_sf_thresh_for_model, resolve_station_coords,
 };
 mod alert_cooldown;
 mod alert_rules;
@@ -370,7 +373,7 @@ pub fn start_detection_daemon(
         );
     }
 
-    let settings = Settings::resolve(cli, config, &state);
+    let settings = Settings::resolve(cli, config, &state, &labels_path);
     let planned = plan_classifiers(config, &state, &model_path, &labels_path);
     let paths = Paths {
         watch_dir,
@@ -412,6 +415,8 @@ struct Paths {
 /// line, the configuration file and the settings table.
 struct Settings {
     sensitivity: f32,
+    sensitivity_explicit: bool,
+    capture_embeddings: bool,
     /// The station's confidence threshold.
     confidence: f32,
     dynamic: birdnet_core::detection::dynamic_threshold::DynamicThresholdConfig,
@@ -445,8 +450,19 @@ impl Settings {
         cli: &Cli,
         config: Option<&birdnet_core::config::Config>,
         state: &birdnet_web::state::AppState,
+        labels_path: &std::path::Path,
     ) -> Self {
-        let confidence = resolve_confidence(config);
+        let is_v301 = birdnet_core::inference::labels::file_has_birdnet_ids(labels_path);
+        let confidence = resolve_confidence_for_model(config, is_v301);
+        let (sensitivity, sensitivity_explicit) = resolve_sensitivity_for_model(config, is_v301);
+        let metadata_labels_path = cli
+            .metadata_labels
+            .clone()
+            .or_else(|| config.and_then(|c| c.get("METADATA_LABELS_PATH").map(PathBuf::from)));
+        let is_geomodel_v4 = metadata_labels_path
+            .as_deref()
+            .is_some_and(birdnet_core::inference::labels::file_has_birdnet_ids);
+        let sf_thresh = resolve_sf_thresh_for_model(cli, config, is_geomodel_v4);
         // The classifier applies its own threshold before the pipeline sees a
         // detection, so a lowered per-species threshold reaches nothing unless
         // the model is told to run at the floor. Getting this wrong is silent:
@@ -474,7 +490,8 @@ impl Settings {
         let (species_thresholds, species_lists, species_lists_provider) = species_settings(state);
         let (latitude, longitude) = resolve_station_coords(cli, config);
         Self {
-            sensitivity: resolve_sensitivity(config),
+            sensitivity,
+            sensitivity_explicit,
             confidence,
             dynamic,
             load_confidence,
@@ -483,25 +500,14 @@ impl Settings {
                 .metadata_model
                 .clone()
                 .or_else(|| config.and_then(|c| c.get("METADATA_MODEL_PATH").map(PathBuf::from))),
-            metadata_labels_path: cli
-                .metadata_labels
-                .clone()
-                .or_else(|| config.and_then(|c| c.get("METADATA_LABELS_PATH").map(PathBuf::from))),
+            metadata_labels_path,
             // No CLI flag: this is a file an operator curates over months, not
             // something worth typing at a one-off invocation.
             species_aliases_path: config
                 .and_then(|c| c.get("SPECIES_ALIASES_PATH").map(PathBuf::from)),
-            sf_thresh: resolve_f32_with_default(
-                cli.sf_thresh,
-                0.03,
-                config.and_then(|c| c.get_parsed::<f32>("SF_THRESH").ok()),
-            ),
-            privacy_threshold: resolve_f32_with_default(
-                cli.privacy_threshold,
-                0.0,
-                config.and_then(|c| c.get_parsed::<f32>("PRIVACY_THRESHOLD").ok()),
-            ),
-            privacy_rank: privacy_rank(cli, config),
+            sf_thresh,
+            privacy_threshold: privacy_threshold_for_model(cli, config, is_v301),
+            privacy_rank: privacy_rank_for_model(cli, config, is_v301),
             // `0` is both the flag default and a meaningful value ("disabled"),
             // so the config key is consulted only when the flag was left alone.
             // Passing the default in rather than comparing here keeps the one
@@ -539,22 +545,64 @@ impl Settings {
             latitude,
             longitude,
             daylight: config::build_daylight_filter(cli, config, latitude, longitude),
+            capture_embeddings: {
+                let raw = std::env::var("BIRDNET_CAPTURE_EMBEDDINGS")
+                    .ok()
+                    .or_else(|| {
+                        config
+                            .and_then(|c| c.get("BIRDNET_CAPTURE_EMBEDDINGS"))
+                            .map(str::to_owned)
+                    });
+                let (enabled, warn) = resolve_capture_embeddings_flag(raw.as_deref());
+                if let Some(msg) = warn {
+                    tracing::warn!("{msg}");
+                }
+                enabled
+            },
         }
     }
 }
 
-/// `PRIVACY_RANK`: `10` is the flag default and `0` ("off") is a meaningful
-/// value, so the config key is consulted only when the flag was left alone.
+/// `PRIVACY_RANK`: explicit flag wins, then `PRIVACY_RANK` in config (or the
+/// admin UI overlay), else `0` on BirdNET+ V3.0.1 (where `Homo sapiens`'s ~1%
+/// ambient prior would mask ~99% of outdoor audio under a top-10 rank rule) or
+/// `10` on BirdNET V2.4 (BirdNET-Pi parity).
+fn privacy_rank_for_model(
+    cli: &Cli,
+    config: Option<&birdnet_core::config::Config>,
+    is_v301: bool,
+) -> usize {
+    let cli_default = i64::try_from(birdnet_core::config::DEFAULT_PRIVACY_RANK).unwrap_or(10);
+    let cli_val = i64::from(cli.privacy_rank);
+    if cli.explicit.has("privacy_rank") || cli_val != cli_default {
+        return usize::try_from(cli_val.max(0)).unwrap_or(0);
+    }
+    if let Some(cfg_val) = config.and_then(|c| c.get_parsed::<i64>("PRIVACY_RANK").ok()) {
+        return usize::try_from(cfg_val.max(0)).unwrap_or(0);
+    }
+    birdnet_core::config::default_privacy_rank_for_v301(is_v301)
+}
+
+/// `PRIVACY_THRESHOLD`: explicit flag wins, then `PRIVACY_THRESHOLD` in config
+/// (or the admin UI overlay), else `0.25` on BirdNET+ V3.0.1 (calibrated
+/// probability rule replacing V2.4's top-10 rank rule) or `0.0` on V2.4.
+fn privacy_threshold_for_model(
+    cli: &Cli,
+    config: Option<&birdnet_core::config::Config>,
+    is_v301: bool,
+) -> f32 {
+    if cli.explicit.has("privacy_threshold") || cli.privacy_threshold.abs() > f32::EPSILON {
+        return cli.privacy_threshold;
+    }
+    if let Some(cfg_val) = config.and_then(|c| c.get_parsed::<f32>("PRIVACY_THRESHOLD").ok()) {
+        return cfg_val;
+    }
+    birdnet_core::config::default_privacy_threshold_for_v301(is_v301)
+}
+
+#[cfg(test)]
 fn privacy_rank(cli: &Cli, config: Option<&birdnet_core::config::Config>) -> usize {
-    usize::try_from(
-        crate::daemon::config::resolve_i64_with_default(
-            i64::from(cli.privacy_rank),
-            i64::try_from(birdnet_core::config::DEFAULT_PRIVACY_RANK).unwrap_or(10),
-            config.and_then(|c| c.get_parsed::<i64>("PRIVACY_RANK").ok()),
-        )
-        .max(0),
-    )
-    .unwrap_or(birdnet_core::config::DEFAULT_PRIVACY_RANK)
+    privacy_rank_for_model(cli, config, false)
 }
 
 /// The per-species thresholds, the operator's include/exclude lists, and the
@@ -566,8 +614,11 @@ fn species_settings(
     birdnet_core::inference::species_filter::SpeciesLists,
     birdnet_core::inference::species_filter::SpeciesListsProvider,
 ) {
-    let (species_thresholds, thresholds_warning) =
-        startup_species_thresholds(state.with_db(birdnet_db::sqlite::get_species_threshold_map));
+    let (species_thresholds, thresholds_warning) = startup_species_thresholds(
+        state
+            .with_db(birdnet_db::sqlite::get_scoped_species_threshold_map)
+            .map(|scoped| processor::flatten_min_thresholds(&scoped)),
+    );
     if let Some(warning) = thresholds_warning {
         tracing::warn!("{warning}");
     }
@@ -689,7 +740,15 @@ fn daemon_config(
         primary_output_scale: primary.output_scale,
         model_routes: routes,
         pipeline: build_pipeline_config(watch_dir, settings.overlap),
-        model: build_model_config(settings.sensitivity, settings.load_confidence),
+        model: {
+            let mut m = build_model_config_with_explicit(
+                settings.sensitivity,
+                settings.sensitivity_explicit,
+                settings.load_confidence,
+            );
+            m.capture_embeddings = settings.capture_embeddings;
+            m
+        },
         process_existing: cli.process_existing,
         metadata_model_path: settings.metadata_model_path.clone(),
         metadata_labels_path: settings.metadata_labels_path.clone(),
@@ -807,6 +866,7 @@ fn run_and_process(
                 &state,
                 &daemon_config,
                 &settings,
+                handle.primary_sensitivity(),
                 processing.model_thresholds,
             );
             let floor = daemon_config.threshold_floor.clone();
@@ -881,11 +941,22 @@ fn run_manifest(
     state: &birdnet_web::state::AppState,
     daemon_config: &birdnet_core::detection::daemon::DaemonConfig,
     settings: &Settings,
+    executed_sensitivity: f32,
     model_thresholds: std::collections::HashMap<String, f32>,
 ) -> run::RunManifest {
     run::RunManifest {
+        primary_id: daemon_config.primary_id.clone(),
         model_path: daemon_config.model_path.clone(),
         labels_path: daemon_config.labels_path.clone(),
+        extra_classifiers: daemon_config
+            .extra_models
+            .iter()
+            .map(|m| run::ExtraClassifierManifest {
+                id: m.id.clone(),
+                model_path: m.model_path.clone(),
+                labels_path: m.labels_path.clone(),
+            })
+            .collect(),
         geomodel_path: state
             .models_state()
             .occurrence_filter
@@ -894,7 +965,7 @@ fn run_manifest(
             .flatten(),
         app_version: env!("CARGO_PKG_VERSION"),
         confidence: f64::from(settings.confidence),
-        sensitivity: f64::from(settings.sensitivity),
+        sensitivity: f64::from(executed_sensitivity),
         overlap: f64::from(settings.overlap),
         sf_thresh: f64::from(settings.sf_thresh),
         lat: settings.latitude,
@@ -1060,6 +1131,76 @@ mod settings_tests {
         );
     }
 
+    #[test]
+    fn v301_uses_calibrated_privacy_threshold_and_disables_rank_rule_by_default() {
+        // V3.0.1 defaults: rank=0 (avoids masking 99% of outdoor windows where
+        // Homo sapiens sits at ~0.5% prior in ranks 4-9), threshold=0.25.
+        assert_eq!(privacy_rank_for_model(&cli(&[]), None, true), 0);
+        assert!(
+            (privacy_threshold_for_model(&cli(&[]), None, true)
+                - birdnet_core::config::DEFAULT_V3_PRIVACY_THRESHOLD)
+                .abs()
+                < f32::EPSILON
+        );
+        // V2.4 defaults remain BirdNET-Pi's rank=10, threshold=0.0.
+        assert_eq!(privacy_rank_for_model(&cli(&[]), None, false), 10);
+        assert!(privacy_threshold_for_model(&cli(&[]), None, false).abs() < f32::EPSILON);
+
+        // Explicit config overrides still win on V3.0.1 (including disabling privacy with 0.0).
+        let custom = config("PRIVACY_RANK=5\nPRIVACY_THRESHOLD=0.0\n");
+        assert_eq!(privacy_rank_for_model(&cli(&[]), Some(&custom), true), 5);
+        assert!(privacy_threshold_for_model(&cli(&[]), Some(&custom), true).abs() < f32::EPSILON);
+
+        // Explicit CLI flags beat config on V3.0.1 (including explicit 0.0 / default rank).
+        let tracked = |args: &[&str]| {
+            Cli::parse_tracked_from(std::iter::once("birdnet-behavior").chain(args.iter().copied()))
+        };
+        assert_eq!(
+            privacy_rank_for_model(&tracked(&["--privacy-rank", "3"]), Some(&custom), true),
+            3
+        );
+        assert_eq!(
+            privacy_rank_for_model(&tracked(&["--privacy-rank", "10"]), Some(&custom), true),
+            10
+        );
+        assert!(
+            (privacy_threshold_for_model(
+                &tracked(&["--privacy-threshold", "0.4"]),
+                Some(&custom),
+                true,
+            ) - 0.4)
+                .abs()
+                < f32::EPSILON
+        );
+        let high_cfg = config("PRIVACY_THRESHOLD=0.5\n");
+        assert!(
+            privacy_threshold_for_model(
+                &tracked(&["--privacy-threshold", "0.0"]),
+                Some(&high_cfg),
+                true,
+            )
+            .abs()
+                < f32::EPSILON
+        );
+
+        // Non-explicit Cli overrides (e.g. programmatically constructed Cli in tests):
+        // values strictly above f32::EPSILON take effect, while values at or below
+        // f32::EPSILON are treated as unset and fall through to config/model defaults.
+        let mut struct_cli = cli(&[]);
+        struct_cli.privacy_threshold = 0.4;
+        assert!(
+            (privacy_threshold_for_model(&struct_cli, Some(&custom), true) - 0.4).abs()
+                < f32::EPSILON
+        );
+        struct_cli.privacy_threshold = f32::EPSILON;
+        assert!(
+            (privacy_threshold_for_model(&struct_cli, None, true)
+                - birdnet_core::config::DEFAULT_V3_PRIVACY_THRESHOLD)
+                .abs()
+                < f32::EPSILON
+        );
+    }
+
     /// Clips are cut into the folder the web serves recordings from, and stay
     /// inside their own segment exactly when either privacy rule runs (PIPE7):
     /// the default rank of 10 runs it, a rank of 0 with no score threshold
@@ -1077,7 +1218,7 @@ mod settings_tests {
             ),
         ] {
             let cli = cli(args);
-            let settings = Settings::resolve(&cli, None, &state);
+            let settings = Settings::resolve(&cli, None, &state, std::path::Path::new(""));
             let extraction = extraction_config(&cli, None, &state, &settings);
             assert_eq!(extraction.own_segment_only, own_segment, "{args:?}");
             assert_eq!(extraction.output_dir, state.recording_dir(), "{args:?}");
@@ -1103,7 +1244,7 @@ mod settings_tests {
                 "--metadata-model",
                 metadata,
             ]);
-            let settings = Settings::resolve(&cli, None, &state);
+            let settings = Settings::resolve(&cli, None, &state, &labels);
             let planned = plan_classifiers(None, &state, &model, &labels);
             publish_occurrence_source(&state, &settings, &labels, &planned);
             state

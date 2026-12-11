@@ -349,4 +349,55 @@ mod tests {
         .expect_err("an answer with no rows is not a pass");
         assert!(empty.contains("no hourly data"), "{empty}");
     }
+
+    #[tokio::test]
+    async fn notification_and_data_source_probes_handle_unconfigured_and_unreachable_targets() {
+        let empty = notification_probes(None, None);
+        assert!(empty.mqtt.is_none());
+        assert!(empty.email.is_none());
+
+        let (eb, wx) = data_source_probes(None);
+        assert!(eb.is_none());
+        if !birdnet_integrations::weather::is_enabled() {
+            assert!(wx.is_none());
+        }
+
+        // MQTT probe against a closed loopback port reports an error string cleanly.
+        let closed_port = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let mqtt =
+            birdnet_integrations::mqtt::MqttClient::new(birdnet_integrations::mqtt::MqttConfig {
+                host: "127.0.0.1".to_owned(),
+                port: closed_port,
+                ..birdnet_integrations::mqtt::MqttConfig::default()
+            });
+        let probes = notification_probes(Some(mqtt), None);
+        let mqtt_err = (probes.mqtt.expect("mqtt probe present"))()
+            .await
+            .expect_err("closed broker must fail probe");
+        assert!(!mqtt_err.is_empty());
+
+        // Email probe against an unreachable SMTP port returns Err cleanly.
+        let email_cfg = birdnet_integrations::email::EmailConfig {
+            smtp_host: "127.0.0.1".to_owned(),
+            smtp_port: closed_port,
+            username: String::new(),
+            password: String::new(),
+            from_address: "station@example.test".to_owned(),
+            to_address: "ops@example.test".to_owned(),
+            from_name: None,
+            use_starttls: false,
+            min_confidence: 0.5,
+            cooldown_secs: 60,
+        };
+        let handle = Arc::new(birdnet_integrations::email::EmailNotifier::new(email_cfg).unwrap());
+        let probes = notification_probes(None, Some(handle));
+        let email_err = (probes.email.expect("email probe present"))()
+            .await
+            .expect_err("closed SMTP port must fail probe");
+        assert!(!email_err.is_empty());
+    }
 }

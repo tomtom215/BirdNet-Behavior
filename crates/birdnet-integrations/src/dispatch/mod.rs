@@ -179,5 +179,8 @@ pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(10);
 ///
 /// Returns the underlying [`reqwest::Error`] if the client cannot be built.
 pub fn http_client() -> Result<reqwest::Client, reqwest::Error> {
-    reqwest::Client::builder().timeout(DEFAULT_TIMEOUT).build()
+    crate::egress_guard::guarded_client_builder()
+        .redirect(crate::egress_guard::same_origin_redirects())
+        .timeout(DEFAULT_TIMEOUT)
+        .build()
 }

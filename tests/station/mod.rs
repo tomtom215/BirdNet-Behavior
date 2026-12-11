@@ -343,6 +343,7 @@ impl Station {
         ) else {
             return Vec::new();
         };
+        let _ = conn.busy_timeout(Duration::from_secs(5));
         let Ok(mut stmt) =
             conn.prepare("SELECT COALESCE(File_Name, '') FROM detections ORDER BY rowid")
         else {
@@ -528,14 +529,15 @@ impl Station {
     }
 
     /// Wait until the database holds detections and has stopped gaining them
-    /// for two seconds, or `within` has passed.
+    /// for five seconds, or `within` has passed.
     ///
     /// The processor writes after the analyser counts the file, one row at a
-    /// time, and the rows of a second classifier can come after the first's;
-    /// reading at the first row would make "only the primary detected" true
-    /// by timing.
+    /// time, cutting an audio clip for each row via `ffmpeg` and committing to
+    /// SQLite WAL. On a loaded runner a WAL checkpoint or single clip cut can
+    /// pause writes for more than two seconds, so a five-second quiet window
+    /// avoids returning partway through a busy backlog.
     pub fn wait_for_detections(&self, within: Duration) -> Vec<(String, String)> {
-        const QUIET: Duration = Duration::from_secs(2);
+        const QUIET: Duration = Duration::from_secs(5);
         let deadline = Instant::now() + within;
         let mut last = (0, Instant::now());
         loop {
@@ -559,6 +561,7 @@ impl Station {
         ) else {
             return Vec::new();
         };
+        let _ = conn.busy_timeout(Duration::from_secs(5));
         let Ok(mut stmt) =
             conn.prepare("SELECT Sci_Name, COALESCE(model_id, '') FROM detections ORDER BY rowid")
         else {

@@ -11,7 +11,8 @@ use std::collections::HashMap;
 use birdnet_db::settings::{SettingsCategory, ensure_settings_table, list, set_many};
 
 use super::form::SettingsForm;
-use super::render::{render_settings_form, render_settings_page};
+use super::render::{render_settings_form_with, render_settings_page_with};
+use crate::classifier_setup::ModelDefaults;
 use crate::routes::pages::toast::{self, Toast};
 use crate::state::AppState;
 
@@ -30,8 +31,11 @@ pub async fn settings_page(
 ) -> Result<Html<String>, StatusCode> {
     state
         .run_blocking(move |state| {
+            let defaults = state.classifier_setup().model_defaults();
             Ok(Html(match load_settings_for(state, user.as_deref()) {
-                Ok(settings_map) => render_settings_page(&settings_map, state.names()),
+                Ok(settings_map) => {
+                    render_settings_page_with(&settings_map, state.names(), defaults)
+                }
                 Err(e) => crate::routes::admin::admin_shell(
                     "Settings",
                     "settings",
@@ -57,8 +61,11 @@ pub async fn settings_partial(
 ) -> Result<Html<String>, StatusCode> {
     state
         .run_blocking(move |state| {
+            let defaults = state.classifier_setup().model_defaults();
             Ok(Html(match load_settings_for(state, user.as_deref()) {
-                Ok(settings_map) => render_settings_form(&settings_map, state.names()),
+                Ok(settings_map) => {
+                    render_settings_form_with(&settings_map, state.names(), defaults)
+                }
                 Err(e) => unreadable_notice(&e),
             }))
         })
@@ -561,7 +568,13 @@ pub async fn save_settings(
     // A credential the form was shown masked comes back as the mask; put what is
     // stored back in its place before anything checks or diffs the submission.
     super::masking::resolve(&mut form, &existing);
-    let items = build_settings_items(&form, &existing, Unset::AsShownByTheForm);
+    let defaults = state.classifier_setup().model_defaults();
+    let items = build_settings_items_with_defaults(
+        &form,
+        &existing,
+        Unset::AsShownByTheForm,
+        defaults,
+    );
 
     // Reject before writing, and reject the whole submission: a partial save
     // would leave the form showing one thing and the station running another.
@@ -1168,33 +1181,38 @@ fn unchanged(
     key: &str,
     value: &str,
     unset: Unset,
+    defaults: ModelDefaults,
 ) -> bool {
     existing.get(key).map_or_else(
         || {
             value.is_empty()
-                || (unset == Unset::AsShownByTheForm && value == super::render::form_default(key))
+                || (unset == Unset::AsShownByTheForm
+                    && value == super::render::form_default_for(defaults, key))
         },
         |stored| value == stored,
     )
 }
 
 /// Convert the flat form into a list of `(key, value, category)` triples
-/// for storage.
-///
-/// Two-stage filter:
-///
-/// 1. Numeric fields run through [`birdnet_core::config::locale::normalize_decimal`]
-///    so EU-formatted values (`42,3601`) round-trip cleanly through the
-///    canonical period-form storage.
-/// 2. Fields whose normalised value matches the current DB row are
-///    skipped — without this every render-time default in the form
-///    (e.g. `night_inhibit=false`, `info_site=ebird`) would overlay
-///    over the file config / env on every save of any unrelated setting.
-#[allow(clippy::too_many_lines)]
+/// for storage using the legacy V2.4 defaults when `unset` is
+/// [`Unset::AsShownByTheForm`].
 pub(crate) fn build_settings_items(
     form: &SettingsForm,
     existing: &std::collections::HashMap<String, String>,
     unset: Unset,
+) -> Vec<(&'static str, String, SettingsCategory)> {
+    build_settings_items_with_defaults(form, existing, unset, ModelDefaults::v24())
+}
+
+/// Model-aware sibling of [`build_settings_items`] so saving on a BirdNET+
+/// V3.0.1 station skips untouched V3.0.1 defaults (`0.50`, `1.00`, `0.10`) and
+/// persists an explicit override to `0.70` instead of dropping it.
+#[allow(clippy::too_many_lines)]
+pub(crate) fn build_settings_items_with_defaults(
+    form: &SettingsForm,
+    existing: &std::collections::HashMap<String, String>,
+    unset: Unset,
+    defaults: ModelDefaults,
 ) -> Vec<(&'static str, String, SettingsCategory)> {
     let mut items: Vec<(&'static str, String, SettingsCategory)> = Vec::new();
 
@@ -1208,7 +1226,7 @@ pub(crate) fn build_settings_items(
                 } else {
                     raw.clone()
                 };
-                if !unchanged(existing, $key, &value, unset) {
+                if !unchanged(existing, $key, &value, unset, defaults) {
                     items.push(($key, value, $cat));
                 }
             }

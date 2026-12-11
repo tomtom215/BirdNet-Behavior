@@ -206,114 +206,136 @@ pub fn spawn_detection_deadman(
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
             tick.tick().await;
-
-            let db_state = state.clone();
-            let silence = tokio::task::spawn_blocking(move || {
-                db_state.with_db(|conn| {
-                    birdnet_db::sqlite::seconds_since_last_detection(conn).unwrap_or_else(|e| {
-                        tracing::debug!(error = %e, "deadman freshness query failed");
-                        None
-                    })
-                })
-            })
-            .await
-            .unwrap_or(None);
-
-            state.metrics().set_detection_silence_secs(silence);
-
-            if threshold_secs == 0 {
-                continue;
-            }
-
-            // How long the station has been listening. Only consulted when
-            // `silence` is `None` — see `transition` — so this is one extra
-            // indexed aggregate per five-minute poll on the path that would
-            // otherwise say nothing at all.
-            let effort_state = state.clone();
-            let recorded = tokio::task::spawn_blocking(move || {
-                effort_state.with_db(|conn| {
-                    birdnet_db::sqlite::total_recording_seconds(conn).unwrap_or_else(|e| {
-                        tracing::debug!(error = %e, "deadman effort query failed");
-                        None
-                    })
-                })
-            })
-            .await
-            .unwrap_or(None);
-            let now = std::time::Instant::now();
-            match transition(episode.is_some(), silence, recorded, threshold_secs) {
-                Transition::Alert {
-                    silent_hours,
-                    ever_detected,
-                } => {
-                    episode = Some(Reminders::opened_at(now));
-                    tracing::warn!(
-                        silent_hours,
-                        threshold_hours,
-                        "DETECTION DEADMAN — no detections recorded for over the configured \
-                         threshold; check microphone/stream health, gain, and the model"
-                    );
-                    outbox.queue(
-                        (),
-                        Alert::new(
-                            if ever_detected {
-                                "Station has gone quiet"
-                            } else {
-                                "Station has never detected anything"
-                            },
-                            quiet_body(silent_hours, threshold_hours, ever_detected),
-                            birdnet_integrations::apprise::NotifyType::Warning,
-                        ),
-                    );
-                }
-                Transition::StillBroken {
-                    silent_hours,
-                    ever_detected,
-                } => {
-                    // The episode is open and was announced. Say so again only
-                    // when the widening schedule says it is time.
-                    if let Some(open_for) = episode.as_mut().and_then(|r| r.due(now)) {
-                        tracing::warn!(
-                            silent_hours,
-                            threshold_hours,
-                            "DETECTION DEADMAN — still quiet; re-announcing"
-                        );
-                        outbox.queue(
-                            (),
-                            Alert::new(
-                                "Station is still quiet",
-                                still_broken(
-                                    &quiet_body(silent_hours, threshold_hours, ever_detected),
-                                    open_for,
-                                ),
-                                birdnet_integrations::apprise::NotifyType::Warning,
-                            ),
-                        );
-                    }
-                }
-                Transition::Recovered => {
-                    episode = None;
-                    tracing::info!("detection deadman recovered — detections are flowing again");
-                    outbox.queue(
-                        (),
-                        Alert::new(
-                            "Station is detecting again",
-                            "Detections have resumed after the quiet period.",
-                            birdnet_integrations::apprise::NotifyType::Info,
-                        ),
-                    );
-                }
-                Transition::None => {}
-            }
-            state
-                .metrics()
-                .set_detection_deadman(Some(episode.is_some()));
-
-            // Anything the state machine raised — this tick or an earlier one
-            // that never got out — is offered again here.
-            super::announce::flush(&mut outbox, apprise.as_ref(), &state).await;
+            poll_once(
+                &state,
+                apprise.as_ref(),
+                threshold_hours,
+                threshold_secs,
+                &mut episode,
+                &mut outbox,
+                std::time::Instant::now(),
+            )
+            .await;
         }
     });
+}
+
+/// One pass of the detection deadman loop: measure freshness (and recording
+/// effort when no detection has ever landed), advance the episode/reminder
+/// state machine, update the strict-health gauge, and flush queued alerts.
+async fn poll_once(
+    state: &AppState,
+    apprise: Option<&AppriseHandle>,
+    threshold_hours: u32,
+    threshold_secs: u64,
+    episode: &mut Option<Reminders>,
+    outbox: &mut Outbox<()>,
+    now: std::time::Instant,
+) {
+    let db_state = state.clone();
+    let silence = tokio::task::spawn_blocking(move || {
+        db_state.with_db(|conn| {
+            birdnet_db::sqlite::seconds_since_last_detection(conn).unwrap_or_else(|e| {
+                tracing::debug!(error = %e, "deadman freshness query failed");
+                None
+            })
+        })
+    })
+    .await
+    .unwrap_or(None);
+
+    state.metrics().set_detection_silence_secs(silence);
+
+    if threshold_secs == 0 {
+        return;
+    }
+
+    // How long the station has been listening. Only consulted when
+    // `silence` is `None` — see `transition` — so this is one extra
+    // indexed aggregate per five-minute poll on the path that would
+    // otherwise say nothing at all.
+    let effort_state = state.clone();
+    let recorded = tokio::task::spawn_blocking(move || {
+        effort_state.with_db(|conn| {
+            birdnet_db::sqlite::total_recording_seconds(conn).unwrap_or_else(|e| {
+                tracing::debug!(error = %e, "deadman effort query failed");
+                None
+            })
+        })
+    })
+    .await
+    .unwrap_or(None);
+    match transition(episode.is_some(), silence, recorded, threshold_secs) {
+        Transition::Alert {
+            silent_hours,
+            ever_detected,
+        } => {
+            *episode = Some(Reminders::opened_at(now));
+            tracing::warn!(
+                silent_hours,
+                threshold_hours,
+                "DETECTION DEADMAN — no detections recorded for over the configured \
+                 threshold; check microphone/stream health, gain, and the model"
+            );
+            outbox.queue(
+                (),
+                Alert::new(
+                    if ever_detected {
+                        "Station has gone quiet"
+                    } else {
+                        "Station has never detected anything"
+                    },
+                    quiet_body(silent_hours, threshold_hours, ever_detected),
+                    birdnet_integrations::apprise::NotifyType::Warning,
+                ),
+            );
+        }
+        Transition::StillBroken {
+            silent_hours,
+            ever_detected,
+        } => {
+            // The episode is open and was announced. Say so again only
+            // when the widening schedule says it is time.
+            if let Some(open_for) = episode.as_mut().and_then(|r| r.due(now)) {
+                tracing::warn!(
+                    silent_hours,
+                    threshold_hours,
+                    "DETECTION DEADMAN — still quiet; re-announcing"
+                );
+                outbox.queue(
+                    (),
+                    Alert::new(
+                        "Station is still quiet",
+                        still_broken(
+                            &quiet_body(silent_hours, threshold_hours, ever_detected),
+                            open_for,
+                        ),
+                        birdnet_integrations::apprise::NotifyType::Warning,
+                    ),
+                );
+            }
+        }
+        Transition::Recovered => {
+            *episode = None;
+            tracing::info!("detection deadman recovered — detections are flowing again");
+            outbox.queue(
+                (),
+                Alert::new(
+                    "Station is detecting again",
+                    "Detections have resumed after the quiet period.",
+                    birdnet_integrations::apprise::NotifyType::Info,
+                ),
+            );
+        }
+        Transition::None => {}
+    }
+    state
+        .metrics()
+        .set_detection_deadman(Some(episode.is_some()));
+
+    // Anything the state machine raised — this tick or an earlier one
+    // that never got out — is offered again here.
+    super::announce::flush(outbox, apprise, state).await;
 }
 
 #[cfg(test)]
@@ -498,5 +520,59 @@ mod tests {
                 ever_detected: true
             }
         );
+    }
+
+    #[tokio::test]
+    async fn poll_once_drives_alert_reminder_recovery_and_gauge_only_mode() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = AppState::new(dir.path().join("birds.db")).unwrap();
+        let mut episode = None;
+        let mut outbox = Outbox::new();
+        let t0 = std::time::Instant::now();
+
+        // 1. Threshold 0 -> gauge-only mode, never opens an episode.
+        poll_once(&state, None, 0, 0, &mut episode, &mut outbox, t0).await;
+        assert!(episode.is_none());
+
+        // 2. Empty detections + 25h recording effort -> triggers never-detected alert.
+        state.with_db(|conn| {
+            conn.execute(
+                "INSERT INTO recording_effort (date, source, seconds) VALUES ('2026-06-01', 'local', ?1)",
+                [25 * 3600_i64],
+            )
+            .unwrap();
+        });
+        poll_once(&state, None, 24, 24 * HOUR, &mut episode, &mut outbox, t0).await;
+        assert!(
+            episode.is_some(),
+            "25h effort with 0 detections opens episode"
+        );
+        assert_eq!(state.metrics().detection_deadman(), Some(true));
+
+        // 3. 25h later still silent -> reminder path executes without clearing episode.
+        let t1 = t0 + Duration::from_secs(25 * HOUR);
+        poll_once(&state, None, 24, 24 * HOUR, &mut episode, &mut outbox, t1).await;
+        assert!(episode.is_some());
+
+        // 4. Insert a fresh detection right now -> transitions to Recovered.
+        let now_utc = i64::try_from(
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_secs(),
+        )
+        .unwrap();
+        state.with_db(|conn| {
+            conn.execute(
+                "INSERT INTO detections \
+                 (Date, Time, Sci_Name, Com_Name, Confidence, Lat, Lon, Cutoff, Week, Sens, Overlap, File_Name, detected_at_utc) \
+                 VALUES ('2026-12-09', '12:00:00', 'Pica pica', 'Eurasian Magpie', 0.9, 51.5, 0.0, 0.5, 50, 1.0, 0.0, 'fresh.wav', ?1)",
+                [now_utc],
+            )
+            .unwrap();
+        });
+        poll_once(&state, None, 24, 24 * HOUR, &mut episode, &mut outbox, t1).await;
+        assert!(episode.is_none(), "fresh detection must clear episode");
+        assert_eq!(state.metrics().detection_deadman(), Some(false));
     }
 }

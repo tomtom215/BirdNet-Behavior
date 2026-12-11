@@ -77,13 +77,19 @@ pub struct Taxon {
     /// The first word of a binomial. `None` for a one-word label, whose rank
     /// the name alone does not settle.
     pub genus: Option<String>,
+    /// Canonical numeric iNaturalist taxon ID (e.g. `"6028"`), carried by
+    /// BirdNET+ V3.0.1's `inat_id` CSV column.
+    pub inat_id: Option<String>,
 }
 
 impl Taxon {
     /// Whether this carries nothing worth showing.
     #[must_use]
     pub const fn is_empty(&self) -> bool {
-        self.class.is_none() && self.order.is_none() && self.genus.is_none()
+        self.class.is_none()
+            && self.order.is_none()
+            && self.genus.is_none()
+            && self.inat_id.is_none()
     }
 }
 

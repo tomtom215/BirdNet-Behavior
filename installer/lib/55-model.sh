@@ -89,8 +89,8 @@ download_classifier() {
     info "  The binary checks each file's sha256 and size before it keeps it, resumes a"
     info "  download that drops, and tries its origins $(model_attempts) time(s) before giving up."
     case "${CLASSIFIER}" in
-        "${CLASSIFIER_V24}") info "  BirdNET is licensed CC BY-NC-SA 4.0: free to use, but not for commercial purposes." ;;
-        *)                   info "  BirdNET+ V3.0 is licensed CC BY-SA 4.0." ;;
+        "${CLASSIFIER_V24}") info "  BirdNET V2.4 is licensed CC BY-NC-SA 4.0: free to use, but not for commercial purposes." ;;
+        *)                   info "  BirdNET+ V3.0.1 is licensed Apache-2.0." ;;
     esac
 
     install -d -m 0750 -o "${SERVICE_USER}" -g "${SERVICE_USER}" "${MODEL_DIR}"
@@ -140,7 +140,7 @@ download_occurrence_filter() {
         return 0
     fi
     local what="the BirdNET V2.4 range filter v2 (~30 MB)"
-    [ "${FILTER_ID}" = "${V3_GEOMODEL_ID}" ] && what="the BirdNET geomodel (~14 MB) + labels"
+    [ "${FILTER_ID}" = "${V3_GEOMODEL_ID}" ] && what="the BirdNET+ Geomodel V4.0 (~19 MB) + labels"
 
     info "Installing ${what} with ${BINARY_NAME} --install-model ${FILTER_ID}…"
     info "  This is the species occurrence filter: it drops birds that do not"
