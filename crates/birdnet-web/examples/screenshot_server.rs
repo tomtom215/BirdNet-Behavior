@@ -769,10 +769,13 @@ fn seed(conn: &Connection, today_days: i64) {
             }
         }
 
-        // Hourly weather for the last two months, today up to the current hour.
+        // Hourly weather for the last two months, today up to the current hour
+        // (or at least `MIN_TODAY_WINDOW_SECS`, matching the detection top-up
+        // below so runs in the first hour after UTC midnight still have >= 2
+        // temperature points to draw the Today temperature line).
         if days_ago < 60 {
             let last_hour = if days_ago == 0 {
-                (cutoff_today / 3600) as usize
+                (cutoff_today.max(MIN_TODAY_WINDOW_SECS) / 3600) as usize
             } else {
                 23
             };

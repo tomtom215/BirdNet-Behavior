@@ -1435,8 +1435,9 @@ async fn today_daystrip_partial(State(state): State<AppState>) -> impl IntoRespo
         peak_clock = crate::display::clock_hour(peak_hour),
     );
     // The caption's temperature clause, kept in step with whether the line is
-    // actually drawn (`day_strip` draws it only for a non-empty `temps`).
-    let tempkey_oob = if temps.is_empty() {
+    // actually drawn (`bars::hourly` draws the temperature strip only when at
+    // least two hourly readings exist to connect a line).
+    let tempkey_oob = if temps.len() < 2 {
         r#"<span id="td-tempkey" hx-swap-oob="true"></span>"#.to_string()
     } else {
         r#"<span id="td-tempkey" hx-swap-oob="true"> · temperature runs along the bottom</span>"#
