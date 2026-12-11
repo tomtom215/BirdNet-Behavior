@@ -83,12 +83,13 @@ impl fmt::Display for ResampleError {
 
 impl std::error::Error for ResampleError {}
 
-/// Maximum supported sample-rate conversion factor (either upsampling or
-/// downsampling). Every legitimate bioacoustic conversion from 4 kHz to
-/// 192 kHz sits within 48x; rejecting extreme ratios like `48_000 -> 1` Hz
-/// stops a malformed WAV header (or extreme parameter) from allocating a
-/// multi-gigabyte windowed-sinc filter table and OOM-killing the process.
-const MAX_RESAMPLE_RATIO: f64 = 64.0;
+/// Maximum supported sample-rate conversion factor (upsampling or downsampling).
+///
+/// Every legitimate bioacoustic conversion from 4 kHz to 192 kHz sits within
+/// 48x; rejecting extreme ratios like `48_000 -> 1` Hz stops a malformed WAV
+/// header (or extreme parameter) from allocating a multi-gigabyte windowed-sinc
+/// filter table and OOM-killing the process.
+pub const MAX_RESAMPLE_RATIO: f64 = 64.0;
 
 /// Resample mono audio samples from `from_rate` to `to_rate`.
 ///
