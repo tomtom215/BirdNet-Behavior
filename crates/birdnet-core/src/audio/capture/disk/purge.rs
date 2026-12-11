@@ -533,12 +533,11 @@ mod tests {
         let species_dir = dir.path().join("By_Date/2026-03-14/Test_Bird");
         std::fs::create_dir_all(&species_dir).expect("create dirs");
 
-        for i in 0..20 {
+        for i in 0..20_u32 {
             let wav_path = species_dir.join(format!("clip_{i:02}.wav"));
             let header = create_minimal_wav_header();
             std::fs::write(&wav_path, &header).expect("write wav");
-            let mtime = filetime::FileTime::from_unix_time(1_000_000 + i64::from(i), 0);
-            filetime::set_file_mtime(&wav_path, mtime).expect("set mtime");
+            set_unix_mtime(&wav_path, 1_000_000 + u64::from(i));
         }
 
         let removed = purge_oldest_files(dir.path(), &[], &[]);
@@ -569,8 +568,7 @@ mod tests {
             let wav_path = species_dir.join(format!("clip_{i:02}.wav"));
             let header = create_minimal_wav_header();
             std::fs::write(&wav_path, &header).expect("write wav");
-            let mtime = filetime::FileTime::from_unix_time(1_000_000 + i64::from(i), 0);
-            filetime::set_file_mtime(&wav_path, mtime).expect("set mtime");
+            set_unix_mtime(&wav_path, 1_000_000 + u64::from(i));
         }
 
         // Lock the 5 oldest (clip_00 through clip_04).
@@ -599,8 +597,7 @@ mod tests {
             let name = format!("clip_{i:02}.wav");
             let wav_path = species_dir.join(&name);
             std::fs::write(&wav_path, create_minimal_wav_header()).expect("write wav");
-            let mtime = filetime::FileTime::from_unix_time(1_000_000 + i64::from(i), 0);
-            filetime::set_file_mtime(&wav_path, mtime).expect("set mtime");
+            set_unix_mtime(&wav_path, 1_000_000 + u64::from(i));
             names.push(name);
         }
 
@@ -967,11 +964,23 @@ mod tests {
         );
     }
 
+    /// Set a file's mtime to `secs` seconds after the Unix epoch.
+    fn set_unix_mtime(path: &Path, secs: u64) {
+        std::fs::File::options()
+            .write(true)
+            .open(path)
+            .expect("open file for mtime")
+            .set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(secs))
+            .expect("set mtime");
+    }
+
     /// Write `n` bytes of `.wav` at `path` with a fixed mtime (unix seconds).
     fn write_sized_wav(path: &Path, bytes: usize, mtime_secs: i64) {
         std::fs::write(path, vec![0_u8; bytes]).expect("write wav");
-        filetime::set_file_mtime(path, filetime::FileTime::from_unix_time(mtime_secs, 0))
-            .expect("set mtime");
+        set_unix_mtime(
+            path,
+            u64::try_from(mtime_secs).expect("non-negative unix mtime"),
+        );
     }
 
     #[test]

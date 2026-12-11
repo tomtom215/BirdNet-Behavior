@@ -66,8 +66,24 @@
 //! be checked here (wrong platform) and is what the registry served that day: trust
 //! on first use. The `osx_arm64` build of `behavioral` is not embedded and has no pin.
 //!
-//! The engine this was checked against reports `v2.0.0` only because
-//! `.cargo/config.toml` sets its version macros; see `RELEASING.md`.
+//! The engine this was checked against reported `v2.0.0` only because
+//! `.cargo/config.toml` set its version macros.
+//!
+//! # Moved to DuckDB v2.0.1 (2026-12-11)
+//!
+//! `libduckdb-sys` 1.20001.0 compiles DuckDB 2.0.1 (`8d78114e90`) and reports
+//! `v2.0.1` natively in `pragma_version.cpp` (no `.cargo/config.toml` macro
+//! override required). Verified on `linux_amd64`:
+//! * `icu` v2.0.1 (core-signed): loaded into this workspace's DuckDB 2.0.1 with
+//!   unsigned extensions disallowed (`CURRENT_DATE` evaluated); a copy with one
+//!   bit flipped was refused for invalid signature.
+//! * `behavioral` v0.11.0 (community-signed, `C_STRUCT / v1.2.0`): installed
+//!   and loaded via `INSTALL behavioral FROM community; LOAD behavioral` into a
+//!   private `extension_directory` with unsigned extensions disallowed; the
+//!   installed file (`629,198` bytes) was byte-identical to the CDN download.
+//! * `linux_arm64` (`behavioral`, `icu`) and `osx_arm64` (`icu`): wrong
+//!   platform for local signature load; footers checked (`C_STRUCT / v0.11.0 /
+//!   v1.2.0` and `CPP / v2.0.1 / v2.0.1`), digests pinned trust-on-first-use.
 
 /// One extension build the workspace may embed.
 pub struct Pin {
@@ -85,7 +101,7 @@ pub struct Pin {
 }
 
 /// The builds this workspace will embed. Each is the file
-/// `https://<registry>/v2.0.0/<platform>/<name>.duckdb_extension.gz`
+/// `https://<registry>/v2.0.1/<platform>/<name>.duckdb_extension.gz`
 /// decompressed; see the module header for how to add or replace one.
 pub const PINS: &[Pin] = &[
     Pin {
@@ -93,35 +109,35 @@ pub const PINS: &[Pin] = &[
         extension_version: "v0.11.0",
         version_target: "v1.2.0",
         platform: "linux_amd64",
-        sha256: "0dea2ff37388229b15caa27843da3c8267f4909e8dbdff34c936570c76d446bb",
+        sha256: "9c84c28c27ca5610cf12a249eebdadfd978a7f74a5a30b6dc23fe37cda87247f",
     },
     Pin {
         name: "behavioral",
         extension_version: "v0.11.0",
         version_target: "v1.2.0",
         platform: "linux_arm64",
-        sha256: "bd47e50d20d53f7eea2f8ca33cd186479cc7d0e59da0c301f9d6df2745e5911f",
+        sha256: "8b87194d151ae8a77785a8107bee720f114d4acd5953020919c877cfda6e328f",
     },
     Pin {
         name: "icu",
-        extension_version: "v2.0.0",
-        version_target: "v2.0.0",
+        extension_version: "v2.0.1",
+        version_target: "v2.0.1",
         platform: "linux_amd64",
-        sha256: "00bde3e0fd038af57d2ba9edd9bb8c3fb5fa2fccba664c8c6c85d940789accdb",
+        sha256: "8cbc52e96677837aa91d014e4a5dd8de216ca374a3ac41c88c044b800ee6adf3",
     },
     Pin {
         name: "icu",
-        extension_version: "v2.0.0",
-        version_target: "v2.0.0",
+        extension_version: "v2.0.1",
+        version_target: "v2.0.1",
         platform: "linux_arm64",
-        sha256: "0a6833d762561cf8a1c731a1bd6a6ec0c0593ce302804d1fab37b939d6f94450",
+        sha256: "e5081f9d02e47ada7057ba6a27aeee761cbf63ded979cd4928edd9965655125d",
     },
     Pin {
         name: "icu",
-        extension_version: "v2.0.0",
-        version_target: "v2.0.0",
+        extension_version: "v2.0.1",
+        version_target: "v2.0.1",
         platform: "osx_arm64",
-        sha256: "e58b1efa73481d2bfedc757de01b3ae47defe3c79cbe079f7471af7db212e718",
+        sha256: "8a9db06064675612c1a40ee31921ea2051c8ebbfd3fc6b4b686e01ac7121e6c5",
     },
 ];
 

@@ -161,23 +161,19 @@ A new or removed dependency needs only a regeneration.
 
 The `duckdb` pin in the root `Cargo.toml` decides which engine ships, and the
 `behavioral` and `icu` extensions embedded in the binary must be the builds made
-for it. The engine version `v2.0.0` is written out in four files — three fetch
+for it. The engine version `v2.0.1` is written out in four files — three fetch
 URLs in `ci.yml`, two in `upgrade.yml`, the two `ddb_ver` lines in `release.yml`
 and `BEHAVIORAL_EXTENSION_DUCKDB_VERSION` in the `Dockerfile` — and
 `crates/birdnet-behavioral/extension_pins.rs` pins the sha256 of each build
 (`build.rs` refuses to embed any other). `third_party/duckdb-<version>/` and its
 README table follow the engine too (`scripts/gen-third-party-licenses.py` derives the
-version from the crate's middle component, `20000` being 2.0.0). Update them together:
+version from the crate's middle component, `20001` being 2.0.1). Update them together:
 
 1. Change the version in those places.
-2. Ask the engine its own name: `SELECT version()` must print the release (`v2.0.0`),
-   with no `-dev` suffix. `libduckdb-sys` 1.20000.0 compiles the 2.0.0 release commit
-   with DuckDB's in-source fallback macros, so it called itself `v2.0.0-dev88614`,
-   named its extension directory after the commit hash (`d54cbbe3df`), and refused the
-   published `icu`; `.cargo/config.toml` sets the two version macros through
-   `CXXFLAGS`, and `the_engine_names_itself_as_a_release` fails without it. Check the
-   crate's source commit against the release's (`duckdb.__git_revision__` in the
-   official Python wheel) before trusting a relabel.
+2. Ask the engine its own name: `SELECT version()` must print the release (`v2.0.1`),
+   with no `-dev` suffix (`the_engine_names_itself_as_a_release` checks the exact
+   string; `libduckdb-sys` 1.20001.0 sets `DUCKDB_VERSION` natively in
+   `pragma_version.cpp`).
 3. Download each build and check it is genuine, with unsigned extensions disallowed (the
    default). `icu` and anything else core-signed: `LOAD '/path/icu.duckdb_extension'` in a
    `duckdb` crate connection opened with `Config::default()`, then a copy with one bit

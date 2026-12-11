@@ -9,9 +9,8 @@ id = "RUSTSEC-2026-0543"
 ignoreUntil = 2027-03-01
 reason = """
 chrono is unmaintained (informational; no vulnerability, no patched version). No workspace crate
-depends on it: it comes only through duckdb 1.20000 -> arrow 60.1 (arrow-arith, arrow-array,
-arrow-cast), and on 2026-11-22 the newest arrow-array and arrow-cast (60.2.0) still require
-chrono ^0.4.40 non-optionally, as does duckdb 1.20001.0 require arrow ^60 (crates.io API).
+depends on it: it comes only through duckdb 1.20001 -> arrow 60.2 (arrow-arith, arrow-array,
+arrow-cast), which still requires chrono ^0.4.40 non-optionally.
 Lift it when an arrow release DuckDB accepts drops chrono (the advisory recommends jiff or time).
 Mirrored in .cargo/audit.toml (no expiry) and deny.toml; this date is the one that goes red.
 """

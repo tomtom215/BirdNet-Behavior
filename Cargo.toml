@@ -65,7 +65,7 @@ tokio = { version = "1.52", features = ["full"] }
 
 # Database
 rusqlite = { version = "0.41", features = ["bundled", "backup", "limits"] }
-# `~` pins the bundled DuckDB version: the `20000` component is DuckDB 2.0.0
+# `~` pins the bundled DuckDB version: the `20001` component is DuckDB 2.0.1
 # itself (MNNPP: major, then minor and patch as two digits; 1.5.6 was `10506`),
 # and the trailing `.x` is only duckdb-rs's binding revision. It MUST be a
 # version both extension registries publish builds under, because every embed
@@ -74,31 +74,29 @@ rusqlite = { version = "0.41", features = ["bundled", "backup", "limits"] }
 # - `icu` is a C++ extension and loads only into the exact DuckDB version it
 #   was built for (`allow_extensions_metadata_mismatch` does not bypass this).
 # - `behavioral` v0.10.1 and v0.11.0 are built on DuckDB's stable C API (footer ABI
-#   `C_STRUCT`, C API v1.2.0). DuckDB 2.0.0 keeps that API at v1.5.6
-#   (`duckdb_extension.h`, read from the sources `libduckdb-sys` 1.20000.0
+#   `C_STRUCT`, C API v1.2.0). DuckDB 2.0.1 keeps that API at v1.5.6
+#   (`duckdb_extension.h`, read from the sources `libduckdb-sys` 1.20001.0
 #   compiles) and accepts any major-1 target up to it, so it loads by DuckDB's own
 #   rule (`src/main/extension.cpp`), as v0.10.0 did into 1.5.6. It does **not**
 #   follow the engine's release version any more, which is why
 #   `birdnet-behavioral` reads the engine's C API version from a table.
 #
-# The crate compiles the 2.0.0 release commit (`d54cbbe3df`, the `git_revision`
-# of the official 2.0.0 wheel) with DuckDB's fallback version macros, so unlabelled
-# it reports `v2.0.0-dev88614`, looks for extensions under the commit hash, and
-# refuses the published `icu`. `.cargo/config.toml` sets the two macros;
-# `the_engine_names_itself_as_a_release` is the gate. Measured 2026-10-28, not assumed.
+# `libduckdb-sys` 1.20001.0 compiles the 2.0.1 release commit (`8d78114e90`) with
+# `DUCKDB_VERSION = "v2.0.1"` natively set in `pragma_version.cpp`, so the
+# `.cargo/config.toml` `CXXFLAGS` relabelling workaround needed for 2.0.0 is no
+# longer required; `the_engine_names_itself_as_a_release` remains the gate.
 #
-# Verified, not assumed: the registries' `v2.0.0` artifacts for linux_amd64 and
-# linux_arm64 carry footers `C_STRUCT / v0.11.0 / v1.2.0` (behavioral; v0.10.1
-# until 2026-11-05) and
-# `CPP / v2.0.0 / v2.0.0` (icu), and `file` reports x86-64 and aarch64
-# respectively. `extension_pins.rs` records which of them could be loaded here.
+# Verified, not assumed: the registries' `v2.0.1` artifacts for linux_amd64 and
+# linux_arm64 carry footers `C_STRUCT / v0.11.0 / v1.2.0` (behavioral) and
+# `CPP / v2.0.1 / v2.0.1` (icu), and `osx_arm64` carries `CPP / v2.0.1 / v2.0.1`
+# (icu). `extension_pins.rs` records which of them could be loaded here.
 #
 # When bumping, confirm the new build actually LOADs — an HTTP 200 on the
 # version path is not sufficient, because a freshly published artifact can lag
 # and still embed the previous DuckDB version in its footer until the
 # community-extensions rebuild propagates. (The `v1.5.4` path long served a
 # byte-identical copy of the old v0.8.0/1.5.3 build.)
-duckdb = { version = "~1.20000", features = ["bundled"] }
+duckdb = { version = "~1.20001", features = ["bundled"] }
 
 # Web
 axum = { version = "0.8.9", features = ["ws", "form"] }

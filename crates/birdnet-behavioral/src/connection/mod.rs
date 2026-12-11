@@ -1765,22 +1765,18 @@ mod tests {
     ///
     /// DuckDB names its extension directory, and the version a `CPP` extension
     /// (`icu`) must have been built for, after the version string when that
-    /// string is a release and after the commit hash when it is not. `libduckdb-sys`
-    /// 1.20000.0 compiles the 2.0.0 release commit with the fallback macros, so
-    /// without the `CXXFLAGS` define in `.cargo/config.toml` this reads
-    /// `v2.0.0-dev88614`, the published `icu` build is refused, and every
-    /// date-ranged query fails. A prefix check (`starts_with("v2.0")`) passes
-    /// either way, which is why this compares the whole string. If it trips
-    /// because the pin moved, re-check the extensions as `RELEASING.md` says.
+    /// string is a release and after the commit hash when it is not. A prefix
+    /// check (`starts_with("v2.0")`) would pass even on a `-dev` snapshot,
+    /// which is why this compares the whole string. If it trips because the
+    /// pin moved, re-check the extensions as `RELEASING.md` says.
     #[test]
     fn the_engine_names_itself_as_a_release() {
         let (db, _tmp) = make_db();
         let v = db.duckdb_version().expect("version() should be readable");
         assert_eq!(
-            v, "v2.0.0",
-            "the bundled engine reports {v:?}; a `-dev` suffix means the version macros in \
-             .cargo/config.toml did not reach the libduckdb-sys build (an overriding \
-             CXXFLAGS in the environment, or a build outside this tree)"
+            v, "v2.0.1",
+            "the bundled engine reports {v:?}; a `-dev` suffix or unexpected \
+             version breaks published ICU extension loading"
         );
     }
 

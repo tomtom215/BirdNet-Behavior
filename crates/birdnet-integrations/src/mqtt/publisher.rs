@@ -346,12 +346,15 @@ fn tls_session(tls: &TlsConfig, server_name: &str) -> Result<rustls::ClientConne
     // provider that is depends on which other crate installed one first, and
     // this crate cross-compiles to aarch64 where `aws-lc-rs` needs a C
     // toolchain in the cross image.
-    let config = rustls::ClientConfig::builder_with_provider(
-        rustls::crypto::ring::default_provider().into(),
-    )
-    .with_safe_default_protocol_versions()
-    .map_err(|e| MqttError::Tls(e.to_string()))?
-    .with_root_certificates(roots);
+    #[allow(
+        deprecated,
+        reason = "ring is intentionally used over aws-lc-rs to keep aarch64 cross-compilation free of aws-lc-sys C/cmake builds"
+    )]
+    let provider = rustls::crypto::ring::default_provider().into();
+    let config = rustls::ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .map_err(|e| MqttError::Tls(e.to_string()))?
+        .with_root_certificates(roots);
     let config = match client_identity(tls)? {
         Some((chain, key)) => config
             .with_client_auth_cert(chain, key)
