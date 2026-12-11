@@ -288,25 +288,27 @@ mod tests {
     }
 
     /// A real profile of a busy thread: both formats decode, and the folded
-    /// text names the function that was busy. The thread spins past both
-    /// profiles: the timer counts CPU time, so an idle process yields no
+    /// text names the function that was busy. The thread spins until both
+    /// profiles finish: the timer counts CPU time, so an idle process yields no
     /// samples at all.
     #[test]
     fn a_profile_sees_the_busy_function() {
-        fn spin_for_the_profiler(until: std::time::Instant) -> u64 {
+        #[inline(never)]
+        fn spin_for_the_profiler(stop: &std::sync::atomic::AtomicBool) -> u64 {
             let mut x = 0_u64;
-            while std::time::Instant::now() < until {
+            while !stop.load(std::sync::atomic::Ordering::Relaxed) {
                 x = std::hint::black_box(x.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1));
             }
             x
         }
         let _serial = serial();
         let _claim = Claim::take().expect("free");
-        let spinner = std::thread::spawn(|| {
-            spin_for_the_profiler(std::time::Instant::now() + Duration::from_millis(2_500))
-        });
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let spinner_stop = std::sync::Arc::clone(&stop);
+        let spinner = std::thread::spawn(move || spin_for_the_profiler(&spinner_stop));
         let text = take_profile(Duration::from_secs(1), Format::Folded).expect("folded");
         let gz = take_profile(Duration::from_millis(500), Format::Pprof).expect("pprof");
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
         spinner.join().expect("spinner");
 
         let text = String::from_utf8(text).expect("utf-8");
