@@ -194,8 +194,10 @@ fn render_feed_row(
 }
 
 /// Render a collapsed burst of `>= 2` consecutive live-feed rows of the same
-/// species within [`crate::routes::pages::today::BURST_GAP_SECS`], expanding
-/// natively to reveal every member row on click.
+/// species within [`crate::routes::pages::today::BURST_GAP_SECS`]: the
+/// peak-confidence row renders directly at top level (keeping its species link
+/// non-nested for WCAG accessibility), followed by a native `<details>` toggle
+/// that reveals the remaining rows on click.
 fn render_feed_burst(
     html: &mut String,
     burst: &[birdnet_db::sqlite::DetectionRow],
@@ -205,29 +207,34 @@ fn render_feed_burst(
     names: &birdnet_core::i18n::NameLocalizer,
     floor: f64,
 ) {
-    let peak = crate::routes::pages::today::peak_in_burst(burst);
+    let peak_idx = crate::routes::pages::today::peak_index_in_burst(burst);
+    render_feed_row(
+        html,
+        &burst[peak_idx],
+        first_seen,
+        today,
+        fresh,
+        names,
+        floor,
+    );
+
     let newest = &burst[0];
     let oldest = &burst[burst.len() - 1];
-    let enc = simple_url_encode(&peak.com_name);
-    let shown = names.name(&peak.sci_name, &peak.com_name);
     let span = format!(
         "{}–{}",
         crate::display::clock(oldest.time.get(0..5).unwrap_or(&oldest.time)),
         crate::display::clock(newest.time.get(0..5).unwrap_or(&newest.time)),
     );
-    let fresh_cls = if fresh { " fresh bnb-rise" } else { "" };
     let n = burst.len();
+    let more = n - 1;
     let _ = write!(
         html,
-        r#"<details class="bnb-burst"><summary class="feed-row{fresh_cls} bnb-burst-summary"><span class="ago mono dp-ago">{span}</span>{avatar}<div class="who"><div class="name"><a href="/species/detail?name={enc}" class="dp-link">{name}</a> <span class="bnb-pill bnb-burst-count">×{n}</span></div><div class="sci mono">{sci}</div></div>{wave}{conf}<span class="bnb-meta bnb-burst-hint">▾</span></summary><div class="bnb-burst-items">"#,
-        avatar = avatar(&peak.com_name, shown, &peak.sci_name, ""),
-        name = escape_html(shown),
-        sci = escape_html(&peak.sci_name),
-        wave = waveform(row_seed(&peak.com_name, &peak.time), 24),
-        conf = conf_bar(peak.confidence, floor),
+        r#"<details class="bnb-burst"><summary class="bnb-burst-toggle"><span class="bnb-pill bnb-burst-count">×{n}</span><span>+{more} more in burst · <span class="mono">{span}</span></span></summary><div class="bnb-burst-items">"#,
     );
-    for d in burst {
-        render_feed_row(html, d, first_seen, today, false, names, floor);
+    for (i, d) in burst.iter().enumerate() {
+        if i != peak_idx {
+            render_feed_row(html, d, first_seen, today, false, names, floor);
+        }
     }
     html.push_str("</div></details>");
 }

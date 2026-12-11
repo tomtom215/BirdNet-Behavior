@@ -1574,24 +1574,34 @@ pub(crate) fn group_consecutive_bursts(
     groups
 }
 
+/// Index of the highest-confidence detection inside a non-empty burst slice
+/// (breaking ties toward the newest row).
+#[must_use]
+pub(crate) fn peak_index_in_burst(burst: &[birdnet_db::sqlite::DetectionRow]) -> usize {
+    let mut best_idx = 0usize;
+    for (i, row) in burst.iter().enumerate().skip(1) {
+        if row.confidence > burst[best_idx].confidence {
+            best_idx = i;
+        }
+    }
+    best_idx
+}
+
 /// Return the highest-confidence detection inside a non-empty burst slice
 /// (breaking ties toward the newest row).
+#[cfg(test)]
 #[must_use]
 pub(crate) fn peak_in_burst(
     burst: &[birdnet_db::sqlite::DetectionRow],
 ) -> &birdnet_db::sqlite::DetectionRow {
-    let mut best = &burst[0];
-    for row in &burst[1..] {
-        if row.confidence > best.confidence {
-            best = row;
-        }
-    }
-    best
+    &burst[peak_index_in_burst(burst)]
 }
 
-/// Render a burst of `>= 2` consecutive detections of the same species as a
-/// native collapsible `<details>` card showing peak confidence, count (`×N`),
-/// and time span, expanding on click to all individual detection cards.
+/// Render a burst of `>= 2` consecutive detections of the same species: the
+/// peak-confidence detection card stays at top level (so its play button,
+/// species link, and actions remain direct, non-nested interactive controls),
+/// followed by a native `<details>` disclosure strip that expands the
+/// remaining detections in the burst.
 fn render_detection_burst_card(
     html: &mut String,
     burst: &[birdnet_db::sqlite::DetectionRow],
@@ -1600,43 +1610,31 @@ fn render_detection_burst_card(
     floor: f64,
     manage: bool,
 ) {
-    let peak = peak_in_burst(burst);
+    let peak_idx = peak_index_in_burst(burst);
+    render_detection_card(html, &burst[peak_idx], locked, names, floor, manage);
+
     let newest = &burst[0];
     let oldest = &burst[burst.len() - 1];
-    let shown = names.name(&peak.sci_name, &peak.com_name);
-    let enc_name = simple_url_encode(&peak.com_name);
-    let av = avatar(&peak.com_name, shown, &peak.sci_name, "");
-    let conf = conf_bar(peak.confidence, floor);
-    let com_name = escape_html(shown);
-    let sci_name = escape_html(&peak.sci_name);
     let span = format!(
         "{}–{}",
         crate::display::clock(&oldest.time),
         crate::display::clock(&newest.time)
     );
     let n = burst.len();
+    let more = n - 1;
     let _ = write!(
         html,
         "<details class=\"bnb-burst bnb-burst-card\">\
-         <summary class=\"bnb-card tdl-card bnb-burst-summary\">\
-           {av}\
-           <div class=\"tdl-main\">\
-             <div class=\"tdl-top\">\
-               <a href=\"/species/detail?name={enc_name}\" class=\"tdl-name\">{com_name}</a>\
-               <span class=\"bnb-pill bnb-burst-count\">×{n}</span>\
-             </div>\
-             <div class=\"tdl-sub\">\
-               <span class=\"tdl-sci\">{sci_name}</span>\
-               <span class=\"tdl-time mono\">{span}</span>\
-             </div>\
-           </div>\
-           {conf}\
-           <span class=\"bnb-meta bnb-burst-hint\">Expand</span>\
+         <summary class=\"bnb-burst-toggle\">\
+           <span class=\"bnb-pill bnb-burst-count\">×{n}</span>\
+           <span>+{more} more in burst · <span class=\"mono\">{span}</span></span>\
          </summary>\
          <div class=\"bnb-burst-items\">",
     );
-    for d in burst {
-        render_detection_card(html, d, locked, names, floor, manage);
+    for (i, d) in burst.iter().enumerate() {
+        if i != peak_idx {
+            render_detection_card(html, d, locked, names, floor, manage);
+        }
     }
     html.push_str("</div></details>");
 }
