@@ -282,6 +282,10 @@ impl std::error::Error for TlsError {
 /// same reason `birdnet-integrations::mqtt` does: which provider the default is
 /// depends on whichever crate in the tree installed one first, and that is not
 /// a property this code should depend on.
+#[allow(
+    deprecated,
+    reason = "ring is intentionally used over aws-lc-rs to keep aarch64 cross-compilation free of aws-lc-sys C/cmake builds"
+)]
 fn provider() -> Arc<rustls::crypto::CryptoProvider> {
     Arc::new(rustls::crypto::ring::default_provider())
 }
@@ -1979,12 +1983,9 @@ mod tests {
         for ca in CertificateDer::pem_slice_iter(ca_pem.as_bytes()) {
             roots.add(ca.expect("parses")).expect("a usable root");
         }
-        let verifier = WebPkiServerVerifier::builder_with_provider(
-            Arc::new(roots),
-            Arc::new(rustls::crypto::ring::default_provider()),
-        )
-        .build()
-        .expect("verifier");
+        let verifier = WebPkiServerVerifier::builder_with_provider(Arc::new(roots), provider())
+            .build()
+            .expect("verifier");
         let server_name = ServerName::try_from(name).expect("a valid name").to_owned();
         verifier
             .verify_server_cert(&leaf, &[], &server_name, &[], UnixTime::now())

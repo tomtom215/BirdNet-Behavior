@@ -34,7 +34,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
-use axum::extract::{Path as UrlPath, Query, State};
+use axum::extract::{DefaultBodyLimit, Path as UrlPath, Query, State};
 use axum::http::{StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::{Json, Router, routing::get, routing::post};
@@ -62,6 +62,11 @@ const READY_POLL: Duration = Duration::from_millis(500);
 const IDLE_LIMIT: Duration = Duration::from_secs(60);
 /// How often a stream's watchdog looks.
 const WATCH_EVERY: Duration = Duration::from_secs(5);
+/// Maximum accepted JSON control payload for HLS `start`, `stop`, and
+/// `heartbeat`. Valid payloads carry only a short `session_id` (<= 64 bytes)
+/// and/or a 32-char hex `stream_token`, so 4 KiB leaves generous headroom
+/// while rejecting oversized bodies before JSON deserialization.
+const MAX_HLS_CONTROL_BODY_BYTES: usize = 4_096;
 /// A session that has not been seen in this long no longer counts as a
 /// listener in `active_clients`.
 const SESSION_LIMIT: Duration = Duration::from_secs(60);
@@ -269,6 +274,7 @@ pub fn router() -> Router<AppState> {
         .route("/streams/hls/heartbeat", post(heartbeat))
         .route("/streams/hls/status", get(status))
         .route("/streams/hls/t/{token}/{file}", get(content))
+        .layer(DefaultBodyLimit::max(MAX_HLS_CONTROL_BODY_BYTES))
 }
 
 /// The playlist's URL for a token, as upstream builds it.
@@ -306,8 +312,12 @@ struct SessionBody {
 }
 
 /// A session id from a body that may be absent or not JSON at all. Bounded,
-/// so a client cannot grow the session map with long keys.
+/// so a client cannot grow the session map with long keys or force parsing
+/// of oversized request bodies.
 fn session_of(body: &axum::body::Bytes) -> Option<String> {
+    if body.len() > MAX_HLS_CONTROL_BODY_BYTES {
+        return None;
+    }
     serde_json::from_slice::<SessionBody>(body)
         .ok()
         .and_then(|b| b.session_id)
@@ -475,6 +485,9 @@ struct HeartbeatBody {
 /// An unknown token is `{"status": "ok"}`, as upstream answers: the stream
 /// ended, and there is nothing for the client to do about it here.
 async fn heartbeat(Query(q): Query<HeartbeatQuery>, body: axum::body::Bytes) -> Response {
+    if body.len() > MAX_HLS_CONTROL_BODY_BYTES {
+        return (StatusCode::PAYLOAD_TOO_LARGE, "Heartbeat body too large").into_response();
+    }
     let Ok(beat) = serde_json::from_slice::<HeartbeatBody>(&body) else {
         return (StatusCode::BAD_REQUEST, "Invalid heartbeat format").into_response();
     };
@@ -813,5 +826,31 @@ mod tests {
         );
         let long = format!(r#"{{"session_id":"{}"}}"#, "x".repeat(65));
         assert_eq!(session_of(&axum::body::Bytes::from(long)), None, "too long");
+        let padded = format!(
+            r#"{{"session_id":"tab-1","pad":"{}"}}"#,
+            "a".repeat(MAX_HLS_CONTROL_BODY_BYTES)
+        );
+        assert_eq!(
+            session_of(&axum::body::Bytes::from(padded)),
+            None,
+            "oversized body must be ignored before parsing"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_oversized_heartbeat_body_is_refused() {
+        let padded = format!(
+            r#"{{"stream_token":"tok","pad":"{}"}}"#,
+            "a".repeat(MAX_HLS_CONTROL_BODY_BYTES)
+        );
+        let resp = heartbeat(
+            Query(HeartbeatQuery {
+                disconnect: None,
+                status: None,
+            }),
+            axum::body::Bytes::from(padded),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::PAYLOAD_TOO_LARGE);
     }
 }

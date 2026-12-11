@@ -176,6 +176,15 @@ struct ImportOutcome {
     rejected: Vec<String>,
 }
 
+/// Maximum accepted byte length of a pasted rule-set JSON document.
+/// 512 KiB comfortably accommodates hundreds of hand-edited rules while
+/// rejecting oversized inputs before JSON deserialization.
+const MAX_IMPORT_JSON_BYTES: usize = 512 * 1024;
+
+/// Maximum combined number of detection and metric rules accepted in a single
+/// import request.
+const MAX_IMPORT_RULES: usize = 500;
+
 /// Decide what an import would do, without touching the database.
 ///
 /// Separated from the handler so the partial-success behaviour — some rules in,
@@ -191,11 +200,23 @@ fn plan_import(
     ),
     String,
 > {
+    if json.len() > MAX_IMPORT_JSON_BYTES {
+        return Err(format!(
+            "rule set exceeds the {} KiB import size limit",
+            MAX_IMPORT_JSON_BYTES / 1024
+        ));
+    }
     let set: RuleSet = serde_json::from_str(json).map_err(|e| e.to_string())?;
     if set.version > EXPORT_VERSION {
         return Err(format!(
             "this rule set is version {} but this station understands up to {EXPORT_VERSION}",
             set.version
+        ));
+    }
+    let total_rules = set.rules.len().saturating_add(set.metric_rules.len());
+    if total_rules > MAX_IMPORT_RULES {
+        return Err(format!(
+            "rule set contains {total_rules} rules, exceeding the maximum of {MAX_IMPORT_RULES} per import"
         ));
     }
 
@@ -1980,6 +2001,26 @@ mod tests {
         // Counterpart, so "refuse everything" would not pass the gate above.
         let json = rule_set_json(r#"{"name":"x","action":"log"}"#);
         assert_eq!(plan_import(&json).expect("accepted").2.added, 1);
+    }
+
+    #[test]
+    fn an_oversized_rule_set_is_refused_before_parsing() {
+        let oversized = format!(
+            r#"{{"version":1,"redacted":true,"rules":[{{"name":"{}","action":"log"}}]}}"#,
+            "a".repeat(MAX_IMPORT_JSON_BYTES)
+        );
+        let err = plan_import(&oversized).expect_err("oversized payload must be refused");
+        assert!(err.contains("size limit"), "{err}");
+    }
+
+    #[test]
+    fn a_rule_set_with_too_many_rules_is_refused() {
+        let many = std::iter::repeat_n(r#"{"name":"r","action":"log"}"#, MAX_IMPORT_RULES + 1)
+            .collect::<Vec<_>>()
+            .join(",");
+        let json = rule_set_json(&many);
+        let err = plan_import(&json).expect_err("excessive rule count must be refused");
+        assert!(err.contains("exceeding the maximum"), "{err}");
     }
 
     #[test]

@@ -167,14 +167,17 @@ fn client_config(state_dir: &std::path::Path) -> Arc<rustls::ClientConfig> {
     for cert in rustls_pki_types::CertificateDer::pem_slice_iter(&pem) {
         roots.add(cert.expect("parse CA")).expect("trust CA");
     }
+    #[allow(
+        deprecated,
+        reason = "ring is intentionally used over aws-lc-rs to keep aarch64 cross-compilation free of aws-lc-sys C/cmake builds"
+    )]
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
     Arc::new(
-        rustls::ClientConfig::builder_with_provider(Arc::new(
-            rustls::crypto::ring::default_provider(),
-        ))
-        .with_safe_default_protocol_versions()
-        .expect("protocol versions")
-        .with_root_certificates(roots)
-        .with_no_client_auth(),
+        rustls::ClientConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .expect("protocol versions")
+            .with_root_certificates(roots)
+            .with_no_client_auth(),
     )
 }
 

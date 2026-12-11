@@ -167,14 +167,17 @@ fn tls_broker(cert: &Cert) -> (String, Received) {
             .expect("parse cert");
     let key = rustls_pki_types::PrivateKeyDer::from_pem_file(cert.key_path()).expect("read key");
 
-    let config = rustls::ServerConfig::builder_with_provider(
-        rustls::crypto::ring::default_provider().into(),
-    )
-    .with_safe_default_protocol_versions()
-    .expect("protocol versions")
-    .with_no_client_auth()
-    .with_single_cert(certs, key)
-    .expect("server config");
+    #[allow(
+        deprecated,
+        reason = "ring is intentionally used over aws-lc-rs to keep aarch64 cross-compilation free of aws-lc-sys C/cmake builds"
+    )]
+    let provider = rustls::crypto::ring::default_provider().into();
+    let config = rustls::ServerConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .expect("protocol versions")
+        .with_no_client_auth()
+        .with_single_cert(certs, key)
+        .expect("server config");
 
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
     let addr = listener.local_addr().expect("addr").to_string();

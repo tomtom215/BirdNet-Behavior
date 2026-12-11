@@ -137,6 +137,10 @@ fn mutual_tls_broker(pki: &Pki) -> (String, mpsc::Receiver<Seen>) {
     for c in rustls_pki_types::CertificateDer::pem_file_iter(pki.path("ca.pem")).expect("ca") {
         roots.add(c.expect("ca cert")).expect("add root");
     }
+    #[allow(
+        deprecated,
+        reason = "ring is intentionally used over aws-lc-rs to keep aarch64 cross-compilation free of aws-lc-sys C/cmake builds"
+    )]
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     let verifier = rustls::server::WebPkiClientVerifier::builder_with_provider(
         Arc::new(roots),
@@ -290,7 +294,10 @@ fn a_certificate_with_someone_elses_key_is_refused_before_connecting() {
     let MqttError::Tls(msg) = err else {
         panic!("expected a TLS configuration error, got {err:?}");
     };
-    assert!(msg.contains("do not match"), "{msg}");
+    assert!(
+        msg.contains("do not match"),
+        "expected mismatched certificate/key error"
+    );
 }
 
 #[test]

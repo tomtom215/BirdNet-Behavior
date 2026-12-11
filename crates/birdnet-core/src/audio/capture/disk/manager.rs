@@ -931,6 +931,16 @@ mod tests {
         );
     }
 
+    /// Set a file's mtime to `secs` seconds after the Unix epoch.
+    fn set_unix_mtime(path: &std::path::Path, secs: u64) {
+        std::fs::File::options()
+            .write(true)
+            .open(path)
+            .expect("open file for mtime")
+            .set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(secs))
+            .expect("set mtime");
+    }
+
     /// PR-1 / S-3: the lease the daemon holds while reading a segment is what
     /// the stream drain consults; the segment survives exactly while the
     /// guard is alive.
@@ -940,8 +950,7 @@ mod tests {
         for name in ["reading.wav", "done.wav"] {
             let p = dir.path().join(name);
             std::fs::write(&p, vec![0_u8; 128]).expect("write");
-            filetime::set_file_mtime(&p, filetime::FileTime::from_unix_time(1_000_000, 0))
-                .expect("mtime");
+            set_unix_mtime(&p, 1_000_000);
         }
         let table = crate::detection::daemon::InFlight::new();
         let manager = DiskManager::new(DiskManagerConfig {
@@ -987,8 +996,7 @@ mod tests {
         for name in ["locked.wav", "unlocked.wav"] {
             let p = dir.path().join(name);
             std::fs::write(&p, vec![0_u8; 128]).expect("write");
-            filetime::set_file_mtime(&p, filetime::FileTime::from_unix_time(1_000_000, 0))
-                .expect("mtime");
+            set_unix_mtime(&p, 1_000_000);
         }
         let manager = DiskManager::new(DiskManagerConfig {
             monitored_dir: dir.path().to_path_buf(),
@@ -1019,8 +1027,7 @@ mod tests {
         for name in ["locked.wav", "unlocked.wav"] {
             let p = dir.path().join(name);
             std::fs::write(&p, vec![0_u8; 128]).expect("write");
-            filetime::set_file_mtime(&p, filetime::FileTime::from_unix_time(1_000_000, 0))
-                .expect("mtime");
+            set_unix_mtime(&p, 1_000_000);
         }
         let manager = DiskManager::new(DiskManagerConfig {
             monitored_dir: dir.path().to_path_buf(),
@@ -1067,8 +1074,7 @@ mod tests {
         for name in ["old_a.wav", "old_b.wav"] {
             let p = dir.path().join(name);
             std::fs::write(&p, vec![0_u8; 128]).expect("write");
-            filetime::set_file_mtime(&p, filetime::FileTime::from_unix_time(1_000_000, 0))
-                .expect("mtime");
+            set_unix_mtime(&p, 1_000_000);
         }
         std::fs::write(dir.path().join("fresh.wav"), vec![0_u8; 128]).expect("write");
 
@@ -1095,11 +1101,7 @@ mod tests {
                     "Eurasian_Robin-85-2026-03-01-birdnet-06:00:{i:02}.wav"
                 ));
                 std::fs::write(&p, create_minimal_wav_header()).expect("write clip");
-                filetime::set_file_mtime(
-                    &p,
-                    filetime::FileTime::from_unix_time(1_000_000 + i64::from(i), 0),
-                )
-                .expect("mtime");
+                set_unix_mtime(&p, 1_000_000 + u64::from(i));
                 p
             })
             .collect()
@@ -1250,16 +1252,12 @@ mod tests {
         let species_dir = dir.path().join("By_Date/2026-03-14/Test_Bird");
         std::fs::create_dir_all(&species_dir).expect("create dirs");
 
-        for i in 0..5 {
+        for i in 0..5_u32 {
             let wav_path = species_dir.join(format!("clip_{i}.wav"));
             let header = create_minimal_wav_header();
             std::fs::write(&wav_path, &header).expect("write wav");
             // Stagger modification times so we have a deterministic oldest.
-            filetime::set_file_mtime(
-                &wav_path,
-                filetime::FileTime::from_unix_time(1_000_000 + i64::from(i), 0),
-            )
-            .expect("set mtime");
+            set_unix_mtime(&wav_path, 1_000_000 + u64::from(i));
         }
         let config = DiskManagerConfig {
             monitored_dir: dir.path().to_path_buf(),
