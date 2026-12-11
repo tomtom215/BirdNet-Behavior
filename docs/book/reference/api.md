@@ -47,7 +47,7 @@ curl http://localhost:8502/api/v2/health
         "primary": true,
         "model_path": "/data/model/birdnet-v24.onnx",
         "labels_path": "/data/model/birdnet-v24_labels.txt",
-        "status": { "state": "judging", "sources": [], "unrouted_sources": true }
+        "status": { "state": "judging", "routing": "all_sources", "sources": [], "unrouted_sources": true }
       }
     ],
     "occurrence_filter": { "state": "active", "candidates": 137 }

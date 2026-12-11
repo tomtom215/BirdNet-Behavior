@@ -3851,7 +3851,7 @@ a.spp-inherit    { color: inherit; }
 .occ-h { font-family: var(--font-display); font-size: var(--fs-title); font-weight: var(--fw-regular); margin: 0 0 var(--space-10); }
 .occ-note { margin: 0; }
 .occ-basis { margin: 0; max-width: 72ch; }
-.occ-answer, .occ-admitted { display: flex; flex-direction: column; gap: var(--space-10); }
+.occ-answer, .occ-admitted, .occ-near { display: flex; flex-direction: column; gap: var(--space-10); }
 .occ-card-head { display: flex; align-items: center; justify-content: space-between; gap: var(--space-12); flex-wrap: wrap; }
 .occ-name { font-size: var(--fs-lg); margin: 0; overflow-wrap: anywhere; }
 .occ-sci { margin: var(--space-2) 0 0; }
@@ -3862,12 +3862,14 @@ a.spp-inherit    { color: inherit; }
 .occ-facts dd { margin: 0; font-variant-numeric: tabular-nums; font-size: var(--fs-lg); }
 /* The way from "Held back" to the Always allowed list, for whoever can change it (UIR-37). */
 .occ-allow { margin: var(--space-10) 0 0; }
-.occ-count { margin: 0; }
+.occ-count, .occ-showing { margin: 0; }
+.occ-count a, .occ-showing a, .occ-near-name a { text-decoration: underline; text-underline-offset: 2px; }
+.occ-more-actions { display: flex; flex-wrap: wrap; gap: var(--space-8); align-items: center; margin: 0; }
 /* Name and number a column apart read as two lists; columns keep each pair
    together and use the width a desktop has. */
 .occ-list { list-style: none; margin: 0; padding: 0; column-width: 22rem; column-gap: var(--space-32); }
 .occ-list li { display: flex; justify-content: space-between; align-items: baseline; gap: var(--space-12); padding: var(--space-8) 0; border-bottom: var(--bw) solid var(--hairline); break-inside: avoid; }
-.occ-li-name { min-width: 0; overflow-wrap: anywhere; }
+.occ-li-name, .occ-near-name { min-width: 0; overflow-wrap: anywhere; }
 .occ-li-pct { font-variant-numeric: tabular-nums; white-space: nowrap; }
 
 /* list */

@@ -175,3 +175,68 @@ async fn without_script_the_next_page_is_a_page() {
     assert!(page.contains("Fixture warbler 026"), "{page}");
     assert!(!page.contains("Fixture warbler 025"), "{page}");
 }
+
+#[tokio::test]
+async fn visible_range_exact_remaining_show_all_and_near_threshold_work() {
+    let (_dir, state) = station();
+    // Add a borderline held-back species just below the 0.03 threshold.
+    let mut species: Vec<OccurrenceScore> = (1..=ADMITTED)
+        .map(|n| OccurrenceScore {
+            scientific_name: format!("Fixturus avis{n:03}"),
+            common_name: format!("Fixture warbler {n:03}"),
+            probability: 0.9 - f32::from(u16::try_from(n).expect("small")) * 0.005,
+            admitted: true,
+        })
+        .collect();
+    species.push(OccurrenceScore {
+        scientific_name: "Regulus ignicapilla".to_owned(),
+        common_name: "Common Firecrest".to_owned(),
+        probability: 0.024,
+        admitted: false,
+    });
+    state.set_occurrence_source(Arc::new(FixedOccurrence::answering(OccurrenceReport {
+        latitude: 52.52,
+        longitude: 13.405,
+        week: 22,
+        threshold: 0.03,
+        species,
+    })));
+
+    // Page 1: visible range count, exact remaining count, Show all link, near-threshold link.
+    let (status, page) = get(&state, "/species/occurrence?week=22", false).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(page.contains("Showing 1–25 of 137"), "{page}");
+    assert!(page.contains("Show the next 25 (112 remaining)"), "{page}");
+    assert!(page.contains("Show all 137"), "{page}");
+    assert!(page.contains("Near threshold (1 held back)"), "{page}");
+
+    // Penultimate page (offset=100, shown 101–125): only 12 remain, button says 12 not 25.
+    let (_, penult) = get(&state, "/species/occurrence?week=22&offset=100", false).await;
+    assert!(penult.contains("Showing 101–125 of 137"), "{penult}");
+    assert!(penult.contains("Show the next 12</a>"), "{penult}");
+    assert!(!penult.contains("Show the next 25"), "{penult}");
+
+    // Show all: renders all 137 admitted rows and offers a link back to paged view.
+    let (_, all_page) = get(&state, "/species/occurrence?week=22&all=1", false).await;
+    assert_eq!(rows(&all_page), ADMITTED);
+    assert!(all_page.contains("Showing 1–137 of 137"), "{all_page}");
+    assert!(!all_page.contains("Show the next"), "{all_page}");
+
+    // Near threshold view: shows the borderline excluded species with lookup link.
+    let (_, near_page) = get(&state, "/species/occurrence?week=22&view=near", false).await;
+    assert!(near_page.contains("Common Firecrest"), "{near_page}");
+    assert!(
+        near_page.contains("Regulus+ignicapilla") || near_page.contains("Regulus%20ignicapilla"),
+        "{near_page}"
+    );
+
+    // Huge offset must not overflow.
+    let (status, oob_page) = get(
+        &state,
+        &format!("/species/occurrence?week=22&offset={}", usize::MAX),
+        false,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(oob_page.contains("Back to the start"), "{oob_page}");
+}

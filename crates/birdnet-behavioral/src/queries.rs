@@ -275,7 +275,8 @@ const fn then_source(scope: &SourceScope) -> &'static str {
 /// and each session carries its source (the seventh column, NULL when pooled).
 pub fn sessionize_sql(params: &SessionizeParams) -> String {
     let species_filter = params.species.as_ref().map_or_else(String::new, |s| {
-        format!("AND Com_Name = '{}'", s.replace('\'', "''"))
+        let escaped = s.replace('\'', "''");
+        format!("AND (Com_Name = '{escaped}' OR Sci_Name = '{escaped}')")
     });
     let scope = &params.scope;
     let (inner_source, outer_source, group_source) = if scope.partition_by_source {
@@ -873,12 +874,19 @@ fn adjacent_species_sql(
     )
 }
 
-/// Render an ordered list of `Com_Name = '…'` boolean conditions, escaping
-/// embedded quotes, joined for use as variadic arguments.
+/// Render an ordered list of `(Com_Name = '…' OR Sci_Name = '…')` boolean
+/// conditions, escaping embedded quotes, joined for use as variadic arguments.
+///
+/// Matching both columns ensures scientific names (e.g. `Turdus merula`) and
+/// common names across model vocabularies (V2.4 `Eurasian Blackbird` vs V3.0.1
+/// `Common Blackbird`) resolve consistently.
 fn species_conditions(species: &[String]) -> String {
     species
         .iter()
-        .map(|s| format!("Com_Name = '{}'", s.replace('\'', "''")))
+        .map(|s| {
+            let escaped = s.replace('\'', "''");
+            format!("(Com_Name = '{escaped}' OR Sci_Name = '{escaped}')")
+        })
         .collect::<Vec<_>>()
         .join(",\n                ")
 }
@@ -1155,7 +1163,7 @@ mod tests {
             scope: SourceScope::default(),
         };
         let sql = sessionize_sql(&params);
-        assert!(sql.contains("AND Com_Name = 'European Robin'"));
+        assert!(sql.contains("AND (Com_Name = 'European Robin' OR Sci_Name = 'European Robin')"));
         assert!(sql.contains("INTERVAL '15 MINUTE'"));
         assert!(sql.contains("LIMIT 50"));
     }
@@ -1182,9 +1190,23 @@ mod tests {
         assert!(sql.contains("window_funnel("));
         assert!(sql.contains("'strict_increase',"));
         assert!(sql.contains("Com_Name = 'European Robin'"));
+        assert!(sql.contains("Sci_Name = 'European Robin'"));
         assert!(sql.contains("BETWEEN 4 AND 8"));
         // Conditions are variadic, not wrapped in an array literal.
         assert!(!sql.contains("[Com_Name"));
+    }
+
+    #[test]
+    fn species_conditions_match_scientific_or_common_name() {
+        let params = PatternParams {
+            species_sequence: vec!["Erithacus rubecula".into(), "Turdus merula".into()],
+            ..PatternParams::default()
+        };
+        let sql = sequence_count_sql(&params);
+        assert!(
+            sql.contains("(Com_Name = 'Turdus merula' OR Sci_Name = 'Turdus merula')"),
+            "{sql}"
+        );
     }
 
     #[test]

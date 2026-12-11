@@ -736,10 +736,7 @@ mod tests {
     /// memory) is not one a restart mends.
     #[test]
     fn only_a_reader_left_without_its_file_wants_a_restart() {
-        let judging = ClassifierStatus::Judging {
-            sources: Vec::new(),
-            unrouted_sources: false,
-        };
+        let judging = ClassifierStatus::judging(Vec::new(), false, false);
         let active = FilterState::Active { candidates: None };
         let healthy = models(DetectorState::Running, judging.clone(), active.clone());
         let p = Path::new("/m/perch-v2.onnx");
@@ -1346,20 +1343,14 @@ mod tests {
                     primary: true,
                     model_path: primary_model.clone(),
                     labels_path: Some(primary_labels.clone()),
-                    status: ClassifierStatus::Judging {
-                        sources: Vec::new(),
-                        unrouted_sources: false,
-                    },
+                    status: ClassifierStatus::judging(Vec::new(), false, false),
                 },
                 ClassifierState {
                     id: "perch-v2".into(),
                     primary: false,
                     model_path: extra_model.clone(),
                     labels_path: Some(extra_labels.clone()),
-                    status: ClassifierStatus::Judging {
-                        sources: Vec::new(),
-                        unrouted_sources: false,
-                    },
+                    status: ClassifierStatus::judging(Vec::new(), false, false),
                 },
                 ClassifierState {
                     id: "other".into(),

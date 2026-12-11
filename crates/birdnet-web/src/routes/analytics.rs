@@ -172,15 +172,137 @@ const MAX_NEXT_SPECIES_LIMIT: u32 = 1_000;
 const MAX_SPECIES_SEQUENCE: usize = 64;
 
 /// Parse a comma-separated `?species=` list into a trimmed sequence, capping the
-/// element count at [`MAX_SPECIES_SEQUENCE`]. `None` falls back to `default`.
+/// element count at [`MAX_SPECIES_SEQUENCE`]. `None` or blank falls back to `default`.
 #[cfg(feature = "analytics")]
 fn parse_species_sequence(raw: Option<String>, default: Vec<String>) -> Vec<String> {
-    raw.map_or(default, |s| {
-        s.split(',')
-            .take(MAX_SPECIES_SEQUENCE)
-            .map(|part| part.trim().to_string())
-            .collect()
-    })
+    let Some(raw) = raw.filter(|s| !s.trim().is_empty()) else {
+        return default;
+    };
+    raw.split(',')
+        .take(MAX_SPECIES_SEQUENCE)
+        .map(|part| part.trim().to_string())
+        .filter(|part| !part.is_empty())
+        .collect()
+}
+
+/// Resolve an explicit `?species=` query, or derive the station's active dawn
+/// voices from SQLite when the caller omitted `?species=` (or passed it blank).
+///
+/// Must run inside `spawn_blocking` because it reads SQLite.
+///
+/// Resolution order when `raw` is absent/blank:
+/// 1. Station's top `limit` detected species in `hour_start..=hour_end` (since
+///    `since` if given), ordered by mean earliest detection time (needs `>= 2`).
+/// 2. Station's top `limit` detected species across all hours (since `since` if
+///    given), ordered by mean earliest detection time (needs `>= 2`).
+/// 3. Canonical `(sci_name, fallback_common)` pairs resolved against any
+///    `Com_Name` already stored in the station's DB for that `Sci_Name`,
+///    otherwise using the scientific name (which DuckDB matches against both
+///    `Com_Name` and `Sci_Name`, avoiding V2.4 vs V3.0.1 common-name drift).
+#[cfg(feature = "analytics")]
+fn resolve_species_sequence(
+    state: &AppState,
+    raw: Option<String>,
+    hour_start: u32,
+    hour_end: u32,
+    since: Option<&str>,
+    limit: usize,
+    canonical: &[(&str, &str)],
+) -> Result<Vec<String>, birdnet_behavioral::connection::AnalyticsError> {
+    use rusqlite::OptionalExtension as _;
+
+    if let Some(raw_non_empty) = raw.filter(|s| !s.trim().is_empty()) {
+        return Ok(parse_species_sequence(Some(raw_non_empty), Vec::new()));
+    }
+    let pool = limit.saturating_add(2);
+    let read_err = |e: rusqlite::Error| {
+        birdnet_behavioral::connection::AnalyticsError::ExtensionLoad(format!(
+            "reading station detections for default sequence: {e}"
+        ))
+    };
+    let derived = state
+        .with_read_db(|conn| {
+            derive_station_sequence(conn, hour_start, hour_end, since, pool, limit)
+        })
+        .map_err(read_err)?;
+    if derived.len() >= 2 {
+        return Ok(derived);
+    }
+    if hour_start > 0 || hour_end < 23 {
+        let wider = state
+            .with_read_db(|conn| derive_station_sequence(conn, 0, 23, since, pool, limit))
+            .map_err(read_err)?;
+        if wider.len() >= 2 {
+            return Ok(wider);
+        }
+    }
+    // Empty/quiet window fallback: resolve each canonical scientific name to
+    // the station's stored `Com_Name` if seen historically, else the scientific
+    // name (matched against both `Com_Name` and `Sci_Name` in DuckDB).
+    state
+        .with_read_db(|conn| {
+            let mut out = Vec::with_capacity(canonical.len());
+            let mut stmt = conn
+                .prepare("SELECT Com_Name FROM detections_analytic WHERE Sci_Name = ?1 LIMIT 1")?;
+            for &(sci, _fallback) in canonical {
+                let stored = stmt
+                    .query_row(rusqlite::params![sci], |row| row.get::<_, String>(0))
+                    .optional()?;
+                out.push(stored.unwrap_or_else(|| sci.to_owned()));
+            }
+            Ok::<_, rusqlite::Error>(out)
+        })
+        .map_err(read_err)
+}
+
+/// Top `limit` voices from the station's `detections_analytic` table in
+/// `hour_start..=hour_end` (and `Date >= since` when given), ranked by total
+/// count over `pool` candidates then ordered by mean first detection time per
+/// day (earliest opening voice first).
+#[cfg(feature = "analytics")]
+fn derive_station_sequence(
+    conn: &rusqlite::Connection,
+    hour_start: u32,
+    hour_end: u32,
+    since: Option<&str>,
+    pool: usize,
+    limit: usize,
+) -> rusqlite::Result<Vec<String>> {
+    const SQL: &str = "WITH rows AS (
+            SELECT Date, Com_Name,
+                   CAST(substr(Time, 1, 2) AS REAL) * 3600
+                       + CAST(substr(Time, 4, 2) AS REAL) * 60
+                       + CAST(substr(Time, 7, 2) AS REAL) AS secs
+            FROM detections_analytic
+            WHERE length(Time) >= 8
+              AND CAST(substr(Time, 1, 2) AS INTEGER) BETWEEN ?1 AND ?2
+              AND (?3 IS NULL OR Date >= ?3)
+        ),
+        days AS (
+            SELECT Com_Name, Date, COUNT(*) AS n, MIN(secs) AS first_secs
+            FROM rows
+            GROUP BY Com_Name, Date
+        ),
+        ranked AS (
+            SELECT Com_Name, SUM(n) AS c, AVG(first_secs) AS opens_secs
+            FROM days
+            GROUP BY Com_Name
+        )
+        SELECT Com_Name FROM (
+            SELECT Com_Name, opens_secs FROM ranked ORDER BY c DESC, Com_Name ASC LIMIT ?4
+        ) ORDER BY opens_secs ASC, Com_Name ASC LIMIT ?5";
+    let mut stmt = conn.prepare(SQL)?;
+    let rows = stmt.query_map(
+        rusqlite::params![
+            i64::from(hour_start),
+            i64::from(hour_end),
+            since,
+            i64::try_from(pool).unwrap_or(i64::MAX),
+            i64::try_from(limit).unwrap_or(i64::MAX),
+        ],
+        |row| row.get::<_, String>(0),
+    )?;
+    rows.collect()
 }
 
 /// The capture sources a behavioural query reads, from `?source=` (MSC-06).
@@ -337,17 +459,29 @@ async fn funnel(
     }
 
     let default = birdnet_behavioral::types::FunnelParams::default();
-    let species_sequence = parse_species_sequence(query.species, default.species_sequence);
-
-    let params = birdnet_behavioral::types::FunnelParams {
-        species_sequence,
-        window_minutes: query.window.unwrap_or(default.window_minutes),
-        hour_start: query.hour_start.unwrap_or(default.hour_start),
-        hour_end: query.hour_end.unwrap_or(default.hour_end),
-        scope: source_scope(query.source),
-    };
+    let hour_start = query.hour_start.unwrap_or(default.hour_start);
+    let hour_end = query.hour_end.unwrap_or(default.hour_end);
+    let window_minutes = query.window.unwrap_or(default.window_minutes);
+    let scope = source_scope(query.source);
+    let raw_species = query.species;
 
     let result = tokio::task::spawn_blocking(move || {
+        let species_sequence = resolve_species_sequence(
+            &state,
+            raw_species,
+            hour_start,
+            hour_end,
+            None,
+            birdnet_behavioral::types::DEFAULT_FUNNEL_SPECIES.len(),
+            &birdnet_behavioral::types::DEFAULT_FUNNEL_SPECIES,
+        )?;
+        let params = birdnet_behavioral::types::FunnelParams {
+            species_sequence,
+            window_minutes,
+            hour_start,
+            hour_end,
+            scope,
+        };
         state
             .with_analytics_read(|adb| adb.funnel(&params))
             .unwrap_or_else(|| {
@@ -371,6 +505,14 @@ async fn funnel(
                 })),
             )
         }
+        Ok(Err(birdnet_behavioral::connection::AnalyticsError::InvalidData(msg))) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({
+                "status": "invalid_request",
+                "function": "window_funnel",
+                "error": msg,
+            })),
+        ),
         Ok(Err(e)) => extension_error("window_funnel", &e.to_string()),
         Err(e) => (
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -397,17 +539,29 @@ async fn funnel_events(
     }
 
     let default = birdnet_behavioral::types::FunnelParams::default();
-    let species_sequence = parse_species_sequence(query.species, default.species_sequence);
-
-    let params = birdnet_behavioral::types::FunnelParams {
-        species_sequence,
-        window_minutes: query.window.unwrap_or(default.window_minutes),
-        hour_start: query.hour_start.unwrap_or(default.hour_start),
-        hour_end: query.hour_end.unwrap_or(default.hour_end),
-        scope: source_scope(query.source),
-    };
+    let hour_start = query.hour_start.unwrap_or(default.hour_start);
+    let hour_end = query.hour_end.unwrap_or(default.hour_end);
+    let window_minutes = query.window.unwrap_or(default.window_minutes);
+    let scope = source_scope(query.source);
+    let raw_species = query.species;
 
     let result = tokio::task::spawn_blocking(move || {
+        let species_sequence = resolve_species_sequence(
+            &state,
+            raw_species,
+            hour_start,
+            hour_end,
+            None,
+            birdnet_behavioral::types::DEFAULT_FUNNEL_SPECIES.len(),
+            &birdnet_behavioral::types::DEFAULT_FUNNEL_SPECIES,
+        )?;
+        let params = birdnet_behavioral::types::FunnelParams {
+            species_sequence,
+            window_minutes,
+            hour_start,
+            hour_end,
+            scope,
+        };
         state
             .with_analytics_read(|adb| adb.funnel_events(&params))
             .unwrap_or_else(|| {
@@ -475,7 +629,10 @@ async fn assembly(
     }
 
     let default = birdnet_behavioral::types::FunnelParams::default();
-    let species_sequence = parse_species_sequence(query.species, default.species_sequence);
+    let hour_start = query.hour_start.unwrap_or(default.hour_start);
+    let hour_end = query.hour_end.unwrap_or(default.hour_end);
+    let scope = source_scope(query.source);
+    let raw_species = query.species;
     let windows = match query.windows {
         None => birdnet_behavioral::types::ASSEMBLY_WINDOWS.to_vec(),
         Some(raw) => {
@@ -509,17 +666,25 @@ async fn assembly(
         );
     };
 
-    let params = birdnet_behavioral::types::AssemblyParams {
-        species_sequence,
-        windows_minutes: windows,
-        hour_start: query.hour_start.unwrap_or(default.hour_start),
-        hour_end: query.hour_end.unwrap_or(default.hour_end),
-        since,
-        scope: source_scope(query.source),
-    };
-    let echo = params.clone();
-
     let result = tokio::task::spawn_blocking(move || {
+        let species_sequence = resolve_species_sequence(
+            &state,
+            raw_species,
+            hour_start,
+            hour_end,
+            Some(&since),
+            birdnet_behavioral::types::DEFAULT_FUNNEL_SPECIES.len(),
+            &birdnet_behavioral::types::DEFAULT_FUNNEL_SPECIES,
+        )?;
+        let params = birdnet_behavioral::types::AssemblyParams {
+            species_sequence,
+            windows_minutes: windows,
+            hour_start,
+            hour_end,
+            since,
+            scope,
+        };
+        let echo = params.clone();
         state
             .with_analytics_read(|adb| adb.assembly(&params))
             .unwrap_or_else(|| {
@@ -529,11 +694,12 @@ async fn assembly(
                     ),
                 )
             })
+            .map(|mornings| (mornings, echo))
     })
     .await;
 
     match result {
-        Ok(Ok(mornings)) => {
+        Ok(Ok((mornings, echo))) => {
             let total = mornings.len();
             (
                 StatusCode::OK,
@@ -649,17 +815,29 @@ async fn patterns(
     }
 
     let default = birdnet_behavioral::types::PatternParams::default();
-    let species_sequence = parse_species_sequence(query.species, default.species_sequence);
-
-    let params = birdnet_behavioral::types::PatternParams {
-        species_sequence,
-        max_gap_minutes: query.max_gap,
-        hour_start: query.hour_start.unwrap_or(default.hour_start),
-        hour_end: query.hour_end.unwrap_or(default.hour_end),
-        scope: source_scope(query.source),
-    };
+    let hour_start = query.hour_start.unwrap_or(default.hour_start);
+    let hour_end = query.hour_end.unwrap_or(default.hour_end);
+    let max_gap_minutes = query.max_gap;
+    let scope = source_scope(query.source);
+    let raw_species = query.species;
 
     let result = tokio::task::spawn_blocking(move || {
+        let species_sequence = resolve_species_sequence(
+            &state,
+            raw_species,
+            hour_start,
+            hour_end,
+            None,
+            birdnet_behavioral::types::DEFAULT_PATTERN_SPECIES.len(),
+            &birdnet_behavioral::types::DEFAULT_PATTERN_SPECIES,
+        )?;
+        let params = birdnet_behavioral::types::PatternParams {
+            species_sequence,
+            max_gap_minutes,
+            hour_start,
+            hour_end,
+            scope,
+        };
         state
             .with_analytics_read(|adb| adb.sequence_match(&params))
             .unwrap_or_else(|| {
@@ -712,17 +890,29 @@ async fn sequence_count(
     }
 
     let default = birdnet_behavioral::types::PatternParams::default();
-    let species_sequence = parse_species_sequence(query.species, default.species_sequence);
-
-    let params = birdnet_behavioral::types::PatternParams {
-        species_sequence,
-        max_gap_minutes: query.max_gap,
-        hour_start: query.hour_start.unwrap_or(default.hour_start),
-        hour_end: query.hour_end.unwrap_or(default.hour_end),
-        scope: source_scope(query.source),
-    };
+    let hour_start = query.hour_start.unwrap_or(default.hour_start);
+    let hour_end = query.hour_end.unwrap_or(default.hour_end);
+    let max_gap_minutes = query.max_gap;
+    let scope = source_scope(query.source);
+    let raw_species = query.species;
 
     let result = tokio::task::spawn_blocking(move || {
+        let species_sequence = resolve_species_sequence(
+            &state,
+            raw_species,
+            hour_start,
+            hour_end,
+            None,
+            birdnet_behavioral::types::DEFAULT_PATTERN_SPECIES.len(),
+            &birdnet_behavioral::types::DEFAULT_PATTERN_SPECIES,
+        )?;
+        let params = birdnet_behavioral::types::PatternParams {
+            species_sequence,
+            max_gap_minutes,
+            hour_start,
+            hour_end,
+            scope,
+        };
         state
             .with_analytics_read(|adb| adb.sequence_count(&params))
             .unwrap_or_else(|| {
@@ -782,17 +972,29 @@ async fn sequence_match_events(
     }
 
     let default = birdnet_behavioral::types::PatternParams::default();
-    let species_sequence = parse_species_sequence(query.species, default.species_sequence);
-
-    let params = birdnet_behavioral::types::PatternParams {
-        species_sequence,
-        max_gap_minutes: query.max_gap,
-        hour_start: query.hour_start.unwrap_or(default.hour_start),
-        hour_end: query.hour_end.unwrap_or(default.hour_end),
-        scope: source_scope(query.source),
-    };
+    let hour_start = query.hour_start.unwrap_or(default.hour_start);
+    let hour_end = query.hour_end.unwrap_or(default.hour_end);
+    let max_gap_minutes = query.max_gap;
+    let scope = source_scope(query.source);
+    let raw_species = query.species;
 
     let result = tokio::task::spawn_blocking(move || {
+        let species_sequence = resolve_species_sequence(
+            &state,
+            raw_species,
+            hour_start,
+            hour_end,
+            None,
+            birdnet_behavioral::types::DEFAULT_PATTERN_SPECIES.len(),
+            &birdnet_behavioral::types::DEFAULT_PATTERN_SPECIES,
+        )?;
+        let params = birdnet_behavioral::types::PatternParams {
+            species_sequence,
+            max_gap_minutes,
+            hour_start,
+            hour_end,
+            scope,
+        };
         state
             .with_analytics_read(|adb| adb.sequence_match_events(&params))
             .unwrap_or_else(|| {

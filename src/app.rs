@@ -139,7 +139,7 @@ async fn serve(
     let integrations =
         build_integrations(&cli, config.as_ref(), &state, addr, &tls_plan, &db.path).await;
     let state = attach_notifier(state, integrations.apprise.as_ref()).await;
-    spawn_alerting(&cli, config.as_ref(), &state, &integrations);
+    let effort_handle = spawn_alerting(&cli, config.as_ref(), &state, &integrations);
     let background = start_background(&cli, config.as_ref(), &state, capture);
     keep_last_good(&cli, &config_decision);
     let mut integrations = integrations;
@@ -198,6 +198,9 @@ async fn serve(
 
     serve_until_shutdown(listeners, app, shutdown_state, &tls_plan, addr).await;
     stop_detector(daemon_handle.as_ref()).await;
+    if let Some(effort) = effort_handle {
+        let _ = tokio::task::spawn_blocking(move || effort.flush_remaining()).await;
+    }
 
     sd_notify::stopping();
     tracing::info!("BirdNet-Behavior stopped");
@@ -815,7 +818,7 @@ fn spawn_alerting(
     config: Option<&birdnet_core::config::Config>,
     state: &birdnet_web::state::AppState,
     integrations: &Integrations,
-) {
+) -> Option<integrations::effort::EffortHandle> {
     // Start weekly report scheduler (if Apprise is configured).
     if let Some(ref apprise) = integrations.apprise {
         let schedule = helpers::resolve::setting_str(
@@ -851,8 +854,15 @@ fn spawn_alerting(
 
     // Skipped in web-only mode, where a quiet database is expected, not a
     // fault.
-    if !cli.web_only {
-        spawn_detection_watch(cli, config, state, integrations.apprise.as_ref());
+    if cli.web_only {
+        None
+    } else {
+        Some(spawn_detection_watch(
+            cli,
+            config,
+            state,
+            integrations.apprise.as_ref(),
+        ))
     }
 }
 
@@ -862,7 +872,7 @@ fn spawn_detection_watch(
     config: Option<&birdnet_core::config::Config>,
     state: &birdnet_web::state::AppState,
     apprise: Option<&integrations::AppriseHandle>,
-) {
+) -> integrations::effort::EffortHandle {
     // Detection deadman: end-to-end "is the station actually detecting?"
     // freshness gauge + once-per-episode alert. Resolution: CLI/env, then
     // the DEADMAN_HOURS config key, then the 24 h default; 0 disables the
@@ -888,7 +898,7 @@ fn spawn_detection_watch(
     // per day. A detection count divided by nothing is not an abundance,
     // and the denominator moves with the season, with downtime and with a
     // failed microphone — see `integrations::effort`.
-    integrations::spawn_effort_recorder(state.clone());
+    let effort_handle = integrations::spawn_effort_recorder(state.clone());
 
     // Acoustic health: what the microphones themselves sound like. The
     // deadman catches a station that has gone silent; nothing caught one
@@ -900,6 +910,7 @@ fn spawn_detection_watch(
     if let Some(stream_dir) = helpers::stream_dir(cli, config) {
         integrations::spawn_acoustic_health(state.clone(), stream_dir, apprise.cloned());
     }
+    effort_handle
 }
 
 /// The background threads this start runs, held until `serve` returns.

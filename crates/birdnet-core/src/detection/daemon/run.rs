@@ -708,27 +708,33 @@ impl DaemonLoop {
                 observer.dropped(path);
             }
         }
-        // The queue is what is still settling plus what this sweep will
-        // analyse (PR-2). Published once per sweep; the shed policy decides
-        // on it.
-        let queue_depth = self.pending.len() + settled.ready.len();
-        if let Some(observer) = self.throughput.as_ref() {
-            observer.queue_depth(queue_depth);
-        }
+        // Only completed, settled segments count as queued backlog: files
+        // still in `self.pending` are actively being recorded or waiting out
+        // `FILE_SETTLE`, not waiting for inference. Keeping unsettled files out
+        // prevents idle stations from reporting a constant queue depth of 1+
+        // per active source and keeps shedding gated on true backlog.
+        let settled_depth = settled.ready.len();
         let decision = self
             .shed_policy
             .as_ref()
-            .and_then(|p| p.decide(queue_depth));
-        self.note_shedding(decision, queue_depth);
-        let Some(reason) = decision else {
-            return settled.ready;
-        };
-        let (analyse, shed) = self.shedder.split(settled.ready);
-        for path in &shed {
-            tracing::debug!(file = %path.display(), reason = reason.as_str(), "segment shed");
-            if let Some(observer) = self.throughput.as_ref() {
-                observer.shed(path, reason);
+            .and_then(|p| p.decide(settled_depth));
+        self.note_shedding(decision, settled_depth);
+        let analyse = if let Some(reason) = decision {
+            let (analyse, shed) = self.shedder.split(settled.ready);
+            for path in &shed {
+                tracing::debug!(file = %path.display(), reason = reason.as_str(), "segment shed");
+                if let Some(observer) = self.throughput.as_ref() {
+                    observer.shed(path, reason);
+                }
             }
+            analyse
+        } else {
+            settled.ready
+        };
+        if analyse.is_empty()
+            && let Some(observer) = self.throughput.as_ref()
+        {
+            observer.queue_depth(0);
         }
         analyse
     }
@@ -765,8 +771,13 @@ impl DaemonLoop {
                 left.extend(ready);
                 return SweepEnd::Stop(left);
             }
-            // Keep the watchdog fed if a single sweep processes several files.
+            // Keep the watchdog fed if a single sweep processes several files,
+            // and publish the exact count of settled segments still waiting
+            // behind this one (`0` for a caught-up station).
             self.heartbeat.fetch_add(1, Ordering::Relaxed);
+            if let Some(observer) = self.throughput.as_ref() {
+                observer.queue_depth(ready.len());
+            }
             self.refresh_species_lists();
             // Stamp a correlation ID on every event we publish for this file
             // so the operator can trace one file through the entire pipeline
@@ -940,8 +951,18 @@ impl DaemonLoop {
             .collect();
         paths.sort_by(|a, b| a.0.cmp(&b.0));
 
-        let mut count = 0_u32;
+        let mut ready_existing = Vec::new();
         for (path, recently_written) in paths {
+            if recently_written {
+                self.pending.note(path, Instant::now());
+            } else {
+                ready_existing.push(path);
+            }
+        }
+
+        let mut count = 0_u32;
+        let mut ready_iter = ready_existing.into_iter();
+        while let Some(path) = ready_iter.next() {
             if stop_rx.try_recv().is_ok() {
                 tracing::info!(
                     count,
@@ -949,11 +970,10 @@ impl DaemonLoop {
                 );
                 return;
             }
-            if recently_written {
-                self.pending.note(path, Instant::now());
-                continue;
-            }
             self.heartbeat.fetch_add(1, Ordering::Relaxed);
+            if let Some(observer) = self.throughput.as_ref() {
+                observer.queue_depth(ready_iter.len());
+            }
             let correlation_id = new_event_correlation_id();
             // As in the live loop: a backlog the station restarts into is read
             // by the same classifiers, and one failing them is no less broken.
@@ -1944,6 +1964,117 @@ mod tests {
         assert!(
             after > start,
             "detection loop heartbeat must advance while running (start={start}, after={after})"
+        );
+    }
+
+    /// Item 8: an actively-recording / settling file in `self.pending` must not
+    /// inflate `birdnet_analysis_queue_depth` on a caught-up station, and
+    /// analysing a single settled file must leave the reported depth at 0.
+    #[test]
+    fn settling_file_does_not_inflate_queue_depth() {
+        use std::sync::{Arc, Condvar, Mutex};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let mut config = tiny_config(tmp.path());
+        config.model.confidence_threshold = 0.0;
+
+        let depths = Arc::new(Mutex::new(Vec::<usize>::new()));
+        let analysed = Arc::new((Mutex::new(false), Condvar::new()));
+        let d_obs = Arc::clone(&depths);
+        let a_obs = Arc::clone(&analysed);
+        config.on_file_analysed = Some(
+            super::super::ThroughputObserver::new(move |_| {
+                let (lock, cvar) = &*a_obs;
+                *lock.lock().unwrap() = true;
+                cvar.notify_all();
+            })
+            .with_queue_depth(move |depth| {
+                d_obs.lock().unwrap().push(depth);
+            }),
+        );
+
+        let (event_tx, _event_rx) = mpsc::sync_channel(4096);
+        let handle = run_daemon(&config, event_tx).expect("daemon starts");
+
+        // Write a single file; it sits in `self.pending` during FILE_SETTLE
+        // and is then swept as a single ready segment.
+        write_noise(&config.watch_dir, "2026-05-19-birdnet-09:00:00.wav", 3);
+
+        let (lock, cvar) = &*analysed;
+        let is_done = *cvar
+            .wait_timeout_while(lock.lock().unwrap(), Duration::from_secs(30), |&mut ok| !ok)
+            .unwrap()
+            .0;
+        assert!(is_done, "segment should settle and be analysed");
+        handle.stop();
+
+        let observed = depths.lock().unwrap().clone();
+        assert!(
+            !observed.is_empty(),
+            "queue depth must be reported on loop sweeps"
+        );
+        assert!(
+            observed.iter().all(|&d| d == 0),
+            "idle/caught-up station with one segment must report queue_depth=0 throughout, got {observed:?}"
+        );
+    }
+
+    /// Counterpart: a real settled backlog (multiple pre-existing settled files)
+    /// reports descending remaining counts (N-1, ..., 0).
+    #[test]
+    fn settled_backlog_reports_descending_waiting_counts() {
+        use std::sync::{Arc, Condvar, Mutex};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let mut config = tiny_config(tmp.path());
+        config.process_existing = true;
+
+        for idx in 0..3 {
+            let p = write_noise(
+                &config.watch_dir,
+                &format!("2026-05-19-birdnet-09:00:{idx:02}.wav"),
+                3,
+            );
+            std::fs::File::options()
+                .write(true)
+                .open(&p)
+                .unwrap()
+                .set_modified(std::time::SystemTime::now() - Duration::from_secs(60))
+                .unwrap();
+        }
+
+        let depths = Arc::new(Mutex::new(Vec::<usize>::new()));
+        let count = Arc::new((Mutex::new(0usize), Condvar::new()));
+        let d_obs = Arc::clone(&depths);
+        let c_obs = Arc::clone(&count);
+        config.on_file_analysed = Some(
+            super::super::ThroughputObserver::new(move |_| {
+                let (lock, cvar) = &*c_obs;
+                *lock.lock().unwrap() += 1;
+                cvar.notify_all();
+            })
+            .with_queue_depth(move |depth| {
+                d_obs.lock().unwrap().push(depth);
+            }),
+        );
+
+        let (event_tx, _event_rx) = mpsc::sync_channel(4096);
+        let handle = run_daemon(&config, event_tx).expect("daemon starts");
+
+        let (lock, cvar) = &*count;
+        let finished = *cvar
+            .wait_timeout_while(lock.lock().unwrap(), Duration::from_secs(30), |&mut n| {
+                n < 3
+            })
+            .unwrap()
+            .0;
+        assert_eq!(finished, 3, "all three settled files should be analysed");
+        handle.stop();
+
+        let observed = depths.lock().unwrap().clone();
+        assert!(
+            observed.starts_with(&[2, 1, 0]),
+            "3 settled backlog files should publish waiting depths [2, 1, 0, ...], got {observed:?}"
         );
     }
 }

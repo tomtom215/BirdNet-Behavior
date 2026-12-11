@@ -41,7 +41,8 @@
 //!
 //! [`MetricsRegistry::add_effort_pending`]: birdnet_web::metrics::MetricsRegistry::add_effort_pending
 
-use std::time::Duration;
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use birdnet_web::state::AppState;
 
@@ -79,19 +80,95 @@ fn credit_analysed(
     tx.commit()
 }
 
-/// Credit `seconds` of being up to `source`, in the current local hour.
+/// Current Unix wall-clock timestamp in fractional seconds.
+fn unix_now_secs_f64() -> f64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0.0, |d| d.as_secs_f64())
+}
+
+/// Partition a local-clock half-open interval `[start_local_secs, end_local_secs)`
+/// across local hour boundaries into `(YYYY-MM-DD, hour, seconds)` buckets.
+///
+/// Attributing elapsed uptime across exact hour boundaries guarantees that a
+/// 5-minute tick straddling `:00` (e.g. `15:59:15..16:04:15`) credits `45 s` to
+/// hour 15 and `255 s` to hour 16 rather than dumping all `300 s` into hour 16,
+/// keeping `seconds_analysed <= seconds_up` invariant across partial startup,
+/// boundary, and restart hours.
+#[allow(
+    clippy::cast_possible_truncation,
+    clippy::cast_precision_loss,
+    reason = "Unix seconds fit comfortably in f64 integer precision (~2^53) and non-negative cursor truncates cleanly to i64"
+)]
+fn split_local_interval_by_hour(
+    start_local_secs: f64,
+    end_local_secs: f64,
+) -> Vec<(String, u8, f64)> {
+    if !start_local_secs.is_finite()
+        || !end_local_secs.is_finite()
+        || end_local_secs <= start_local_secs
+        || start_local_secs < 0.0
+    {
+        return Vec::new();
+    }
+    let start_hour = (start_local_secs / 3600.0).floor() as i64;
+    let end_hour = (end_local_secs / 3600.0).floor() as i64;
+    let mut out = Vec::new();
+    for hour_idx in start_hour..=end_hour {
+        let hour_start = hour_idx.saturating_mul(3600);
+        let lo = start_local_secs.max(hour_start as f64);
+        let hi = end_local_secs.min((hour_start.saturating_add(3600)) as f64);
+        let slice = hi - lo;
+        if slice > 0.0 {
+            let ct = birdnet_core::civil::civil_from_unix_secs(hour_start);
+            let date = format!("{:04}-{:02}-{:02}", ct.year, ct.month, ct.day);
+            if let Ok(hour) = u8::try_from(ct.hour) {
+                out.push((date, hour, slice));
+            }
+        }
+    }
+    out
+}
+
+/// Write uptime buckets for all live sources in a single SQLite transaction.
+fn credit_up_buckets(
+    conn: &rusqlite::Connection,
+    sources: &[String],
+    buckets: &[(String, u8, f64)],
+) -> Result<(), rusqlite::Error> {
+    if sources.is_empty() || buckets.is_empty() {
+        return Ok(());
+    }
+    let tx = conn.unchecked_transaction()?;
+    for source in sources {
+        for (date, hour, seconds) in buckets {
+            tx.execute(
+                "INSERT INTO recording_effort_hourly (date, hour, source, seconds_up)
+                 VALUES (?1, ?2, ?3, ?4)
+                 ON CONFLICT(date, hour, source)
+                 DO UPDATE SET seconds_up = seconds_up + excluded.seconds_up",
+                rusqlite::params![date, hour, source, seconds],
+            )?;
+        }
+    }
+    tx.commit()
+}
+
+/// Credit `seconds` of being up to `source`, split across local hour boundaries
+/// ending at `end_local_secs`.
+#[cfg(test)]
 fn credit_up(
     conn: &rusqlite::Connection,
     source: &str,
     seconds: f64,
 ) -> Result<(), rusqlite::Error> {
-    conn.execute(
-        "INSERT INTO recording_effort_hourly (date, hour, source, seconds_up)
-         VALUES (date('now','localtime'), CAST(strftime('%H','now','localtime') AS INTEGER), ?1, ?2)
-         ON CONFLICT(date, hour, source) DO UPDATE SET seconds_up = seconds_up + excluded.seconds_up",
-        rusqlite::params![source, seconds],
-    )?;
-    Ok(())
+    #[allow(
+        clippy::cast_precision_loss,
+        reason = "UTC timezone offset is within ±18 hours (±64_800 s), exact in f64"
+    )]
+    let end_local = unix_now_secs_f64() + birdnet_db::clock::local_utc_offset_secs() as f64;
+    let buckets = split_local_interval_by_hour(end_local - seconds, end_local);
+    credit_up_buckets(conn, &[source.to_owned()], &buckets)
 }
 
 /// Hold one analysed file's audio for the ledger, under the date and hour its
@@ -135,11 +212,15 @@ fn flush_analysed(state: &AppState) -> bool {
 }
 
 /// Record one sample: credit every source the supervisor reports as up with
-/// `seconds` of being up, in the hourly ledger. Not effort: see the module doc.
+/// `seconds` of being up, attributed across exact local hour boundaries ending
+/// at the current local wall clock.
 ///
 /// Returns how many sources were credited, for tests.
 fn sample_once(state: &AppState, seconds: f64) -> usize {
-    let sources = match state.with_db(|conn| {
+    if seconds <= 0.0 || !seconds.is_finite() {
+        return 0;
+    }
+    let sources = match state.with_read_db(|conn| {
         use birdnet_db::audio_sources::AudioSourceStore;
         AudioSourceStore::list(conn)
     }) {
@@ -149,20 +230,38 @@ fn sample_once(state: &AppState, seconds: f64) -> usize {
             return 0;
         }
     };
-    let mut credited = 0;
-    for source in sources.iter().filter(|s| s.disabled_at.is_none()) {
-        // `Some(true)` only. `None` means the supervisor has not reported on
-        // this source yet — at startup, or in web-only mode.
-        if state.metrics().source_up(&source.id) == Some(true) {
-            let id = source.id.clone();
-            if let Err(e) = state.with_db(|conn| credit_up(conn, &id, seconds)) {
-                tracing::debug!(error = %e, source = %id, "uptime sample failed");
-            } else {
-                credited += 1;
+    let mut up_sources: Vec<String> = sources
+        .iter()
+        .filter(|s| s.disabled_at.is_none())
+        .filter(|s| state.metrics().source_up(&s.id) == Some(true))
+        .map(|s| s.id.clone())
+        .collect();
+    // Fallback for CLI/config-only stations with no rows in `audio_sources`:
+    // credit whichever live sources the capture supervisor reports as up.
+    if sources.is_empty() {
+        for (label, up) in state.metrics().snapshot().source_up {
+            if up != 0 {
+                up_sources.push(label);
             }
         }
     }
-    credited
+    if up_sources.is_empty() {
+        return 0;
+    }
+    #[allow(
+        clippy::cast_precision_loss,
+        reason = "UTC timezone offset is within ±18 hours (±64_800 s), exact in f64"
+    )]
+    let end_local_secs = unix_now_secs_f64() + birdnet_db::clock::local_utc_offset_secs() as f64;
+    let buckets = split_local_interval_by_hour(end_local_secs - seconds, end_local_secs);
+    if buckets.is_empty() {
+        return 0;
+    }
+    if let Err(e) = state.with_db(|conn| credit_up_buckets(conn, &up_sources, &buckets)) {
+        tracing::debug!(error = %e, "uptime sample failed");
+        return 0;
+    }
+    up_sources.len()
 }
 
 /// Copy the effort just credited into the analytics store.
@@ -188,29 +287,67 @@ pub fn tick(state: &AppState, seconds: f64) {
     }
 }
 
+/// Handle returned by [`spawn_effort_recorder`] so graceful shutdown can flush
+/// the final partial uptime slice and any pending analysed-audio credits.
+#[derive(Clone, Debug)]
+pub struct EffortHandle {
+    state: AppState,
+    last_tick: Arc<Mutex<Instant>>,
+}
+
+impl EffortHandle {
+    /// Flush elapsed uptime since the last tick and all pending analysed-audio
+    /// credits. Safe to call during graceful shutdown so restarts never lose up
+    /// to [`POLL_EVERY`] of `seconds_up` or `seconds_analysed`.
+    pub fn flush_remaining(&self) {
+        let elapsed = take_elapsed_secs(&self.last_tick);
+        tick(&self.state, elapsed);
+    }
+}
+
+/// Measure seconds elapsed since `*last_tick`, advancing it to `now` and
+/// capping against huge jumps (e.g. host suspend/resume).
+fn take_elapsed_secs(last_tick: &Mutex<Instant>) -> f64 {
+    let elapsed = {
+        let mut guard = last_tick.lock().unwrap_or_else(PoisonError::into_inner);
+        let now = Instant::now();
+        let secs = now.saturating_duration_since(*guard).as_secs_f64();
+        *guard = now;
+        secs
+    };
+    elapsed.min(POLL_EVERY.as_secs_f64() * 2.0)
+}
+
 /// Spawn the recording-effort recorder.
 ///
 /// Skipped in web-only mode by the caller: a station that is not capturing has
 /// no listening to record, and writing zeroes would make a browsing session
 /// look like a monitoring gap.
-pub fn spawn_effort_recorder(state: AppState) {
+pub fn spawn_effort_recorder(state: AppState) -> EffortHandle {
+    let last_tick = Arc::new(Mutex::new(Instant::now()));
+    let handle = EffortHandle {
+        state: state.clone(),
+        last_tick: Arc::clone(&last_tick),
+    };
     tokio::spawn(async move {
         tracing::info!(
             poll_secs = POLL_EVERY.as_secs(),
             "recording-effort recorder started"
         );
-        let seconds = POLL_EVERY.as_secs_f64();
         let mut interval = tokio::time::interval(POLL_EVERY);
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-        // Skip the immediate first tick: at t=0 no source has reported yet, so
-        // it would credit nothing and only add a wakeup.
+        // Skip the immediate first tick: at t=0 no source has reported yet;
+        // `last_tick` is anchored at t=0 so the first real tick credits the
+        // exact elapsed interval split across any hour boundary.
         interval.tick().await;
         loop {
             interval.tick().await;
+            let elapsed = take_elapsed_secs(&last_tick);
             let probe = state.clone();
-            let _ = tokio::task::spawn_blocking(move || tick(&probe, seconds)).await;
+            let _ = tokio::task::spawn_blocking(move || tick(&probe, elapsed)).await;
         }
     });
+    handle
 }
 
 #[cfg(test)]
@@ -288,7 +425,9 @@ mod tests {
             .query_row(
                 "SELECT date, date('now','localtime'), hour,
                         CAST(strftime('%H','now','localtime') AS INTEGER)
-                   FROM recording_effort_hourly LIMIT 1",
+                   FROM recording_effort_hourly
+                  ORDER BY date DESC, hour DESC
+                  LIMIT 1",
                 [],
                 |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
             )
@@ -297,5 +436,73 @@ mod tests {
         assert_eq!(hour, local_hour);
         // An uptime sample is not effort.
         assert_seconds(seconds_for(&c, "local"), 0.0);
+    }
+
+    #[test]
+    fn interval_crossing_hour_and_midnight_boundaries_splits_cleanly() {
+        // 2026-12-10 15:59:15 -> 16:04:15 (300 s): 45 s in hour 15, 255 s in hour 16.
+        let base_day = birdnet_core::civil::days_from_civil(2026, 12, 10) * 86_400;
+        #[allow(
+            clippy::cast_precision_loss,
+            reason = "2026 Unix timestamps are ~1.8e9, well below 2^53 exact f64 range"
+        )]
+        let start = (base_day + 15 * 3600 + 59 * 60 + 15) as f64;
+        let buckets = split_local_interval_by_hour(start, start + 300.0);
+        assert_eq!(buckets.len(), 2, "{buckets:?}");
+        assert_eq!(buckets[0].0, "2026-12-10");
+        assert_eq!(buckets[0].1, 15);
+        assert_seconds(buckets[0].2, 45.0);
+        assert_eq!(buckets[1].0, "2026-12-10");
+        assert_eq!(buckets[1].1, 16);
+        assert_seconds(buckets[1].2, 255.0);
+
+        // Midnight crossing: 23:57:00 -> next day 00:02:00 (180 s + 120 s).
+        #[allow(
+            clippy::cast_precision_loss,
+            reason = "2026 Unix timestamps are ~1.8e9, well below 2^53 exact f64 range"
+        )]
+        let late = (base_day + 23 * 3600 + 57 * 60) as f64;
+        let midnight = split_local_interval_by_hour(late, late + 300.0);
+        assert_eq!(midnight.len(), 2, "{midnight:?}");
+        assert_eq!(midnight[0].0, "2026-12-10");
+        assert_eq!(midnight[0].1, 23);
+        assert_seconds(midnight[0].2, 180.0);
+        assert_eq!(midnight[1].0, "2026-12-11");
+        assert_eq!(midnight[1].1, 0);
+        assert_seconds(midnight[1].2, 120.0);
+    }
+
+    #[test]
+    fn partial_startup_hour_does_not_undercredit_seconds_up() {
+        // Reproduces live Pi 2026-12-10 hour 15: station starts at 15:49:15 (645 s left in hour).
+        // Three 300 s ticks at 15:54:15, 15:59:15, 16:04:15 must credit exactly 645 s to hour 15.
+        let c = conn();
+        let base_day = birdnet_core::civil::days_from_civil(2026, 12, 10) * 86_400;
+        #[allow(
+            clippy::cast_precision_loss,
+            reason = "2026 Unix timestamps are ~1.8e9, well below 2^53 exact f64 range"
+        )]
+        let t0 = (base_day + 15 * 3600 + 49 * 60 + 15) as f64;
+        for step in 1..=3 {
+            let end = t0 + f64::from(step) * 300.0;
+            let buckets = split_local_interval_by_hour(end - 300.0, end);
+            credit_up_buckets(&c, &["src_seed_1".to_owned()], &buckets).unwrap();
+        }
+        let h15: f64 = c
+            .query_row(
+                "SELECT seconds_up FROM recording_effort_hourly WHERE date = '2026-12-10' AND hour = 15",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let h16: f64 = c
+            .query_row(
+                "SELECT seconds_up FROM recording_effort_hourly WHERE date = '2026-12-10' AND hour = 16",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_seconds(h15, 645.0);
+        assert_seconds(h16, 255.0);
     }
 }

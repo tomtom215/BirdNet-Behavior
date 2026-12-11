@@ -1267,10 +1267,7 @@ mod settings_tests {
             primary: id == "primary",
             model_path: PathBuf::from(format!("/m/{id}.onnx")),
             labels_path: None,
-            status: ClassifierStatus::Judging {
-                sources: Vec::new(),
-                unrouted_sources: id == "primary",
-            },
+            status: ClassifierStatus::judging(Vec::new(), id == "primary", false),
         }
     }
 
