@@ -136,7 +136,10 @@ pub fn snapshot(state: &AppState, now_ms: i64) -> Result<Snapshot, birdnet_db::s
         Ok::<_, birdnet_db::sqlite::DbError>((
             rows,
             species,
-            crate::routes::pages::confidence::station_floor(conn),
+            crate::routes::pages::confidence::station_floor_for(
+                conn,
+                state.classifier_setup().model_defaults().is_v301,
+            ),
         ))
     })?;
     let config = state.dynamic_threshold_handle().map(|h| h.config());

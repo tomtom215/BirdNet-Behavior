@@ -107,7 +107,10 @@ async fn detection_detail_page(
                     .ok()
                 },
             );
-            let floor = super::confidence::station_floor(conn);
+            let floor = super::confidence::station_floor_for(
+                conn,
+                state.classifier_setup().model_defaults().is_v301,
+            );
             // What each classifier said. Like the corroboration list this is a
             // claim about the detection, so a failed read is kept as `None` and
             // rendered as a fault rather than defaulted to "nobody else heard it".

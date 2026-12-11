@@ -108,7 +108,10 @@ pub(super) async fn numbers_content(
             )?;
             let species = birdnet_db::sqlite::species_count(conn)?;
             let recent = birdnet_db::sqlite::recent_detections(conn, 15)?;
-            let floor = crate::routes::pages::confidence::station_floor(conn);
+            let floor = crate::routes::pages::confidence::station_floor_for(
+                conn,
+                state.classifier_setup().model_defaults().is_v301,
+            );
             Ok::<_, birdnet_db::sqlite::DbError>((total, today_count, species, recent, floor))
         })
     })

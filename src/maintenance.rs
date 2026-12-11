@@ -912,6 +912,39 @@ const fn looks_unmounted(dir_entries: usize, referenced: usize, missing: usize) 
 /// written in well under a second; an hour is a writer that died.
 const STALE_PART_AGE: Duration = Duration::from_secs(60 * 60);
 
+/// Collect every clip basename known to `detections`, `quarantine`, or
+/// `wildlife_detections` so disk→DB orphan reconciliation never removes a
+/// referenced recording.
+fn collect_known_clips(
+    conn: &rusqlite::Connection,
+    referenced: &[String],
+    stamped: &[String],
+) -> Result<std::collections::HashSet<String>, birdnet_db::sqlite::DbError> {
+    let mut known_clips: std::collections::HashSet<String> = referenced
+        .iter()
+        .chain(stamped.iter())
+        .filter_map(|f| Path::new(f).file_name().and_then(|n| n.to_str()))
+        .map(str::to_owned)
+        .collect();
+    if let Ok(mut q_stmt) = conn.prepare(
+        "SELECT DISTINCT File_Name FROM quarantine \
+         WHERE File_Name IS NOT NULL AND TRIM(File_Name) <> ''",
+    ) && let Ok(q_rows) = q_stmt.query_map([], |row| row.get::<_, String>(0))
+    {
+        for file_name in q_rows.flatten() {
+            if let Some(base) = Path::new(&file_name).file_name().and_then(|n| n.to_str()) {
+                known_clips.insert(base.to_owned());
+            }
+        }
+    }
+    for file_name in birdnet_db::sqlite::wildlife_referenced_clips(conn)? {
+        if let Some(base) = Path::new(&file_name).file_name().and_then(|n| n.to_str()) {
+            known_clips.insert(base.to_owned());
+        }
+    }
+    Ok(known_clips)
+}
+
 /// Reconcile the database's clip references with the recordings directory
 /// (S-14).
 ///
@@ -1016,25 +1049,8 @@ async fn run_clip_reconciliation(db_path: &Path, recordings_dir: &Path) -> Recon
             }
         }
 
-        // Collect every clip basename known to `detections` or `quarantine`
-        // so the disk→DB orphan pass below never removes a referenced file.
-        let mut known_clips: std::collections::HashSet<String> = referenced
-            .iter()
-            .chain(stamped.iter())
-            .filter_map(|f| Path::new(f).file_name().and_then(|n| n.to_str()))
-            .map(str::to_owned)
-            .collect();
-        if let Ok(mut q_stmt) = conn.prepare(
-            "SELECT DISTINCT File_Name FROM quarantine \
-             WHERE File_Name IS NOT NULL AND TRIM(File_Name) <> ''",
-        ) && let Ok(q_rows) = q_stmt.query_map([], |row| row.get::<_, String>(0))
-        {
-            for file_name in q_rows.flatten() {
-                if let Some(base) = Path::new(&file_name).file_name().and_then(|n| n.to_str()) {
-                    known_clips.insert(base.to_owned());
-                }
-            }
-        }
+        let known_clips =
+            collect_known_clips(&conn, &referenced, &stamped).map_err(|e| e.to_string())?;
 
         let mut unreferenced_candidates: Vec<PathBuf> = Vec::new();
         if let Ok(entries) = std::fs::read_dir(&recordings_dir) {

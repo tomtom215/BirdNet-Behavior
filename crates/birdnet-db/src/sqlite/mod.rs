@@ -103,6 +103,12 @@ pub use queries::{
     species_range_summary,
 };
 pub use queries::{EngineDetails, TableSize, detection_rate_24h, engine_details, table_sizes};
+pub use queries::{
+    WildlifeFilter, WildlifeRecord, WildlifeRow, WildlifeSpeciesSummary, WildlifeTaxonBackfill,
+    WildlifeTaxonCount, backfill_non_avian_from_detections, count_wildlife_detections,
+    insert_wildlife_detection, list_wildlife_detections, wildlife_referenced_clips,
+    wildlife_sparklines, wildlife_species_summary, wildlife_taxon_counts,
+};
 pub use types::{
     ConcurrentDetection, DailyCount, DayCount, DetectionRecord, DetectionRow, HourlyCount,
     SourceActivity, SpeciesCount, SpeciesSummary,

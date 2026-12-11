@@ -253,6 +253,25 @@ pub fn is_non_animal_taxon_group(class: Option<&str>) -> bool {
     })
 }
 
+/// If `class` names a non-avian biological animal class (e.g. `Mammalia`,
+/// `Amphibia`, `Insecta`, `Reptilia`, `Actinopterygii`, `Arachnida`), return
+/// the trimmed class name.
+///
+/// Returns `None` for `Aves`, empty/missing metadata (e.g. BirdNET V2.4
+/// stations without taxonomy columns, which are treated as avian), and
+/// non-animal sound groups (`Anthropogenic`, `Geophony`, `Music`).
+#[must_use]
+pub fn is_non_avian_wildlife_class(class: Option<&str>) -> Option<&str> {
+    let trimmed = class?.trim();
+    if trimmed.is_empty()
+        || trimmed.eq_ignore_ascii_case("Aves")
+        || is_non_animal_taxon_group(Some(trimmed))
+    {
+        return None;
+    }
+    Some(trimmed)
+}
+
 /// Whether a label names a sound or a person rather than a taxon: one of
 /// [`SOUND_CLASSES`], a `BirdNET+ V3.0.1` sound class, or a human class
 /// ([`names_a_human`]).

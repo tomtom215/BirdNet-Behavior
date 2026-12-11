@@ -57,9 +57,9 @@ pub use private_mode::{PrivateModeSetting, init_private_mode, resolve_private_mo
 pub use secret_files::resolve_secret_files;
 pub use settings_overlay::{overlay_db_settings, seed_db_settings_from_config};
 pub use state::{
-    classifier_label_path, info_site, init_i18n_with_label_text, init_image_cache, init_site_name,
-    init_species_codes, init_taxonomy, language_setting, observed_names, run_refresh_extension,
-    run_verify_extension,
+    backfill_non_avian, classifier_label_path, info_site, init_i18n_with_label_text,
+    init_image_cache, init_site_name, init_species_codes, init_taxonomy, language_setting,
+    observed_names, run_refresh_extension, run_verify_extension,
 };
 pub use system::{
     maybe_install_avahi_service, start_disk_manager, start_live_spectrogram, stream_dir,

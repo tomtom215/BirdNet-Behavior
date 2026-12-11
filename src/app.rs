@@ -641,6 +641,7 @@ async fn derive_from_settings(
     };
     let state = helpers::init_species_codes(state, cli, config);
     let state = helpers::init_taxonomy(state, cli, config);
+    state.run_blocking(helpers::backfill_non_avian).await;
     let observed = state.run_blocking(helpers::observed_names).await;
     let label_file_text = match helpers::classifier_label_path(cli, config) {
         Some(path) => tokio::fs::read_to_string(&path).await.ok(),

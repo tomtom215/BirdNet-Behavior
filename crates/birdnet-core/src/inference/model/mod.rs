@@ -140,10 +140,10 @@ impl Default for ModelConfig {
             // [`crate::config::DEFAULT_CONFIDENCE_THRESHOLD`] exists to prevent.
             confidence_threshold: crate::config::DEFAULT_CONFIDENCE_THRESHOLD,
             top_n: 10,
-            num_threads: 2,
+            num_threads: crate::config::DEFAULT_INFERENCE_THREADS,
             output_scale: None,
             capture_embeddings: false,
-            max_batch_size: 1,
+            max_batch_size: crate::config::DEFAULT_INFERENCE_BATCH_SIZE,
         }
     }
 }

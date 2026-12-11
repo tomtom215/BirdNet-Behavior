@@ -474,6 +474,7 @@ fn seed_taxonomy() -> Vec<(String, birdnet_web::state::Taxon)> {
                     order: Some(order.to_owned()),
                     genus,
                     inat_id: Some(inat.to_owned()),
+                    birdnet_id: None,
                 },
             )
         })

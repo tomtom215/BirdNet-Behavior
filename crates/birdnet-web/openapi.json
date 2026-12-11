@@ -8223,6 +8223,143 @@
         }
       }
     },
+    "/wildlife": {
+      "get": {
+        "tags": [
+          "detections"
+        ],
+        "summary": "List non-avian wildlife detections",
+        "description": "Returns paginated non-avian biological detections stored in `wildlife_detections` (`Mammalia`, `Amphibia`, `Insecta`, `Reptilia`, `Actinopterygii`, `Arachnida`, etc.) with Darwin Core / GBIF taxonomic metadata (`taxon_group`, `taxon_order`, `birdnet_id`, `inat_id`), plus per-taxon and per-species summary counts. Keeps `/api/v2/detections` pure `Aves`.",
+        "operationId": "listWildlifeDetections",
+        "parameters": [
+          {
+            "name": "taxon_group",
+            "in": "query",
+            "required": false,
+            "description": "Filter by taxonomic class (case-insensitive, e.g. `Mammalia`, `Amphibia`, `Insecta`).",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "date_from",
+            "in": "query",
+            "required": false,
+            "description": "Inclusive start date (`YYYY-MM-DD`).",
+            "schema": {
+              "type": "string",
+              "format": "date"
+            }
+          },
+          {
+            "name": "date_to",
+            "in": "query",
+            "required": false,
+            "description": "Inclusive end date (`YYYY-MM-DD`).",
+            "schema": {
+              "type": "string",
+              "format": "date"
+            }
+          },
+          {
+            "name": "species",
+            "in": "query",
+            "required": false,
+            "description": "Case-insensitive substring match on scientific or common name.",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "description": "Page size (default 50, max 500).",
+            "schema": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 500,
+              "default": 50
+            }
+          },
+          {
+            "name": "offset",
+            "in": "query",
+            "required": false,
+            "description": "Row offset for pagination (default 0).",
+            "schema": {
+              "type": "integer",
+              "minimum": 0,
+              "default": 0
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Paginated non-avian wildlife detections and summaries.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "detections",
+                    "total",
+                    "limit",
+                    "offset",
+                    "taxa",
+                    "species"
+                  ],
+                  "properties": {
+                    "detections": {
+                      "type": "array",
+                      "items": {
+                        "type": "object"
+                      }
+                    },
+                    "total": {
+                      "type": "integer"
+                    },
+                    "limit": {
+                      "type": "integer"
+                    },
+                    "offset": {
+                      "type": "integer"
+                    },
+                    "taxa": {
+                      "type": "array",
+                      "items": {
+                        "type": "object"
+                      }
+                    },
+                    "species": {
+                      "type": "array",
+                      "items": {
+                        "type": "object"
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid date query parameter.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "error": {
+                      "type": "string"
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/ws/detections": {
       "get": {
         "tags": [

@@ -72,6 +72,9 @@ pub(super) struct RunProvenance {
     /// Each classifier's own confidence threshold, by id, for those that set
     /// one; the rest are held to the station's.
     pub model_thresholds: std::collections::HashMap<String, f32>,
+    /// Operator policy for non-avian biological taxa (`NON_AVIAN_POLICY` /
+    /// `NON_AVIAN_TAXA`).
+    pub non_avian: birdnet_core::config::NonAvianConfig,
 }
 
 impl RunProvenance {
@@ -190,6 +193,15 @@ fn judged_by_an_accepting_classifier(
 /// in the meantime from its in-memory copy restored the rows the operator had
 /// just been told were gone. Polling bounds that to this.
 const RESET_POLL: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// Non-avian taxonomic metadata captured before inserting into
+/// `wildlife_detections`.
+struct WildlifeTaxonMeta {
+    taxon_group: String,
+    taxon_order: Option<String>,
+    birdnet_id: Option<String>,
+    inat_id: Option<String>,
+}
 
 /// Bridge detection events from the daemon to database inserts and WebSocket broadcasts.
 #[allow(
@@ -647,6 +659,38 @@ pub(super) fn event_processor(
                 |row| birdnet_web::routes::admin::audio::public_name(&row),
             );
 
+        // Non-avian biological classification check (Mammalia, Amphibia,
+        // Insecta, Reptilia, …): keep `detections` 100% pure `Aves` by
+        // construction. Drop immediately (before clip extraction I/O) when
+        // `NON_AVIAN_POLICY=drop` or the class is excluded by `NON_AVIAN_TAXA`.
+        let wildlife_taxon: Option<WildlifeTaxonMeta> =
+            state.taxon(&detection.scientific_name).and_then(|t| {
+                birdnet_core::detection::sound_class::is_non_avian_wildlife_class(
+                    t.class.as_deref(),
+                )
+                .map(|tg| WildlifeTaxonMeta {
+                    taxon_group: tg.to_owned(),
+                    taxon_order: t.order.clone(),
+                    birdnet_id: t.birdnet_id.clone(),
+                    inat_id: t.inat_id.clone(),
+                })
+            });
+        if let Some(ref meta) = wildlife_taxon
+            && !provenance.non_avian.should_store(&meta.taxon_group)
+        {
+            tracing::debug!(
+                correlation_id,
+                species = %detection.scientific_name,
+                taxon_group = %meta.taxon_group,
+                "non-avian detection dropped by NON_AVIAN_POLICY / NON_AVIAN_TAXA"
+            );
+            state.metrics().inc_detection_dropped("non_avian");
+            state
+                .metrics()
+                .observe_inference_seconds(latency_ms_to_seconds(event.latency_ms));
+            continue;
+        }
+
         // If database integrity checks already halted ingest, refuse the
         // detection BEFORE extracting an audio clip to disk so we never create
         // orphaned `.wav` files while halted.
@@ -788,6 +832,139 @@ pub(super) fn event_processor(
         // updates upstream; the filename's RTSP prefix is the only
         // per-event tag the daemon sees (derived once above for the record).
         metrics.set_source_up(&source_label, true);
+
+        // Route non-avian biological detections into the dedicated
+        // `wildlife_detections` table + DuckDB sibling table + wildlife
+        // Prometheus counter, keeping `detections`, `species_summary`,
+        // `birdnet_detections_total`, and avian exports 100% pure `Aves`.
+        if let Some(WildlifeTaxonMeta {
+            taxon_group,
+            taxon_order,
+            birdnet_id,
+            inat_id,
+        }) = wildlife_taxon
+        {
+            let db_start = std::time::Instant::now();
+            let wl_record = birdnet_db::sqlite::WildlifeRecord {
+                detection: record.clone(),
+                taxon_group: &taxon_group,
+                taxon_order: taxon_order.as_deref(),
+                birdnet_id: birdnet_id.as_deref(),
+                inat_id: inat_id.as_deref(),
+            };
+            let Some(wl_result) = state.with_ingest_db(|conn| {
+                let tx = rusqlite::Transaction::new_unchecked(
+                    conn,
+                    rusqlite::TransactionBehavior::Immediate,
+                )?;
+                let inserted = birdnet_db::sqlite::insert_wildlife_detection(&tx, &wl_record);
+                if inserted.is_ok()
+                    && let Some(captured) = event.embedding.as_ref()
+                    && captured.model_id.as_deref() == detection.model_id.as_deref()
+                    && let Some(model_sha) = provenance.sha256_for(detection.model_id.as_deref())
+                    && let Some((unit, norm)) =
+                        birdnet_core::embeddings::l2_normalize(&captured.vector)
+                {
+                    let vector_f16 = birdnet_core::embeddings::encode_f16_le(&unit);
+                    let dim = i64::try_from(unit.len()).unwrap_or(0);
+                    let emb_row = birdnet_db::embeddings::NewEmbedding {
+                        file_name: record.file_name,
+                        sci_name: record.sci_name,
+                        run_id: record.run_id,
+                        model_id: record.model_id,
+                        model_sha256: model_sha,
+                        embedding_dim: dim,
+                        vector_f16: &vector_f16,
+                        l2_norm: f64::from(norm),
+                    };
+                    if let Err(e) =
+                        birdnet_db::embeddings::upsert_detection_embedding(&tx, &emb_row)
+                    {
+                        tracing::warn!(
+                            correlation_id,
+                            error = %e,
+                            species = %detection.scientific_name,
+                            "wildlife embedding could not be stored; the wildlife row itself was"
+                        );
+                    }
+                }
+                match inserted {
+                    Ok(rowid) => {
+                        tx.commit()?;
+                        Ok(rowid)
+                    }
+                    Err(e) => Err(e),
+                }
+            }) else {
+                if let Ok(clip) = &extracted
+                    && let Err(e) = std::fs::remove_file(&clip.path)
+                {
+                    tracing::debug!(error = %e, path = %clip.path.display(), "could not remove wildlife clip after ingest halt");
+                }
+                metrics.inc_detection_write_failed();
+                continue;
+            };
+            metrics.observe_db_write_seconds(db_start.elapsed().as_secs_f64());
+            if let Err(e) = wl_result {
+                metrics.inc_detection_write_failed();
+                tracing::warn!(
+                    correlation_id,
+                    error = %e,
+                    species = %detection.scientific_name,
+                    taxon_group = %taxon_group,
+                    "wildlife detection refused by database"
+                );
+                if let Ok(clip) = &extracted
+                    && let Err(e) = std::fs::remove_file(&clip.path)
+                {
+                    tracing::debug!(error = %e, path = %clip.path.display(), "could not remove refused wildlife clip");
+                }
+                metrics.observe_inference_seconds(latency_ms_to_seconds(event.latency_ms));
+                continue;
+            }
+            metrics.inc_wildlife_detection(&taxon_group, &detection.scientific_name);
+            metrics.observe_inference_seconds(latency_ms_to_seconds(event.latency_ms));
+            #[cfg(feature = "analytics")]
+            if state.has_analytics() {
+                let live_wl = birdnet_behavioral::connection::LiveWildlifeDetection {
+                    detection: birdnet_behavioral::connection::LiveDetection {
+                        date: record.date,
+                        time: record.time,
+                        sci_name: record.sci_name,
+                        com_name: record.com_name,
+                        confidence: record.confidence,
+                        lat: record.lat,
+                        lon: record.lon,
+                        cutoff: record.cutoff,
+                        week: record.week.and_then(|w| i32::try_from(w).ok()),
+                        sens: record.sensitivity,
+                        overlap: record.overlap,
+                        file_name: &file_str,
+                        detected_at_utc: record.detected_at_utc,
+                        run_id: record.run_id,
+                        source: record.source,
+                    },
+                    taxon_group: &taxon_group,
+                    taxon_order: taxon_order.as_deref(),
+                    birdnet_id: birdnet_id.as_deref(),
+                    inat_id: inat_id.as_deref(),
+                };
+                if let Some(Err(e)) =
+                    state.with_analytics(|adb| adb.insert_wildlife_detection(&live_wl))
+                {
+                    state.metrics().inc_analytics_mirror_failed(&e.to_string());
+                    tracing::warn!(error = %e, "failed to insert wildlife detection into DuckDB");
+                }
+            }
+            tracing::debug!(
+                correlation_id,
+                species = %detection.scientific_name,
+                taxon_group = %taxon_group,
+                confidence = detection.confidence,
+                "stored non-avian detection in wildlife_detections"
+            );
+            continue;
+        }
 
         let db_start = std::time::Instant::now();
         // `with_ingest_db`, not `with_db`: PS-5. A database that has failed its

@@ -45,7 +45,10 @@ pub(super) async fn detections_partial(
             // Propagated, not defaulted: without the map the "first ever" badge
             // is simply absent, which reads as *this was not a first*.
             let first_seen = birdnet_db::sqlite::species_first_detection(conn)?;
-            let floor = crate::routes::pages::confidence::station_floor(conn);
+            let floor = crate::routes::pages::confidence::station_floor_for(
+                conn,
+                state.classifier_setup().model_defaults().is_v301,
+            );
             Ok::<_, birdnet_db::sqlite::DbError>((detections, first_seen, floor, yard))
         })
     })
@@ -62,8 +65,24 @@ pub(super) async fn detections_partial(
             }
             // The key to the bars below, once, where they first appear.
             let mut html = crate::routes::pages::confidence::legend(floor);
-            for (i, d) in detections.iter().enumerate() {
-                render_feed_row(&mut html, d, &first_seen, &today, i == 0, &names, floor);
+            let bursts = crate::routes::pages::today::group_consecutive_bursts(
+                &detections,
+                crate::routes::pages::today::BURST_GAP_SECS,
+            );
+            for (i, burst) in bursts.into_iter().enumerate() {
+                if let [single] = burst {
+                    render_feed_row(
+                        &mut html,
+                        single,
+                        &first_seen,
+                        &today,
+                        i == 0,
+                        &names,
+                        floor,
+                    );
+                } else {
+                    render_feed_burst(&mut html, burst, &first_seen, &today, i == 0, &names, floor);
+                }
             }
             (StatusCode::OK, [(header::CONTENT_TYPE, "text/html")], html)
         }
@@ -172,6 +191,45 @@ fn render_feed_row(
         wave = waveform(row_seed(&d.com_name, &d.time), 24),
         conf = conf_bar(d.confidence, floor),
     );
+}
+
+/// Render a collapsed burst of `>= 2` consecutive live-feed rows of the same
+/// species within [`crate::routes::pages::today::BURST_GAP_SECS`], expanding
+/// natively to reveal every member row on click.
+fn render_feed_burst(
+    html: &mut String,
+    burst: &[birdnet_db::sqlite::DetectionRow],
+    first_seen: &std::collections::HashMap<String, String>,
+    today: &str,
+    fresh: bool,
+    names: &birdnet_core::i18n::NameLocalizer,
+    floor: f64,
+) {
+    let peak = crate::routes::pages::today::peak_in_burst(burst);
+    let newest = &burst[0];
+    let oldest = &burst[burst.len() - 1];
+    let enc = simple_url_encode(&peak.com_name);
+    let shown = names.name(&peak.sci_name, &peak.com_name);
+    let span = format!(
+        "{}–{}",
+        crate::display::clock(oldest.time.get(0..5).unwrap_or(&oldest.time)),
+        crate::display::clock(newest.time.get(0..5).unwrap_or(&newest.time)),
+    );
+    let fresh_cls = if fresh { " fresh bnb-rise" } else { "" };
+    let n = burst.len();
+    let _ = write!(
+        html,
+        r#"<details class="bnb-burst"><summary class="feed-row{fresh_cls} bnb-burst-summary"><span class="ago mono dp-ago">{span}</span>{avatar}<div class="who"><div class="name"><a href="/species/detail?name={enc}" class="dp-link">{name}</a> <span class="bnb-pill bnb-burst-count">×{n}</span></div><div class="sci mono">{sci}</div></div>{wave}{conf}<span class="bnb-meta bnb-burst-hint">▾</span></summary><div class="bnb-burst-items">"#,
+        avatar = avatar(&peak.com_name, shown, &peak.sci_name, ""),
+        name = escape_html(shown),
+        sci = escape_html(&peak.sci_name),
+        wave = waveform(row_seed(&peak.com_name, &peak.time), 24),
+        conf = conf_bar(peak.confidence, floor),
+    );
+    for d in burst {
+        render_feed_row(html, d, first_seen, today, false, names, floor);
+    }
+    html.push_str("</div></details>");
 }
 
 // ---------------------------------------------------------------------------
@@ -413,7 +471,10 @@ pub(super) async fn species_list_partial(
                 birdnet_db::sqlite::top_species(conn, 500)?
             };
             let sparklines = birdnet_db::sqlite::species_sparklines(conn, 7).unwrap_or_default();
-            let floor = crate::routes::pages::confidence::station_floor(conn);
+            let floor = crate::routes::pages::confidence::station_floor_for(
+                conn,
+                state.classifier_setup().model_defaults().is_v301,
+            );
             Ok::<_, birdnet_db::sqlite::DbError>((species, sparklines, floor, slots))
         })
     })
@@ -540,7 +601,10 @@ pub(super) async fn confidence_chart_partial(
     let result = tokio::task::spawn_blocking(move || {
         state.with_read_db(|conn| {
             let buckets = birdnet_db::sqlite::confidence_distribution(conn)?;
-            let floor = crate::routes::pages::confidence::station_floor(conn);
+            let floor = crate::routes::pages::confidence::station_floor_for(
+                conn,
+                state.classifier_setup().model_defaults().is_v301,
+            );
             Ok::<_, birdnet_db::sqlite::DbError>((buckets, floor))
         })
     })
@@ -573,7 +637,10 @@ pub(super) async fn most_recent_partial(
     let names = state.names_handle();
     let result = tokio::task::spawn_blocking(move || {
         state.with_read_db(|conn| {
-            let floor = crate::routes::pages::confidence::station_floor(conn);
+            let floor = crate::routes::pages::confidence::station_floor_for(
+                conn,
+                state.classifier_setup().model_defaults().is_v301,
+            );
             birdnet_db::sqlite::latest_detection_full(conn).map(|d| d.map(|d| (d, floor)))
         })
     })

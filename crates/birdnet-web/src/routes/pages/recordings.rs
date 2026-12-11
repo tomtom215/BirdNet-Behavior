@@ -255,7 +255,10 @@ async fn fetch_clips(
                 // badge, the same first-seen signal the Today feed-row uses.
                 birdnet_db::sqlite::species_first_detection(conn),
                 present,
-                super::confidence::station_floor(conn),
+                super::confidence::station_floor_for(
+                    conn,
+                    state.classifier_setup().model_defaults().is_v301,
+                ),
             )
         })
     })

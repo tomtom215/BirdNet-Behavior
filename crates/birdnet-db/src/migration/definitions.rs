@@ -3056,4 +3056,153 @@ pub const MIGRATIONS: &[Migration] = &[
         // do not claim 24-bit audio.
         up_sql: "UPDATE audio_sources SET bit_depth = 16 WHERE bit_depth = 24;",
     },
+    Migration {
+        version: 71,
+        description: "Separate non-avian wildlife detections into dedicated table with Darwin Core taxonomy and embedding-safe triggers",
+        // BirdNET+ V3.0.1 and Perch classify non-avian biological taxa
+        // (Mammalia, Amphibia, Insecta, Reptilia, Actinopterygii, Arachnida)
+        // alongside Aves. Storing non-avian rows in a dedicated table keeps
+        // `detections`, `species_summary`, Prometheus avian counters, eBird /
+        // BirdWeather exports, and avian behavioral analytics 100% pure Aves
+        // by construction while making multi-taxon wildlife data science
+        // first-class (unified via `all_wildlife_detections`, with shared
+        // `detection_embeddings` preserved across table moves).
+        up_sql: "CREATE TABLE IF NOT EXISTS wildlife_detections (
+            id                INTEGER PRIMARY KEY AUTOINCREMENT,
+            Date              TEXT    NOT NULL,
+            Time              TEXT    NOT NULL,
+            Sci_Name          TEXT    NOT NULL,
+            Com_Name          TEXT    NOT NULL,
+            taxon_group       TEXT    NOT NULL,
+            taxon_order       TEXT,
+            birdnet_id        TEXT,
+            inat_id           TEXT,
+            Confidence        REAL    NOT NULL,
+            Lat               REAL,
+            Lon               REAL,
+            Cutoff            REAL,
+            Week              INTEGER,
+            Sens              REAL,
+            Overlap           REAL,
+            File_Name         TEXT,
+            is_locked         INTEGER NOT NULL DEFAULT 0,
+            chunk_offset_secs REAL    NOT NULL DEFAULT 0.0,
+            correlation_id    TEXT,
+            Source            TEXT,
+            Duration_Secs     REAL,
+            Clip_Pruned_At    INTEGER,
+            import_batch_id   INTEGER REFERENCES import_batches(id),
+            review_verdict    TEXT,
+            detected_at_utc   INTEGER,
+            run_id            INTEGER REFERENCES analysis_runs(id),
+            clip_offset_secs  REAL,
+            detection_secs    REAL,
+            model_id          TEXT,
+            model_agreement   INTEGER
+        );
+
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_wildlife_detections_unique
+            ON wildlife_detections(Date, Time, Sci_Name, COALESCE(File_Name, ''), chunk_offset_secs);
+        CREATE INDEX IF NOT EXISTS idx_wildlife_detections_taxon_date
+            ON wildlife_detections(taxon_group, Date, Time);
+        CREATE INDEX IF NOT EXISTS idx_wildlife_detections_date_time
+            ON wildlife_detections(Date, Time);
+        CREATE INDEX IF NOT EXISTS idx_wildlife_detections_utc
+            ON wildlife_detections(detected_at_utc);
+        CREATE INDEX IF NOT EXISTS idx_wildlife_detections_file
+            ON wildlife_detections(File_Name);
+
+        CREATE TRIGGER IF NOT EXISTS wildlife_detections_stamp_utc
+            AFTER INSERT ON wildlife_detections
+        WHEN NEW.detected_at_utc IS NULL
+        BEGIN
+            UPDATE wildlife_detections
+               SET detected_at_utc = (
+                     SELECT CASE
+                              WHEN datetime(u, 'unixepoch', 'localtime') = NEW.Date || ' ' || NEW.Time
+                              THEN u
+                            END
+                       FROM (SELECT CAST(strftime('%s', NEW.Date || ' ' || NEW.Time, 'utc') AS INTEGER) AS u))
+             WHERE id = NEW.id;
+        END;
+
+        CREATE VIEW IF NOT EXISTS all_wildlife_detections AS
+        SELECT
+            Date, Time, Sci_Name, Com_Name,
+            'Aves' AS taxon_group,
+            NULL AS taxon_order,
+            NULL AS birdnet_id,
+            NULL AS inat_id,
+            Confidence, Lat, Lon, Cutoff, Week, Sens, Overlap, File_Name,
+            chunk_offset_secs, correlation_id, Source, Duration_Secs,
+            Clip_Pruned_At, import_batch_id, review_verdict, detected_at_utc,
+            run_id, clip_offset_secs, detection_secs, model_id, model_agreement
+        FROM detections
+        UNION ALL
+        SELECT
+            Date, Time, Sci_Name, Com_Name,
+            taxon_group, taxon_order, birdnet_id, inat_id,
+            Confidence, Lat, Lon, Cutoff, Week, Sens, Overlap, File_Name,
+            chunk_offset_secs, correlation_id, Source, Duration_Secs,
+            Clip_Pruned_At, import_batch_id, review_verdict, detected_at_utc,
+            run_id, clip_offset_secs, detection_secs, model_id, model_agreement
+        FROM wildlife_detections;
+
+        DROP TRIGGER IF EXISTS detections_delete_cleans_embeddings;
+        CREATE TRIGGER detections_delete_cleans_embeddings
+            AFTER DELETE ON detections
+        WHEN OLD.File_Name IS NOT NULL
+         AND NOT EXISTS (
+             SELECT 1 FROM detections
+              WHERE File_Name = OLD.File_Name AND Sci_Name = OLD.Sci_Name
+         )
+         AND NOT EXISTS (
+             SELECT 1 FROM wildlife_detections
+              WHERE File_Name = OLD.File_Name AND Sci_Name = OLD.Sci_Name
+         )
+        BEGIN
+            DELETE FROM detection_embeddings
+             WHERE file_name = OLD.File_Name AND sci_name = OLD.Sci_Name;
+            DELETE FROM acoustic_cluster_members
+             WHERE file_name = OLD.File_Name AND sci_name = OLD.Sci_Name;
+        END;
+
+        DROP TRIGGER IF EXISTS detections_relabel_cleans_embeddings;
+        CREATE TRIGGER detections_relabel_cleans_embeddings
+            AFTER UPDATE OF Sci_Name ON detections
+        WHEN OLD.Sci_Name IS NOT NEW.Sci_Name
+         AND OLD.File_Name IS NOT NULL
+         AND NOT EXISTS (
+             SELECT 1 FROM detections
+              WHERE File_Name = OLD.File_Name AND Sci_Name = OLD.Sci_Name
+         )
+         AND NOT EXISTS (
+             SELECT 1 FROM wildlife_detections
+              WHERE File_Name = OLD.File_Name AND Sci_Name = OLD.Sci_Name
+         )
+        BEGIN
+            DELETE FROM detection_embeddings
+             WHERE file_name = OLD.File_Name AND sci_name = OLD.Sci_Name;
+            DELETE FROM acoustic_cluster_members
+             WHERE file_name = OLD.File_Name AND sci_name = OLD.Sci_Name;
+        END;
+
+        CREATE TRIGGER IF NOT EXISTS wildlife_detections_delete_cleans_embeddings
+            AFTER DELETE ON wildlife_detections
+        WHEN OLD.File_Name IS NOT NULL
+         AND NOT EXISTS (
+             SELECT 1 FROM wildlife_detections
+              WHERE File_Name = OLD.File_Name AND Sci_Name = OLD.Sci_Name
+         )
+         AND NOT EXISTS (
+             SELECT 1 FROM detections
+              WHERE File_Name = OLD.File_Name AND Sci_Name = OLD.Sci_Name
+         )
+        BEGIN
+            DELETE FROM detection_embeddings
+             WHERE file_name = OLD.File_Name AND sci_name = OLD.Sci_Name;
+            DELETE FROM acoustic_cluster_members
+             WHERE file_name = OLD.File_Name AND sci_name = OLD.Sci_Name;
+        END;",
+    },
 ];

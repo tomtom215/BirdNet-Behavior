@@ -243,7 +243,15 @@ async fn share_page(State(state): State<AppState>, Path(token): Path<String>) ->
     let result = tokio::task::spawn_blocking(move || {
         db.with_read_db(|conn| {
             lookup(conn, &date, &time, &com).map(|found| {
-                found.map(|d| (d, crate::routes::pages::confidence::station_floor(conn)))
+                found.map(|d| {
+                    (
+                        d,
+                        crate::routes::pages::confidence::station_floor_for(
+                            conn,
+                            db.classifier_setup().model_defaults().is_v301,
+                        ),
+                    )
+                })
             })
         })
     })

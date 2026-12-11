@@ -148,6 +148,23 @@ pub struct LiveDetection<'a> {
     pub source: Option<&'a str>,
 }
 
+/// Non-avian wildlife detection mirrored from `SQLite`'s `wildlife_detections`
+/// table into `DuckDB` for multi-taxon ecological analytics (e.g. urban
+/// predator/dog disturbance vs avian dawn chorus activity).
+#[derive(Debug, Clone, Copy, Default)]
+pub struct LiveWildlifeDetection<'a> {
+    /// Core acoustic detection columns shared with [`LiveDetection`].
+    pub detection: LiveDetection<'a>,
+    /// Darwin Core class / classifier `taxon_group` (`Mammalia`, `Amphibia`, …).
+    pub taxon_group: &'a str,
+    /// Darwin Core taxonomic order, when present.
+    pub taxon_order: Option<&'a str>,
+    /// Stable BirdNET taxon ID, when present.
+    pub birdnet_id: Option<&'a str>,
+    /// Canonical numeric iNaturalist taxon ID, when present.
+    pub inat_id: Option<&'a str>,
+}
+
 /// Which `SQLite` rows a stream reads.
 #[derive(Debug, Clone, Copy)]
 enum RowFilter<'a> {
@@ -759,6 +776,171 @@ impl AnalyticsDb {
             ],
         )?;
         Ok(())
+    }
+
+    /// Insert a single non-avian wildlife detection into `DuckDB`'s
+    /// `wildlife_detections` table alongside the `SQLite` write.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the insert fails.
+    pub fn insert_wildlife_detection(
+        &self,
+        w: &LiveWildlifeDetection<'_>,
+    ) -> Result<(), AnalyticsError> {
+        let d = &w.detection;
+        self.conn.execute(
+            "INSERT INTO wildlife_detections
+                (Date, Time, Sci_Name, Com_Name, taxon_group, taxon_order, birdnet_id, inat_id,
+                 Confidence, Lat, Lon, Cutoff, Week, Sens, Overlap, File_Name, detected_at_utc,
+                 run_id, Source)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            params![
+                d.date,
+                d.time,
+                d.sci_name,
+                d.com_name,
+                w.taxon_group,
+                w.taxon_order,
+                w.birdnet_id,
+                w.inat_id,
+                d.confidence,
+                d.lat,
+                d.lon,
+                d.cutoff,
+                d.week,
+                d.sens,
+                d.overlap,
+                d.file_name,
+                d.detected_at_utc,
+                d.run_id,
+                d.source,
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Atomically mirror `SQLite`'s `wildlife_detections` table into `DuckDB`.
+    ///
+    /// Returns the number of rows synced (`0` if `SQLite` predates migration 71
+    /// and has no `wildlife_detections` table yet).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if reading `SQLite` or writing `DuckDB` fails.
+    pub fn sync_wildlife_from_sqlite(
+        &self,
+        sqlite_conn: &rusqlite::Connection,
+    ) -> Result<u64, AnalyticsError> {
+        let read_err =
+            |e: rusqlite::Error| AnalyticsError::InvalidData(format!("SQLite read error: {e}"));
+        let exists: bool = sqlite_conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'wildlife_detections')",
+                [],
+                |row| row.get(0),
+            )
+            .map_err(read_err)?;
+        if !exists {
+            return Ok(0);
+        }
+
+        let mut stmt = sqlite_conn
+            .prepare(
+                "SELECT Date, Time, Sci_Name, Com_Name, taxon_group, taxon_order, birdnet_id, \
+                        inat_id, Confidence, Lat, Lon, Cutoff, Week, Sens, Overlap, File_Name, \
+                        detected_at_utc, run_id, Source \
+                 FROM wildlife_detections \
+                 WHERE review_verdict IS NOT 'rejected' \
+                 ORDER BY Date, Time, id",
+            )
+            .map_err(read_err)?;
+        let rows = stmt
+            .query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, String>(3)?,
+                    row.get::<_, String>(4)?,
+                    row.get::<_, Option<String>>(5)?,
+                    row.get::<_, Option<String>>(6)?,
+                    row.get::<_, Option<String>>(7)?,
+                    row.get::<_, f64>(8)?,
+                    row.get::<_, Option<f64>>(9)?,
+                    row.get::<_, Option<f64>>(10)?,
+                    row.get::<_, Option<f64>>(11)?,
+                    row.get::<_, Option<i32>>(12)?,
+                    row.get::<_, Option<f64>>(13)?,
+                    row.get::<_, Option<f64>>(14)?,
+                    row.get::<_, Option<String>>(15)?,
+                    row.get::<_, Option<i64>>(16)?,
+                    row.get::<_, Option<i64>>(17)?,
+                    row.get::<_, Option<String>>(18)?,
+                ))
+            })
+            .map_err(read_err)?;
+
+        self.conn
+            .execute_batch("BEGIN TRANSACTION; DELETE FROM wildlife_detections;")?;
+        let mut count = 0_u64;
+        let write_result = (|| -> Result<u64, AnalyticsError> {
+            let mut app = self.conn.appender("wildlife_detections")?;
+            for row in rows {
+                let (
+                    date,
+                    time,
+                    sci,
+                    com,
+                    tg,
+                    to,
+                    bn_id,
+                    inat_id,
+                    conf,
+                    lat,
+                    lon,
+                    cutoff,
+                    week,
+                    sens,
+                    overlap,
+                    file_name,
+                    utc,
+                    run_id,
+                    source,
+                ) = row.map_err(read_err)?;
+                app.append_row(params![
+                    date, time, sci, com, tg, to, bn_id, inat_id, conf, lat, lon, cutoff, week,
+                    sens, overlap, file_name, utc, run_id, source
+                ])?;
+                count += 1;
+            }
+            app.flush()?;
+            Ok(count)
+        })();
+        match write_result {
+            Ok(n) => {
+                self.conn.execute_batch("COMMIT;")?;
+                Ok(n)
+            }
+            Err(e) => {
+                let _ = self.conn.execute_batch("ROLLBACK;");
+                Err(e)
+            }
+        }
+    }
+
+    /// Count rows in `DuckDB`'s `wildlife_detections` table.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the query fails.
+    pub fn wildlife_detection_count(&self) -> Result<u64, AnalyticsError> {
+        let n: i64 =
+            self.conn
+                .query_row("SELECT COUNT(*) FROM wildlife_detections", [], |row| {
+                    row.get(0)
+                })?;
+        Ok(u64::try_from(n.max(0)).unwrap_or(0))
     }
 
     /// Delete a detection from the OLAP copy, mirroring `SQLite`'s
@@ -2156,5 +2338,87 @@ mod tests {
             )
             .map_err(|e| e.to_string());
         assert_eq!(via_view, Ok(2));
+    }
+
+    #[test]
+    fn wildlife_live_insert_and_sync_from_sqlite_mirror_non_avian_rows() {
+        let (db, _tmp) = make_db();
+        assert_eq!(db.wildlife_detection_count().unwrap(), 0);
+
+        // Live insert preserves taxon_group, birdnet_id, inat_id, and source.
+        db.insert_wildlife_detection(&LiveWildlifeDetection {
+            detection: LiveDetection {
+                source: Some("src_seed_1"),
+                detected_at_utc: Some(1_765_445_400),
+                ..live(
+                    "2026-12-11",
+                    "10:30:00",
+                    "Canis familiaris",
+                    "Domestic Dog",
+                    0.82,
+                    "dog.wav",
+                )
+            },
+            taxon_group: "Mammalia",
+            taxon_order: Some("Carnivora"),
+            birdnet_id: Some("BN10421"),
+            inat_id: Some("47144"),
+        })
+        .unwrap();
+        assert_eq!(db.wildlife_detection_count().unwrap(), 1);
+        assert_eq!(
+            db.detection_count().unwrap(),
+            0,
+            "non-avian wildlife rows must stay isolated from avian detections"
+        );
+
+        // SQLite without wildlife_detections (pre-migration 71) returns 0 cleanly.
+        let old_sc = rusqlite::Connection::open_in_memory().unwrap();
+        assert_eq!(db.sync_wildlife_from_sqlite(&old_sc).unwrap(), 0);
+        assert_eq!(db.wildlife_detection_count().unwrap(), 1);
+
+        // SQLite with wildlife_detections atomically replaces DuckDB's copy and
+        // skips rejected rows.
+        let sc = rusqlite::Connection::open_in_memory().unwrap();
+        sc.execute_batch(
+            "CREATE TABLE wildlife_detections (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                Date TEXT NOT NULL, Time TEXT NOT NULL,
+                Sci_Name TEXT NOT NULL, Com_Name TEXT NOT NULL,
+                taxon_group TEXT NOT NULL, taxon_order TEXT,
+                birdnet_id TEXT, inat_id TEXT,
+                Confidence REAL NOT NULL, Lat REAL, Lon REAL, Cutoff REAL,
+                Week INTEGER, Sens REAL, Overlap REAL, File_Name TEXT,
+                Source TEXT, run_id INTEGER, review_verdict TEXT,
+                detected_at_utc INTEGER
+             );
+             INSERT INTO wildlife_detections
+                (Date, Time, Sci_Name, Com_Name, taxon_group, taxon_order, birdnet_id, inat_id,
+                 Confidence, File_Name, Source, review_verdict, detected_at_utc)
+             VALUES
+                ('2026-12-11', '10:30:00', 'Canis familiaris', 'Domestic Dog', 'Mammalia', 'Carnivora',
+                 'BN10421', '47144', 0.82, 'dog.wav', 'src_seed_1', NULL, 1765445400),
+                ('2026-12-11', '11:15:00', 'Vulpes vulpes', 'Red Fox', 'Mammalia', 'Carnivora',
+                 'BN10500', '42069', 0.74, 'fox.wav', 'src_seed_1', NULL, 1765448100),
+                ('2026-12-11', '11:20:00', 'Canis lupus', 'Gray Wolf', 'Mammalia', 'Carnivora',
+                 'BN10422', '42048', 0.78, 'wolf.wav', 'src_seed_1', 'rejected', 1765448400);",
+        )
+        .unwrap();
+
+        assert_eq!(db.sync_wildlife_from_sqlite(&sc).unwrap(), 2);
+        assert_eq!(db.wildlife_detection_count().unwrap(), 2);
+
+        let (taxon_group, birdnet_id, inat_id): (String, Option<String>, Option<String>) = db
+            .conn
+            .query_row(
+                "SELECT taxon_group, birdnet_id, inat_id FROM wildlife_detections \
+                 WHERE Sci_Name = 'Vulpes vulpes'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(taxon_group, "Mammalia");
+        assert_eq!(birdnet_id.as_deref(), Some("BN10500"));
+        assert_eq!(inat_id.as_deref(), Some("42069"));
     }
 }

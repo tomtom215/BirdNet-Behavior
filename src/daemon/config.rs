@@ -1758,7 +1758,10 @@ mod tests {
 
     #[test]
     fn an_absent_noise_class_setting_takes_the_default() {
-        assert_eq!(resolve_noise_classes(None, None), ["Dog"]);
+        assert_eq!(
+            resolve_noise_classes(None, None),
+            ["Dog", "Canis familiaris"]
+        );
     }
 
     #[test]

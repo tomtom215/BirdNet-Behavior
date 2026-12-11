@@ -139,6 +139,10 @@ pub type EffortKey = (String, u8, String);
 #[derive(Debug)]
 pub struct MetricsRegistry {
     detections: RwLock<HashMap<(String, i64), AtomicU64>>,
+    /// Non-avian wildlife detections recorded into `wildlife_detections`, keyed
+    /// by `(taxon_group, scientific_name)`. Kept distinct from `detections` so
+    /// `birdnet_detections_total` stays 100% pure `Aves`.
+    wildlife_detections: RwLock<HashMap<(String, String), AtomicU64>>,
     inference_duration: Histogram,
     db_write_duration: Histogram,
     audio_source_up: RwLock<HashMap<String, AtomicU64>>,
@@ -322,6 +326,7 @@ impl MetricsRegistry {
     pub fn new() -> Self {
         Self {
             detections: RwLock::new(HashMap::new()),
+            wildlife_detections: RwLock::new(HashMap::new()),
             inference_duration: Histogram::new(),
             db_write_duration: Histogram::new(),
             audio_source_up: RwLock::new(HashMap::new()),
@@ -792,6 +797,23 @@ impl MetricsRegistry {
         }
     }
 
+    /// Increment `birdnet_wildlife_detections_total{taxon_group,species}` for a
+    /// non-avian biological detection stored in `wildlife_detections`.
+    pub fn inc_wildlife_detection(&self, taxon_group: &str, species: &str) {
+        let key = (taxon_group.to_owned(), species.to_owned());
+        if let Ok(map) = self.wildlife_detections.read()
+            && let Some(c) = map.get(&key)
+        {
+            c.fetch_add(1, Ordering::Relaxed);
+            return;
+        }
+        if let Ok(mut map) = self.wildlife_detections.write() {
+            map.entry(key)
+                .or_insert_with(|| AtomicU64::new(0))
+                .fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
     /// Record one inference latency observation (seconds).
     pub fn observe_inference_seconds(&self, seconds: f64) {
         self.inference_duration.observe(seconds);
@@ -994,8 +1016,17 @@ impl MetricsRegistry {
                     .collect()
             },
         );
+        let wildlife_detections = self.wildlife_detections.read().map_or_else(
+            |_| Vec::new(),
+            |m| {
+                m.iter()
+                    .map(|(k, v)| (k.clone(), v.load(Ordering::Relaxed)))
+                    .collect()
+            },
+        );
         MetricsSnapshot {
             detections,
+            wildlife_detections,
             inference: self.inference_duration.snapshot(),
             db_write: self.db_write_duration.snapshot(),
             source_up,
@@ -1076,6 +1107,8 @@ pub struct DiskFullSnapshot {
 pub struct MetricsSnapshot {
     /// Per-`(species, chunk_offset_secs)` detection counts.
     pub detections: Vec<((String, i64), u64)>,
+    /// Per-`(taxon_group, species)` non-avian wildlife detection counts.
+    pub wildlife_detections: Vec<((String, String), u64)>,
     /// Snapshot of the BirdNET decode-to-prediction latency histogram.
     ///
     /// Observed once per **stored detection** (`daemon::processor`, in the
@@ -1423,6 +1456,20 @@ pub fn render_runtime_metrics(snap: &MetricsSnapshot) -> String {
             "birdnet_detections_total{{species=\"{}\",chunk_offset=\"{}\"}} {}",
             escape_label(species),
             chunk_offset,
+            count
+        );
+    }
+
+    out.push_str("# HELP birdnet_wildlife_detections_total Total non-avian biological detections stored in wildlife_detections since process start, by taxon_group and species.\n");
+    out.push_str("# TYPE birdnet_wildlife_detections_total counter\n");
+    let mut sorted_wl = snap.wildlife_detections.clone();
+    sorted_wl.sort_by(|a, b| a.0.cmp(&b.0));
+    for ((taxon_group, species), count) in &sorted_wl {
+        let _ = writeln!(
+            out,
+            "birdnet_wildlife_detections_total{{taxon_group=\"{}\",species=\"{}\"}} {}",
+            escape_label(taxon_group),
+            escape_label(species),
             count
         );
     }

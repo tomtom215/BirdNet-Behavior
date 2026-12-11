@@ -103,8 +103,8 @@ decoration	crates/birdnet-web/src/routes/pages/cmdk.rs	render_recent	let-ok	let 
 decoration	crates/birdnet-web/src/routes/pages/cmdk.rs	render_recent	unwrap_or_default	tokio::task::spawn_blocking(move || { state2.with_read_db(|conn| { let Ok(mut stmt) = conn.prepare( "SELECT Co
 decoration	crates/birdnet-web/src/routes/pages/cmdk.rs	species_hits	let-ok	let Ok(..) = conn.prepare(&sql)
 decoration	crates/birdnet-web/src/routes/pages/cmdk.rs	species_hits	unwrap_or_default	tokio::task::spawn_blocking(move || { state2.with_read_db(|conn| { let pattern = birdnet_db::sqlite::like_cont
-setting-default	crates/birdnet-web/src/routes/pages/confidence.rs	station_floor	ok	birdnet_db::settings::get_or(conn, SETTING_KEY, "") .ok()
-setting-default	crates/birdnet-web/src/routes/pages/confidence.rs	station_floor	unwrap_or_else	birdnet_db::settings::get_or(conn, SETTING_KEY, "") .ok() .and_then(|v| parse_floor(&v)) .unwrap_or_else(defau
+setting-default	crates/birdnet-web/src/routes/pages/confidence.rs	station_floor_for	ok	birdnet_db::settings::get_or(conn, SETTING_KEY, "") .ok()
+setting-default	crates/birdnet-web/src/routes/pages/confidence.rs	station_floor_for	unwrap_or_else	birdnet_db::settings::get_or(conn, SETTING_KEY, "") .ok() .and_then(|v| parse_floor(&v)) .unwrap_or_else(|| de
 handled	crates/birdnet-web/src/routes/pages/correlation.rs	compute_acoustic_network	ok	state .with_read_db(|conn| top_cooccurrence_pairs(conn, days, 120, MIN_SHARED_BLOCKS)) .ok()
 handled	crates/birdnet-web/src/routes/pages/correlation.rs	compute_companion	ok	state .with_read_db(|conn| {
 handled	crates/birdnet-web/src/routes/pages/correlation.rs	compute_cooccurrence_matrix	ok	state .with_read_db(|conn| top_cooccurrence_pairs(conn, days, 120, MIN_SHARED_BLOCKS)) .ok()
@@ -137,6 +137,7 @@ decoration	crates/birdnet-web/src/routes/pages/search.rs	search_page	unwrap_or_d
 decoration	crates/birdnet-web/src/routes/pages/species_pages.rs	list_view	unwrap_or_default	birdnet_db::sqlite::species_sparklines(conn, 14).unwrap_or_default()
 decoration	crates/birdnet-web/src/routes/pages/species_pages.rs	photos_view	unwrap_or_default	birdnet_db::sqlite::species_sparklines(conn, 14).unwrap_or_default()
 decoration	crates/birdnet-web/src/routes/pages/species_pages.rs	wildlife_view	unwrap_or_default	birdnet_db::sqlite::species_sparklines(conn, 14).unwrap_or_default()
+decoration	crates/birdnet-web/src/routes/pages/species_pages.rs	wildlife_view	unwrap_or_default	birdnet_db::sqlite::wildlife_sparklines(conn, 14).unwrap_or_default()
 decoration	crates/birdnet-web/src/routes/pages/species_pages.rs	species_info_partial	unwrap_or_default	conn.query_row( "SELECT Sci_Name FROM detections WHERE Com_Name = ?1 LIMIT 1", [&com_name], |row| row.get::<_,
 decoration	crates/birdnet-web/src/routes/pages/species_pages.rs	species_info_partial	unwrap_or_default	tokio::task::spawn_blocking(move || { state_clone.with_read_db(|conn| { conn.query_row( "SELECT Sci_Name FROM 
 task-panic	crates/birdnet-web/src/routes/pages/species_pages.rs	species_page	unwrap_or_default	tokio::task::spawn_blocking(move || match view { "photos" => photos_view(&st, filter, s2.as_deref(), t2.as_ref
@@ -164,6 +165,7 @@ handled	crates/birdnet-web/src/state.rs	approve_quarantine_by	ok	self.with_read_
 handled	crates/birdnet-web/src/state.rs	clear_detection_review_by	match-err	match review_clip(conn, row)? { Err .. }
 handled	crates/birdnet-web/src/state.rs	run_blocking	match-err	match tokio::task::spawn_blocking(move || f(&state)).await { Err .. }
 handled	crates/birdnet-web/src/state.rs	set_detection_review_by	match-err	match review_clip(conn, row)? { Err .. }
+handled	crates/birdnet-web/src/state.rs	sync_initial_wildlife	match-err	match adb.sync_wildlife_from_sqlite(conn) { Err .. }
 task-panic	crates/birdnet-web/src/tls.rs	on_the_pool	ok	tokio::task::spawn_blocking(move || work(&cert, &key)) .await .ok()
 task-panic	crates/birdnet-web/src/tls.rs	spawn_renewer	ok	tokio::task::spawn_blocking(move || self_signed_expiry(&state_dir)) .await .ok()
 setting-default	crates/birdnet-web/src/tracking.rs	resolve_windows	ok	birdnet_db::settings::get_or(conn, "latitude", "") .ok()
@@ -192,6 +194,7 @@ setting-default	src/helpers/settings_overlay.rs	overlay_db_settings	unwrap_or_de
 setting-default	src/helpers/settings_overlay.rs	seed_db_settings_from_config	is_ok	set(conn, key, value, *category).is_ok()
 setting-default	src/helpers/settings_overlay.rs	seed_db_settings_from_config	ok	ensure_settings_table(conn).ok()
 setting-default	src/helpers/settings_overlay.rs	seed_db_settings_from_config	map_or_default	list(conn, None) .map_or_default(|rows| rows.into_iter().map(|s| s.key).collect())
+handled	src/helpers/state.rs	backfill_non_avian	match-err	match state.with_db(|conn| { birdnet_db::sqlite::backfill_non_avian_from_detections(conn, &non_avian_backfill)
 handled	src/helpers/state.rs	observed_names	match-err	match state.with_db(|conn| birdnet_db::sqlite::top_species(conn, 100_000)) { Err .. }
 fail-closed	src/helpers/system.rs	locked_clips	match-err	match state.with_db(|conn| birdnet_db::sqlite::kept_back_file_names(conn, retain_reviewed)) { Err .. }
 handled	src/integrations/acoustic_health.rs	sample_once	match-err	match state.with_db(|conn| record_sample(conn, &date, hour, &source, assessment.level)) { Err .. }

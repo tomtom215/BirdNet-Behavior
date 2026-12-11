@@ -1254,7 +1254,10 @@ async fn today_partial(
                     .iter()
                     .map(|f| super::recordings::base_name(f))
                     .collect();
-            let floor = super::confidence::station_floor(conn);
+            let floor = super::confidence::station_floor_for(
+                conn,
+                state.classifier_setup().model_defaults().is_v301,
+            );
             Ok::<_, birdnet_db::sqlite::DbError>((rows, total, locked, floor))
         })
     })
@@ -1269,8 +1272,26 @@ async fn today_partial(
                 return (StatusCode::OK, [(header::CONTENT_TYPE, "text/html")], html);
             }
 
-            for d in &detections {
-                render_detection_card(&mut html, d, &locked, names_state.names(), floor, manage);
+            for burst in group_consecutive_bursts(&detections, BURST_GAP_SECS) {
+                if let [single] = burst {
+                    render_detection_card(
+                        &mut html,
+                        single,
+                        &locked,
+                        names_state.names(),
+                        floor,
+                        manage,
+                    );
+                } else {
+                    render_detection_burst_card(
+                        &mut html,
+                        burst,
+                        &locked,
+                        names_state.names(),
+                        floor,
+                        manage,
+                    );
+                }
             }
 
             // "Load more" button if there are more results. It replaces
@@ -1497,7 +1518,134 @@ fn day_stack(
 /// clip offered a lock that protected nothing (M9).
 ///
 /// `manage` is whether the reader looks signed in: the lock toggle and Delete
-/// are drawn only then, since both post to routes behind the sign-in.
+/// Maximum elapsed gap (seconds) between consecutive detections of the same
+/// species that are collapsed into one expandable burst on `/today` feeds.
+pub(crate) const BURST_GAP_SECS: i64 = 60;
+
+/// Parse `HH:MM:SS` into seconds since local midnight for gap comparison when
+/// `detected_at_utc` is absent on legacy rows.
+fn parse_hms_secs(time: &str) -> Option<i64> {
+    let mut parts = time.split(':');
+    let h: i64 = parts.next()?.parse().ok()?;
+    let m: i64 = parts.next()?.parse().ok()?;
+    let s: i64 = parts.next()?.split('.').next()?.parse().ok()?;
+    Some(h * 3600 + m * 60 + s)
+}
+
+/// Elapsed seconds between a newer row (`newer`) and the immediately older
+/// adjacent row (`older`) in a newest-first detection slice.
+fn adjacent_gap_secs(
+    newer: &birdnet_db::sqlite::DetectionRow,
+    older: &birdnet_db::sqlite::DetectionRow,
+) -> Option<i64> {
+    if let (Some(a), Some(b)) = (newer.detected_at_utc, older.detected_at_utc) {
+        return Some(a - b);
+    }
+    if newer.date != older.date {
+        return None;
+    }
+    Some(parse_hms_secs(&newer.time)? - parse_hms_secs(&older.time)?)
+}
+
+/// Group consecutive newest-first detections of the same species within
+/// `max_gap_secs` into contiguous slices. Singletons remain length-1 slices so
+/// callers can render them unchanged.
+#[must_use]
+pub(crate) fn group_consecutive_bursts(
+    rows: &[birdnet_db::sqlite::DetectionRow],
+    max_gap_secs: i64,
+) -> Vec<&[birdnet_db::sqlite::DetectionRow]> {
+    if rows.is_empty() {
+        return Vec::new();
+    }
+    let mut groups = Vec::new();
+    let mut start = 0usize;
+    for i in 1..rows.len() {
+        let same_species = rows[i - 1].sci_name == rows[i].sci_name;
+        let same_date = rows[i - 1].date == rows[i].date;
+        let within_gap = adjacent_gap_secs(&rows[i - 1], &rows[i])
+            .is_some_and(|gap| (0..=max_gap_secs).contains(&gap));
+        if !(same_species && same_date && within_gap) {
+            groups.push(&rows[start..i]);
+            start = i;
+        }
+    }
+    groups.push(&rows[start..]);
+    groups
+}
+
+/// Return the highest-confidence detection inside a non-empty burst slice
+/// (breaking ties toward the newest row).
+#[must_use]
+pub(crate) fn peak_in_burst(
+    burst: &[birdnet_db::sqlite::DetectionRow],
+) -> &birdnet_db::sqlite::DetectionRow {
+    let mut best = &burst[0];
+    for row in &burst[1..] {
+        if row.confidence > best.confidence {
+            best = row;
+        }
+    }
+    best
+}
+
+/// Render a burst of `>= 2` consecutive detections of the same species as a
+/// native collapsible `<details>` card showing peak confidence, count (`×N`),
+/// and time span, expanding on click to all individual detection cards.
+fn render_detection_burst_card(
+    html: &mut String,
+    burst: &[birdnet_db::sqlite::DetectionRow],
+    locked: &std::collections::HashSet<String>,
+    names: &birdnet_core::i18n::NameLocalizer,
+    floor: f64,
+    manage: bool,
+) {
+    let peak = peak_in_burst(burst);
+    let newest = &burst[0];
+    let oldest = &burst[burst.len() - 1];
+    let shown = names.name(&peak.sci_name, &peak.com_name);
+    let enc_name = simple_url_encode(&peak.com_name);
+    let av = avatar(&peak.com_name, shown, &peak.sci_name, "");
+    let conf = conf_bar(peak.confidence, floor);
+    let com_name = escape_html(shown);
+    let sci_name = escape_html(&peak.sci_name);
+    let span = format!(
+        "{}–{}",
+        crate::display::clock(&oldest.time),
+        crate::display::clock(&newest.time)
+    );
+    let n = burst.len();
+    let _ = write!(
+        html,
+        "<details class=\"bnb-burst bnb-burst-card\">\
+         <summary class=\"bnb-card tdl-card bnb-burst-summary\">\
+           {av}\
+           <div class=\"tdl-main\">\
+             <div class=\"tdl-top\">\
+               <a href=\"/species/detail?name={enc_name}\" class=\"tdl-name\">{com_name}</a>\
+               <span class=\"bnb-pill bnb-burst-count\">×{n}</span>\
+             </div>\
+             <div class=\"tdl-sub\">\
+               <span class=\"tdl-sci\">{sci_name}</span>\
+               <span class=\"tdl-time mono\">{span}</span>\
+             </div>\
+           </div>\
+           {conf}\
+           <span class=\"bnb-meta bnb-burst-hint\">Expand</span>\
+         </summary>\
+         <div class=\"bnb-burst-items\">",
+    );
+    for d in burst {
+        render_detection_card(html, d, locked, names, floor, manage);
+    }
+    html.push_str("</div></details>");
+}
+
+/// Render a single detection card for `/pages/today-list`.
+///
+/// `manage` is true only when the request carries a valid admin session;
+/// Delete and the lock toggle are drawn only then, since both post to routes
+/// behind the sign-in.
 fn render_detection_card(
     html: &mut String,
     d: &birdnet_db::sqlite::DetectionRow,
@@ -2556,5 +2704,33 @@ mod tests {
         let html = todays_list_as(Some(format!("{}={token}", crate::session::COOKIE_NAME))).await;
         assert!(html.contains("/pages/today-delete"), "{html}");
         assert!(html.contains("recordings-lock"), "{html}");
+    }
+
+    #[test]
+    fn consecutive_same_species_within_60s_collapse_into_a_burst() {
+        let mk = |sci: &str, time: &str, utc: i64, conf: f64| birdnet_db::sqlite::DetectionRow {
+            date: "2026-12-11".to_owned(),
+            time: time.to_owned(),
+            sci_name: sci.to_owned(),
+            com_name: sci.to_owned(),
+            confidence: conf,
+            detected_at_utc: Some(utc),
+            ..Default::default()
+        };
+        // Newest-first: 3 robins within 24s -> 1 burst (peak 0.91);
+        // then 1 blackbird -> singleton; then 1 older robin >60s away -> singleton.
+        let rows = vec![
+            mk("Erithacus rubecula", "08:01:24", 100_084, 0.72),
+            mk("Erithacus rubecula", "08:01:12", 100_072, 0.91),
+            mk("Erithacus rubecula", "08:01:00", 100_060, 0.65),
+            mk("Turdus merula", "08:00:50", 100_050, 0.88),
+            mk("Erithacus rubecula", "07:59:00", 99_940, 0.77),
+        ];
+        let groups = group_consecutive_bursts(&rows, BURST_GAP_SECS);
+        assert_eq!(groups.len(), 3);
+        assert_eq!(groups[0].len(), 3);
+        assert!((peak_in_burst(groups[0]).confidence - 0.91).abs() < 1e-9);
+        assert_eq!(groups[1].len(), 1);
+        assert_eq!(groups[2].len(), 1);
     }
 }

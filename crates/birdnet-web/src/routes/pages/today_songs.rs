@@ -133,7 +133,10 @@ pub(super) async fn today_songs(State(state): State<AppState>) -> impl IntoRespo
             let by = name_search::todays_filter(&day, None, TodayFilter::All, state.names());
             let rows = birdnet_db::sqlite::search_detections(conn, &by, MAX_SONGS, 0)?;
             let total = birdnet_db::sqlite::search_detection_count(conn, &by)?;
-            let floor = super::confidence::station_floor(conn);
+            let floor = super::confidence::station_floor_for(
+                conn,
+                state.classifier_setup().model_defaults().is_v301,
+            );
             let sun = super::solar_times_local(conn).map(|(rise, set)| {
                 let (dawn, dusk) = super::civil_twilight_local(conn).unwrap_or((None, None));
                 Sun {

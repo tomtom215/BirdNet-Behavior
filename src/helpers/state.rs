@@ -491,6 +491,7 @@ pub fn init_taxonomy(
                             order: l.order.clone(),
                             genus: l.genus().map(ToOwned::to_owned),
                             inat_id: l.inat_id.clone(),
+                            birdnet_id: l.birdnet_id.clone(),
                         },
                     )
                 })
@@ -510,6 +511,57 @@ pub fn init_taxonomy(
                 "classifier label file could not be read: the species pages will not offer browsing by order or genus"
             );
             state
+        }
+    }
+}
+
+/// Idempotently move any pre-existing non-avian rows (e.g. mammals, amphibians,
+/// insects recorded before migration 71) from `detections` into
+/// `wildlife_detections`, preserving embeddings and repairing `DuckDB` parity.
+///
+/// Called through `state.run_blocking` during startup so SQLite and `DuckDB`
+/// work stays off the async runtime.
+pub fn backfill_non_avian(state: &birdnet_web::state::AppState) {
+    let non_avian_backfill: Vec<birdnet_db::sqlite::WildlifeTaxonBackfill<'_>> = state
+        .taxonomy_entries()
+        .filter_map(|(sci, t)| {
+            let tg = birdnet_core::detection::sound_class::is_non_avian_wildlife_class(
+                t.class.as_deref(),
+            )?;
+            Some(birdnet_db::sqlite::WildlifeTaxonBackfill {
+                sci_name: sci,
+                taxon_group: tg,
+                taxon_order: t.order.as_deref(),
+                birdnet_id: t.birdnet_id.as_deref(),
+                inat_id: t.inat_id.as_deref(),
+            })
+        })
+        .collect();
+    if non_avian_backfill.is_empty() {
+        return;
+    }
+    match state.with_db(|conn| {
+        birdnet_db::sqlite::backfill_non_avian_from_detections(conn, &non_avian_backfill)
+    }) {
+        Ok(0) => {}
+        Ok(moved) => {
+            tracing::info!(
+                moved,
+                "migrated pre-existing non-avian detections from detections to wildlife_detections"
+            );
+            #[cfg(feature = "analytics")]
+            if let Some(Err(e)) = state.resync_analytics_full() {
+                tracing::warn!(
+                    error = %e,
+                    "failed to resync DuckDB after non-avian detection backfill (non-fatal)"
+                );
+            }
+        }
+        Err(e) => {
+            tracing::warn!(
+                error = %e,
+                "non-avian detection backfill failed (non-fatal)"
+            );
         }
     }
 }

@@ -147,12 +147,137 @@ pub const DEFAULT_PRIVACY_RANK: usize = 10;
 /// operators can still opt into an explicit `PRIVACY_RANK` if desired.
 pub const DEFAULT_V3_PRIVACY_RANK: usize = 0;
 
-/// Default human-sound privacy confidence threshold for BirdNET+ V3.0.1 (`0.25`).
+/// Default human-sound privacy confidence threshold for BirdNET+ V3.0.1 (`0.04`).
 ///
-/// Sits >20× above V3.0.1's measured outdoor ambient `Homo sapiens` background
-/// (~0.004–0.012) so wild bird detections pass unimpeded while genuine speech near
-/// the microphone still suppresses the window and its neighbours.
-pub const DEFAULT_V3_PRIVACY_THRESHOLD: f32 = 0.25;
+/// Empirically calibrated on Raspberry Pi 4B outdoor audio (`460` 3-second
+/// chunks across wild birds and 15 ambient segments, plus preserved distant
+/// speech segments): pure bird and ambient `Homo sapiens` scores stay at
+/// `p50 = 0.0003`, `p95 = 0.0035`, `max = 0.0104` (`0.00%` false-positive rate
+/// at `0.04`), while genuine outdoor speech reaches `0.044–0.080` and now
+/// suppresses the window and its neighbours.
+pub const DEFAULT_V3_PRIVACY_THRESHOLD: f32 = 0.04;
+
+/// Default ONNX Runtime intra-op thread count per classifier session (`2`).
+///
+/// Benchmarked on Raspberry Pi 4B across `num_threads ∈ {1, 2, 3, 4}`: `2`
+/// achieves `3.62–3.70×` real-time (`812–828 ms / 3 s` window) at `52.4%` duty
+/// CPU with `0.0 MiB` RAM penalty while leaving two cores free for capture,
+/// web, and DuckDB.
+pub const DEFAULT_INFERENCE_THREADS: usize = 2;
+
+/// Default maximum chunks combined per batched ONNX Runtime forward pass (`2`).
+///
+/// Benchmarked on Raspberry Pi 4B across `max_batch_size ∈ {1, 2, 4}`: `2`
+/// improves throughput (`-2.0%` at `2` threads, `-25.9%` at `3` threads) with
+/// `0.0 MiB` additional `VmRSS`/`VmHWM` and exact (`< 1e-6`) score parity;
+/// operators can raise up to [`crate::inference::model::MAX_INFERENCE_BATCH_SIZE`]
+/// (`4`) via `INFERENCE_BATCH_SIZE`.
+pub const DEFAULT_INFERENCE_BATCH_SIZE: usize = 2;
+
+/// How non-avian biological detections (`Mammalia`, `Amphibia`, `Insecta`,
+/// `Reptilia`, …) are handled by the detection processor (`NON_AVIAN_POLICY`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum NonAvianPolicy {
+    /// Store non-avian wildlife detections in the dedicated
+    /// `wildlife_detections` table (default), keeping `detections` 100% pure
+    /// `Aves`.
+    #[default]
+    Separate,
+    /// Drop all non-avian biological detections instead of recording them.
+    Drop,
+}
+
+impl NonAvianPolicy {
+    /// Canonical lowercase configuration token.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Separate => "separate",
+            Self::Drop => "drop",
+        }
+    }
+}
+
+/// Resolved operator policy for non-avian wildlife classes
+/// (`NON_AVIAN_POLICY` + `NON_AVIAN_TAXA`).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct NonAvianConfig {
+    /// Whether non-avian biological detections are stored in
+    /// `wildlife_detections` (`Separate`) or dropped (`Drop`).
+    pub policy: NonAvianPolicy,
+    /// Optional case-insensitive allowlist of non-avian biological classes to
+    /// store when `policy == Separate` (e.g. `["Amphibia", "Insecta"]`).
+    /// `None` means all biological non-avian classes (`NON_AVIAN_TAXA=all`).
+    pub allowed_taxa: Option<Vec<String>>,
+}
+
+impl NonAvianConfig {
+    /// Parse `NON_AVIAN_POLICY` and `NON_AVIAN_TAXA`, returning `(config,
+    /// warnings)` so typos surface loudly while falling back to the safe
+    /// `separate` + `all` default.
+    #[must_use]
+    pub fn from_raw(policy_raw: Option<&str>, taxa_raw: Option<&str>) -> (Self, Vec<String>) {
+        let mut warnings = Vec::new();
+        let policy = match policy_raw.map(str::trim).filter(|s| !s.is_empty()) {
+            None => NonAvianPolicy::Separate,
+            Some(v) if v.eq_ignore_ascii_case("separate") => NonAvianPolicy::Separate,
+            Some(v) if v.eq_ignore_ascii_case("drop") || v.eq_ignore_ascii_case("exclude") => {
+                NonAvianPolicy::Drop
+            }
+            Some(other) => {
+                warnings.push(format!(
+                    "NON_AVIAN_POLICY={other:?} is not recognised (expected \"separate\" or \"drop\"); \
+                     defaulting to \"separate\""
+                ));
+                NonAvianPolicy::Separate
+            }
+        };
+
+        let allowed_taxa = match taxa_raw.map(str::trim).filter(|s| !s.is_empty()) {
+            None => None,
+            Some(v) if v.eq_ignore_ascii_case("all") || v == "*" => None,
+            Some(v) if v.eq_ignore_ascii_case("none") => Some(Vec::new()),
+            Some(list) => {
+                let parsed: Vec<String> = list
+                    .split(',')
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToOwned::to_owned)
+                    .collect();
+                if parsed.is_empty() {
+                    None
+                } else {
+                    Some(parsed)
+                }
+            }
+        };
+
+        (
+            Self {
+                policy,
+                allowed_taxa,
+            },
+            warnings,
+        )
+    }
+
+    /// Whether a detection in `taxon_group` (a non-avian biological class such
+    /// as `"Mammalia"` or `"Amphibia"`) should be stored in
+    /// `wildlife_detections`.
+    #[must_use]
+    pub fn should_store(&self, taxon_group: &str) -> bool {
+        if self.policy == NonAvianPolicy::Drop {
+            return false;
+        }
+        let tg = taxon_group.trim();
+        if tg.is_empty() {
+            return false;
+        }
+        self.allowed_taxa
+            .as_ref()
+            .is_none_or(|allowed| allowed.iter().any(|a| a.eq_ignore_ascii_case(tg)))
+    }
+}
 
 /// Return the default `PRIVACY_RANK` for a station whose primary labels are (or
 /// are not) BirdNET+ V3.0.1 (`birdnet_id`-keyed).
@@ -710,5 +835,36 @@ MODEL=BirdNET_GLOBAL_6K_V2.4_Model_FP16
         assert_eq!(neither.get("SEGMENT_DURATION"), None);
         let empty_rl = Config::parse("RECORDING_LENGTH=\n").unwrap();
         assert_eq!(empty_rl.get("SEGMENT_DURATION"), None);
+    }
+
+    #[test]
+    fn non_avian_config_parses_policy_and_taxa_allowlist() {
+        let (default_cfg, warns) = NonAvianConfig::from_raw(None, None);
+        assert!(warns.is_empty());
+        assert_eq!(default_cfg.policy, NonAvianPolicy::Separate);
+        assert!(default_cfg.should_store("Mammalia"));
+        assert!(default_cfg.should_store("Amphibia"));
+
+        let (drop_cfg, warns) = NonAvianConfig::from_raw(Some("drop"), None);
+        assert!(warns.is_empty());
+        assert_eq!(drop_cfg.policy, NonAvianPolicy::Drop);
+        assert!(!drop_cfg.should_store("Mammalia"));
+
+        let (subset, warns) = NonAvianConfig::from_raw(Some("separate"), Some("Amphibia, Insecta"));
+        assert!(warns.is_empty());
+        assert!(subset.should_store("amphibia"));
+        assert!(subset.should_store("Insecta"));
+        assert!(!subset.should_store("Mammalia"));
+
+        let (bad, warns) = NonAvianConfig::from_raw(Some("bogus"), Some("none"));
+        assert_eq!(warns.len(), 1);
+        assert_eq!(bad.policy, NonAvianPolicy::Separate);
+        assert!(!bad.should_store("Mammalia"));
+    }
+
+    #[test]
+    fn v301_privacy_threshold_is_empirically_calibrated() {
+        assert!((DEFAULT_V3_PRIVACY_THRESHOLD - 0.04).abs() < f32::EPSILON);
+        assert_eq!(DEFAULT_V3_PRIVACY_RANK, 0);
     }
 }

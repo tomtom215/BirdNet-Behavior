@@ -18,7 +18,7 @@ mod live;
 mod sync;
 
 pub use embeddings::{EMBEDDING_ARRAY_DIM, SimilarEmbeddingRow};
-pub use sync::{LiveDetection, RecentRecordingEffort, RecordingEffortRow};
+pub use sync::{LiveDetection, LiveWildlifeDetection, RecentRecordingEffort, RecordingEffortRow};
 
 use duckdb::{Connection, Error as DuckDbError};
 use std::fmt;
@@ -799,6 +799,27 @@ impl AnalyticsDb {
                 date VARCHAR NOT NULL,
                 source VARCHAR NOT NULL,
                 seconds DOUBLE NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS wildlife_detections (
+                Date TEXT NOT NULL,
+                Time TEXT NOT NULL,
+                Sci_Name TEXT NOT NULL,
+                Com_Name TEXT NOT NULL,
+                taxon_group TEXT NOT NULL,
+                taxon_order TEXT,
+                birdnet_id TEXT,
+                inat_id TEXT,
+                Confidence DOUBLE NOT NULL,
+                Lat DOUBLE,
+                Lon DOUBLE,
+                Cutoff DOUBLE,
+                Week INTEGER,
+                Sens DOUBLE,
+                Overlap DOUBLE,
+                File_Name TEXT,
+                detected_at_utc BIGINT,
+                run_id BIGINT,
+                Source TEXT
             );",
         )?;
         Ok(Self {

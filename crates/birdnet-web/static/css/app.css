@@ -7276,3 +7276,15 @@ input[type="range"]:disabled { cursor: not-allowed; opacity: .5; }
 @media (prefers-reduced-motion: reduce) { .cp-btn { transition: none; } }
 :root[data-motion="reduced"] .cp-btn { transition: none; }
 /* /clip-player-dock */
+
+/* Collapsible same-species bursts on /today feeds */
+.bnb-burst > summary { list-style: none; cursor: pointer; }
+.bnb-burst > summary::-webkit-details-marker { display: none; }
+.bnb-burst-count { margin-left: 0.35rem; font-variant-numeric: tabular-nums; }
+.bnb-burst-hint { font-size: 0.78rem; padding: 0 0.25rem; }
+.bnb-burst[open] > summary .bnb-burst-hint { opacity: 0.6; }
+.bnb-burst-items {
+  margin-left: 0.75rem;
+  padding-left: 0.75rem;
+  border-left: 2px solid var(--border);
+}
