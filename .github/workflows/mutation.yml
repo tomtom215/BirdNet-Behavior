@@ -294,7 +294,7 @@ jobs:
           toolchain: stable
       - name: Install cargo-nextest and mold
         if: steps.gate.outputs.run == 'true' && steps.tree-cache.outputs.cache-hit != 'true'
-        uses: taiki-e/install-action@c509219cf42fba86913069efd0ade2458c59337b # v2.90.1
+        uses: taiki-e/install-action@ba5e746c23a7afe3397118297613968c6e2d46e6 # v2.90.16
         with:
           tool: cargo-nextest@0.9.152,mold@3.0.0
       - name: Compile baseline test binary into shared mutants cache
@@ -857,7 +857,7 @@ jobs:
 
       - name: Install cargo-mutants, cargo-nextest, and mold
         if: steps.gate.outputs.run == 'true'
-        uses: taiki-e/install-action@c509219cf42fba86913069efd0ade2458c59337b # v2.90.1
+        uses: taiki-e/install-action@ba5e746c23a7afe3397118297613968c6e2d46e6 # v2.90.16
         with:
           tool: cargo-mutants@27.1.0,cargo-nextest@0.9.152,mold@3.0.0
 
