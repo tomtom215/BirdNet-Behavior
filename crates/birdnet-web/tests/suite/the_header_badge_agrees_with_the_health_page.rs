@@ -104,10 +104,7 @@ fn running_models() -> ModelsState {
         primary,
         model_path: std::path::PathBuf::from(format!("/m/{id}.onnx")),
         labels_path: Some(std::path::PathBuf::from(format!("/m/{id}_labels.txt"))),
-        status: ClassifierStatus::Judging {
-            sources: Vec::new(),
-            unrouted_sources: primary,
-        },
+        status: ClassifierStatus::judging(Vec::new(), primary, false),
     };
     ModelsState {
         detector: DetectorState::Running,

@@ -1359,10 +1359,7 @@ mod tests {
             primary: true,
             model_path: model.clone(),
             labels_path: Some(labels.clone()),
-            status: ClassifierStatus::Judging {
-                sources: Vec::new(),
-                unrouted_sources: true,
-            },
+            status: ClassifierStatus::judging_all(),
         }]);
         metrics.set_model_info(&[birdnet_core::inference::registry::ModelInfo {
             id: "birdnet".to_owned(),
@@ -1427,10 +1424,7 @@ mod tests {
             primary: true,
             model_path: model.clone(),
             labels_path: Some(labels.clone()),
-            status: ClassifierStatus::Judging {
-                sources: Vec::new(),
-                unrouted_sources: true,
-            },
+            status: ClassifierStatus::judging_all(),
         }]);
         metrics.set_model_info(&[birdnet_core::inference::registry::ModelInfo {
             id: "birdnet".to_owned(),

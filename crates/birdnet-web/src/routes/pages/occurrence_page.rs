@@ -60,6 +60,11 @@ struct PageQuery {
     /// `1` on the request "Show the next" makes through htmx: only the next rows
     /// are wanted, to be appended to the list already on the page.
     more: Option<String>,
+    /// `1` when the operator asks to show every admitted species at once
+    /// instead of paging by [`LIST_PAGE`].
+    all: Option<String>,
+    /// `near` to inspect held-back species closest to the threshold.
+    view: Option<String>,
 }
 
 /// The twelve months, for the week selector.
@@ -148,6 +153,8 @@ async fn occurrence_page(
     // to the list already on the page. Without script the same link is a link, and
     // `more` alone (no htmx header) is just a page at that offset.
     let rows_only = params.more.as_deref() == Some("1") && headers.contains_key("hx-request");
+    let show_all = params.all.as_deref() == Some("1");
+    let show_near = params.view.as_deref() == Some("near");
 
     let body = match state.occurrence_source() {
         None => unavailable_card(
@@ -173,12 +180,16 @@ async fn occurrence_page(
                             .collect();
                     results(
                         &report,
-                        query.as_deref(),
-                        offset,
+                        &PageView {
+                            query: query.as_deref(),
+                            offset,
+                            show_all,
+                            show_near,
+                            may_manage,
+                        },
                         &names,
                         &also,
                         &notes,
-                        may_manage,
                     )
                 }
             }
@@ -262,17 +273,29 @@ fn unavailable_for(reason: &Unavailable) -> String {
     }
 }
 
-/// The answer and the list, for a report that exists. `may_manage`: the reader can change the
-/// station's species lists (see [`allow_link`]).
+/// View options resolved from the query string and session state for [`results`].
+struct PageView<'a> {
+    query: Option<&'a str>,
+    offset: usize,
+    show_all: bool,
+    show_near: bool,
+    may_manage: bool,
+}
+
+/// The answer and the list, for a report that exists. `view.may_manage`: the
+/// reader can change the station's species lists (see [`allow_link`]).
 fn results(
     report: &OccurrenceReport,
-    query: Option<&str>,
-    offset: usize,
+    view: &PageView<'_>,
     names: &birdnet_core::i18n::NameLocalizer,
     also: &std::collections::HashSet<String>,
     notes: &[String],
-    may_manage: bool,
 ) -> String {
+    let query = view.query;
+    let offset = view.offset;
+    let show_all = view.show_all;
+    let show_near = view.show_near;
+    let may_manage = view.may_manage;
     let mut out = String::new();
     for note in notes {
         let _ = write!(
@@ -333,7 +356,11 @@ fn results(
         out.push_str("</section>");
     }
 
-    out.push_str(&admitted_list(report, query, offset, names));
+    if show_near {
+        out.push_str(&near_threshold_list(report, query, names));
+    } else {
+        out.push_str(&admitted_list(report, query, offset, show_all, names));
+    }
     out
 }
 
@@ -468,14 +495,46 @@ fn admitted_selection(report: &OccurrenceReport) -> Selected<'_> {
     )
 }
 
-/// The rows `offset..offset + LIST_PAGE` of the admitted list, as `<li>`s.
+/// Held-back species closest to the station's range threshold, most likely
+/// first, capped to keep the view scannable. Only range-held species with a
+/// non-trivial probability (`>= max(10% of threshold, 0.001)`) are included so
+/// near-zero vagrants do not crowd out genuine borderline candidates.
+const NEAR_THRESHOLD_LIMIT: usize = 50;
+
+fn near_threshold_species(
+    report: &OccurrenceReport,
+) -> Vec<&birdnet_core::inference::species_filter::OccurrenceScore> {
+    let floor = (report.threshold * 0.1).max(0.001);
+    let mut near: Vec<_> = report
+        .species
+        .iter()
+        .filter(|s| {
+            Verdict::of(s, report.threshold) == Verdict::HeldBackByRange && s.probability >= floor
+        })
+        .collect();
+    near.sort_by(|a, b| {
+        b.probability
+            .total_cmp(&a.probability)
+            .then_with(|| a.scientific_name.cmp(&b.scientific_name))
+    });
+    near.truncate(NEAR_THRESHOLD_LIMIT);
+    near
+}
+
+/// The rows `offset..offset + limit` of the admitted list, as `<li>`s.
 fn admitted_rows(
     picked: &Selected<'_>,
     offset: usize,
+    limit: Option<usize>,
     names: &birdnet_core::i18n::NameLocalizer,
 ) -> String {
     let mut out = String::new();
-    for score in picked.species.iter().skip(offset).take(LIST_PAGE) {
+    let iter = picked.species.iter().skip(offset);
+    let slice: Vec<_> = match limit {
+        Some(n) => iter.take(n).collect(),
+        None => iter.collect(),
+    };
+    for score in slice {
         let _ = write!(
             out,
             r#"<li><span class="occ-li-name">{name}<span class="bnb-meta"> <i>{sci}</i></span></span><span class="bnb-meta occ-li-pct">{pct}</span></li>"#,
@@ -485,6 +544,16 @@ fn admitted_rows(
         );
     }
     out
+}
+
+/// Format the visible range summary (`Showing 1–25 of 137`).
+fn showing_range_text(from: usize, to: usize, matched: usize) -> String {
+    format!(
+        "Showing {}–{} of {}",
+        crate::routes::pages::group_thousands(i64::try_from(from).unwrap_or(i64::MAX)),
+        crate::routes::pages::group_thousands(i64::try_from(to).unwrap_or(i64::MAX)),
+        crate::routes::pages::group_thousands(i64::try_from(matched).unwrap_or(i64::MAX)),
+    )
 }
 
 /// The "Show the next" control for the page after `offset`, inside the slot htmx
@@ -502,11 +571,20 @@ fn more_control(
     matched: usize,
     oob: bool,
 ) -> String {
-    let shown_to = offset + LIST_PAGE;
+    let shown_to = offset.saturating_add(LIST_PAGE);
     let link = if shown_to < matched {
+        let remaining = matched - shown_to;
+        let next_step = remaining.min(LIST_PAGE);
         let q = query.map_or_default(|q| format!("&amp;q={}", simple_url_encode(q)));
+        let label = if remaining > next_step {
+            format!("Show the next {next_step} ({remaining} remaining)")
+        } else {
+            format!("Show the next {next_step}")
+        };
+        let all_count =
+            crate::routes::pages::group_thousands(i64::try_from(matched).unwrap_or(i64::MAX));
         format!(
-            r##"<p><a class="bnb-btn" id="occ-more-link" href="{PATH}?week={week}{q}&amp;offset={shown_to}#occ-admitted-h" hx-get="{PATH}?week={week}{q}&amp;offset={shown_to}&amp;more=1" hx-target="#occ-list" hx-swap="beforeend" hx-push-url="false">Show the next {LIST_PAGE}</a></p>"##
+            r##"<p class="occ-more-actions"><a class="bnb-btn" id="occ-more-link" href="{PATH}?week={week}{q}&amp;offset={shown_to}#occ-admitted-h" hx-get="{PATH}?week={week}{q}&amp;offset={shown_to}&amp;more=1" hx-target="#occ-list" hx-swap="beforeend" hx-push-url="false">{label}</a> <a class="bnb-btn ghost" href="{PATH}?week={week}{q}&amp;all=1#occ-admitted-h">Show all {all_count}</a></p>"##
         )
     } else {
         String::new()
@@ -518,9 +596,10 @@ fn more_control(
 }
 
 /// What htmx appends when "Show the next" is pressed: the rows, the control for
-/// the page after them (swapped into its slot), and the count for a screen reader
-/// (swapped into the page's status region, which is why it is not a region of
-/// its own: a live region that is replaced is not announced).
+/// the page after them (swapped into its slot), the visible range count, and
+/// the count for a screen reader (swapped into the page's status region, which
+/// is why it is not a region of its own: a live region that is replaced is not
+/// announced).
 fn admitted_more(
     report: &OccurrenceReport,
     query: Option<&str>,
@@ -528,25 +607,44 @@ fn admitted_more(
     names: &birdnet_core::i18n::NameLocalizer,
 ) -> String {
     let picked = admitted_selection(report);
-    let shown_to = (offset + LIST_PAGE).min(picked.matched);
+    let shown_to = offset.saturating_add(LIST_PAGE).min(picked.matched);
+    let visible_showing = if picked.matched == 0 {
+        String::new()
+    } else {
+        format!(
+            r#"<p class="bnb-meta occ-showing" id="occ-showing" hx-swap-oob="true">{}</p>"#,
+            showing_range_text(1, shown_to, picked.matched),
+        )
+    };
     format!(
-        r#"{rows}{more}<span hx-swap-oob="innerHTML:#occ-status">Showing {shown_to} of {matched}.</span>"#,
-        rows = admitted_rows(&picked, offset, names),
+        r#"{rows}{more}{visible_showing}<span hx-swap-oob="innerHTML:#occ-status">Showing {shown_to} of {matched}.</span>"#,
+        rows = admitted_rows(&picked, offset, Some(LIST_PAGE), names),
         more = more_control(report.week, query, offset, picked.matched, true),
         matched = picked.matched,
     )
 }
 
-/// The species the station admits, a page at a time.
+/// The species the station admits, a page at a time (or all at once when `show_all` is set).
 fn admitted_list(
     report: &OccurrenceReport,
     query: Option<&str>,
     offset: usize,
+    show_all: bool,
     names: &birdnet_core::i18n::NameLocalizer,
 ) -> String {
     let picked = admitted_selection(report);
+    let q = query.map_or_default(|q| format!("&amp;q={}", simple_url_encode(q)));
+    let near_count = near_threshold_species(report).len();
+    let near_link = if near_count > 0 {
+        format!(
+            r#" · <a href="{PATH}?week={week}{q}&amp;view=near#occ-near-h">Near threshold ({near_count} held back)</a>"#,
+            week = report.week,
+        )
+    } else {
+        String::new()
+    };
     let mut out = format!(
-        r#"<section class="occ-admitted" aria-labelledby="occ-admitted-h"><h2 class="occ-h" id="occ-admitted-h">Birds this station admits in {}</h2><p class="bnb-meta occ-count">{} of the {} species the range model scores.</p>"#,
+        r#"<section class="occ-admitted" aria-labelledby="occ-admitted-h"><h2 class="occ-h" id="occ-admitted-h">Birds this station admits in {}</h2><p class="bnb-meta occ-count">{} of the {} species the range model scores.{near_link}</p>"#,
         week_prose(report.week),
         crate::routes::pages::group_thousands(i64::try_from(picked.matched).unwrap_or(i64::MAX)),
         crate::routes::pages::group_thousands(
@@ -559,13 +657,71 @@ fn admitted_list(
         );
         return out;
     }
+    if show_all {
+        let showing = showing_range_text(1, picked.matched, picked.matched);
+        let _ = write!(
+            out,
+            r#"<p class="bnb-meta occ-showing" id="occ-showing">{showing} · <a href="{PATH}?week={week}{q}#occ-admitted-h">Page by {LIST_PAGE}</a></p><ul class="occ-list" id="occ-list">{rows}</ul><p class="sr-only" id="occ-status" role="status"></p>"#,
+            week = report.week,
+            rows = admitted_rows(&picked, 0, None, names),
+        );
+        out.push_str("</section>");
+        return out;
+    }
+    if offset >= picked.matched {
+        let _ = write!(
+            out,
+            r#"<p class="bnb-meta occ-showing" id="occ-showing">No more species at this offset. <a href="{PATH}?week={week}{q}#occ-admitted-h">Back to the start</a></p></section>"#,
+            week = report.week,
+        );
+        return out;
+    }
+    let shown_from = offset.saturating_add(1);
+    let shown_to = offset.saturating_add(LIST_PAGE).min(picked.matched);
+    let showing = showing_range_text(shown_from, shown_to, picked.matched);
     let _ = write!(
         out,
-        r#"<ul class="occ-list" id="occ-list">{rows}</ul>{more}<p class="sr-only" id="occ-status" role="status"></p>"#,
-        rows = admitted_rows(&picked, offset, names),
+        r#"<p class="bnb-meta occ-showing" id="occ-showing">{showing}</p><ul class="occ-list" id="occ-list">{rows}</ul>{more}<p class="sr-only" id="occ-status" role="status"></p>"#,
+        rows = admitted_rows(&picked, offset, Some(LIST_PAGE), names),
         more = more_control(report.week, query, offset, picked.matched, false),
     );
     out.push_str("</section>");
+    out
+}
+
+/// Borderline species held back just below the range threshold (`?view=near`).
+fn near_threshold_list(
+    report: &OccurrenceReport,
+    query: Option<&str>,
+    names: &birdnet_core::i18n::NameLocalizer,
+) -> String {
+    let q = query.map_or_default(|q| format!("&amp;q={}", simple_url_encode(q)));
+    let near = near_threshold_species(report);
+    let threshold = percent_text(report.threshold);
+    let mut out = format!(
+        r#"<section class="occ-near" aria-labelledby="occ-near-h"><h2 class="occ-h" id="occ-near-h">Near-threshold species held back in {}</h2><p class="bnb-meta occ-count">Up to {NEAR_THRESHOLD_LIMIT} range-filtered species scoring closest below {threshold}. <a href="{PATH}?week={week}{q}#occ-admitted-h">Back to admitted species</a></p>"#,
+        week_prose(report.week),
+        week = report.week,
+    );
+    if near.is_empty() {
+        out.push_str(
+            r#"<div class="empty-state"><p class="display es-h">No near-threshold species this week.</p><p class="bnb-meta es-sub">No held-back species scored close to the station's threshold.</p></div></section>"#,
+        );
+        return out;
+    }
+    out.push_str(r#"<ul class="occ-list" id="occ-near-list">"#);
+    for score in near {
+        let _ = write!(
+            out,
+            r#"<li><span class="occ-near-name"><a href="{PATH}?week={week}&amp;q={sci_q}">{name}</a><span class="bnb-meta"> <i>{sci}</i></span></span><span class="bnb-meta occ-li-pct">{pct}</span></li>"#,
+            week = report.week,
+            sci_q = simple_url_encode(&score.scientific_name),
+            name = escape_html(names.name(&score.scientific_name, &score.common_name)),
+            sci = escape_html(&score.scientific_name),
+            pct = percent_text(score.probability),
+        );
+    }
+    out.push_str("</ul></section>");
     out
 }
 

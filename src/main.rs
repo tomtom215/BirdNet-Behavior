@@ -358,6 +358,14 @@ fn restart_in_place() {
 #[cfg(not(unix))]
 fn restart_in_place() {}
 
+/// Return the configured model label for startup logging: prefer `MODEL_PATH`,
+/// fall back to legacy `MODEL`, and otherwise report `"default"`.
+fn configured_model_label(c: &birdnet_core::config::Config) -> &str {
+    c.get("MODEL_PATH")
+        .or_else(|| c.get("MODEL"))
+        .unwrap_or("default")
+}
+
 /// Log the outcome of loading `birdnet.conf` at startup, warning on unknown
 /// keys and hinting at `--import-birdnet-pi-conf` when five or more legacy
 /// BirdNET-Pi keys appear.
@@ -367,7 +375,7 @@ fn inspect_startup_config(
 ) -> Option<birdnet_core::config::Config> {
     match loaded {
         Ok(c) => {
-            tracing::info!(model = c.get_or("MODEL", "unknown"), "configuration loaded");
+            tracing::info!(model = configured_model_label(&c), "configuration loaded");
             let unknown_keys = c.unknown_keys();
             for unknown in &unknown_keys {
                 tracing::warn!(
@@ -739,5 +747,23 @@ mod tests {
         let mut server_cli = cli(&[]);
         super::apply_station_defaults(&mut server_cli, Some(&cfg));
         assert!(server_cli.watch_dir.is_some());
+    }
+
+    #[test]
+    fn configured_model_label_prefers_model_path_over_legacy_model() {
+        let with_path = birdnet_core::config::Config::parse(
+            "MODEL_PATH=/models/birdnet-v3.onnx\nMODEL=legacy\n",
+        )
+        .unwrap();
+        assert_eq!(
+            super::configured_model_label(&with_path),
+            "/models/birdnet-v3.onnx"
+        );
+
+        let legacy_only = birdnet_core::config::Config::parse("MODEL=birdnet-v24\n").unwrap();
+        assert_eq!(super::configured_model_label(&legacy_only), "birdnet-v24");
+
+        let empty = birdnet_core::config::Config::parse("LATITUDE=52.52\n").unwrap();
+        assert_eq!(super::configured_model_label(&empty), "default");
     }
 }

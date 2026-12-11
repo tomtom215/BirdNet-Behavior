@@ -469,14 +469,7 @@ mod tests {
             status,
         };
         let published = vec![
-            configured(
-                "birdnet",
-                true,
-                ClassifierStatus::Judging {
-                    sources: Vec::new(),
-                    unrouted_sources: true,
-                },
-            ),
+            configured("birdnet", true, ClassifierStatus::judging_all()),
             configured(
                 "perch",
                 false,

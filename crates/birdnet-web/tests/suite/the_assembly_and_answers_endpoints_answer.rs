@@ -238,3 +238,110 @@ async fn answers_refuses_what_it_cannot_ask() {
     assert_eq!(status, StatusCode::OK, "defaults answer: {body}");
     assert_eq!(body["answers"]["within_secs"], 60, "{body}");
 }
+
+/// V3.0.1 emits "Common Blackbird" (not V2.4's "Eurasian Blackbird") for
+/// `Turdus merula`. Bare `/assembly`, `/patterns`, and `/sequence-count` must
+/// resolve against the station's active dawn species rather than returning
+/// zero matches on hardcoded V2.4 English names, and explicit scientific-name
+/// queries must match directly.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn bare_sequence_endpoints_and_scientific_names_work_for_v3_common_names() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let sqlite = dir.path().join("birds.db");
+    {
+        let conn = birdnet_db::sqlite::open_or_create(&sqlite).expect("sqlite");
+        let rows = [
+            (
+                "2026-12-10",
+                "05:00:00",
+                "Erithacus rubecula",
+                "European Robin",
+            ),
+            (
+                "2026-12-10",
+                "05:05:00",
+                "Turdus merula",
+                "Common Blackbird",
+            ),
+            (
+                "2026-12-10",
+                "05:10:00",
+                "Troglodytes troglodytes",
+                "Eurasian Wren",
+            ),
+            (
+                "2026-12-10",
+                "05:20:00",
+                "Erithacus rubecula",
+                "European Robin",
+            ),
+            (
+                "2026-12-10",
+                "05:25:00",
+                "Turdus merula",
+                "Common Blackbird",
+            ),
+            (
+                "2026-12-10",
+                "05:30:00",
+                "Troglodytes troglodytes",
+                "Eurasian Wren",
+            ),
+        ];
+        for (i, (date, time, sci, com)) in rows.iter().enumerate() {
+            conn.execute(
+                "INSERT INTO detections
+                     (Date, Time, Sci_Name, Com_Name, Confidence, File_Name, detected_at_utc)
+                 VALUES (?1, ?2, ?3, ?4, 0.9, ?5, ?6)",
+                rusqlite::params![
+                    date,
+                    time,
+                    sci,
+                    com,
+                    format!("v3-{i}.wav"),
+                    epoch(date, time)
+                ],
+            )
+            .expect("seed v3 detection");
+        }
+    }
+    let state = AppState::new_with_analytics(sqlite, &dir.path().join("analytics.duckdb"))
+        .expect("analytics state");
+    let app = build_router(state);
+
+    // Bare /assembly resolves the station's V3.0.1 dawn chorus and reaches depth 3.
+    let (status, body) = get(
+        &app,
+        "/api/v2/analytics/assembly?since=2026-12-01&windows=1,15",
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        body["species_sequence"],
+        json!(["European Robin", "Common Blackbird", "Eurasian Wren"]),
+        "{body}"
+    );
+    assert_eq!(body["assembly"][0]["depths"], json!([1, 3]), "{body}");
+
+    // Bare /patterns and /sequence-count find real matches (not 0 from "Eurasian Blackbird").
+    let (status, pat) = get(&app, "/api/v2/analytics/patterns").await;
+    assert_eq!(status, StatusCode::OK, "{pat}");
+    assert_eq!(pat["matched_days"], 1, "{pat}");
+
+    let (status, seq) = get(&app, "/api/v2/analytics/sequence-count").await;
+    assert_eq!(status, StatusCode::OK, "{seq}");
+    assert_eq!(seq["total_occurrences"], 2, "{seq}");
+
+    // Blank `?species=` falls back cleanly to station defaults (even on /funnel).
+    let (status, blank_funnel) = get(&app, "/api/v2/analytics/funnel?species=").await;
+    assert_eq!(status, StatusCode::OK, "{blank_funnel}");
+
+    // Explicit scientific names match V3.0.1 Common Blackbird rows directly.
+    let (status, sci_seq) = get(
+        &app,
+        "/api/v2/analytics/sequence-count?species=Erithacus%20rubecula,Turdus%20merula,Troglodytes%20troglodytes",
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{sci_seq}");
+    assert_eq!(sci_seq["total_occurrences"], 2, "{sci_seq}");
+}

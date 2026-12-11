@@ -462,6 +462,7 @@ impl ClassifierRegistry {
     /// [`Self::left_out`] holds.
     #[must_use]
     pub fn states(&self) -> Vec<ClassifierState> {
+        let has_exclusive_other_routes = self.routes.values().any(|targets| !targets.contains(&0));
         let loaded = self.models.iter().enumerate().map(|(idx, m)| {
             let mut sources: Vec<String> = self
                 .routes
@@ -472,10 +473,7 @@ impl ClassifierRegistry {
             sources.sort();
             let primary = idx == 0;
             let status = if primary || !sources.is_empty() {
-                ClassifierStatus::Judging {
-                    sources,
-                    unrouted_sources: primary,
-                }
+                ClassifierStatus::judging(sources, primary, has_exclusive_other_routes)
             } else {
                 ClassifierStatus::Unrouted {
                     primary: self.models[0].id.clone(),
@@ -1123,10 +1121,25 @@ mod tests {
         assert!(reg.unrouted().is_empty());
         assert_eq!(
             reg.states()[1].status,
-            ClassifierStatus::Judging {
-                sources: vec![LOCAL_SOURCE.to_owned()],
-                unrouted_sources: false,
-            }
+            ClassifierStatus::judging(vec![LOCAL_SOURCE.to_owned()], false, false)
+        );
+
+        // When a route sends `local` exclusively to `perch`, the primary falls
+        // back to unrouted sources only rather than claiming "all_sources".
+        let exclusive: HashMap<String, Vec<String>> =
+            [(LOCAL_SOURCE.to_owned(), vec!["perch".to_owned()])].into();
+        let reg_excl =
+            ClassifierRegistry::load(&specs, &exclusive, &ModelConfig::default()).expect("loads");
+        assert_eq!(
+            reg_excl.states()[0].status,
+            ClassifierStatus::judging(Vec::new(), true, true)
+        );
+        assert!(
+            reg_excl.states()[0]
+                .message()
+                .contains("every source no route names"),
+            "{}",
+            reg_excl.states()[0].message()
         );
 
         let reg =

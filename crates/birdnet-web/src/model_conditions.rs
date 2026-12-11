@@ -323,10 +323,7 @@ mod tests {
     }
 
     fn judging() -> ClassifierStatus {
-        ClassifierStatus::Judging {
-            sources: Vec::new(),
-            unrouted_sources: true,
-        }
+        ClassifierStatus::judging_all()
     }
 
     /// The station its owner set up: the detector running, every classifier
@@ -339,10 +336,7 @@ mod tests {
                 classifier(
                     "perch",
                     false,
-                    ClassifierStatus::Judging {
-                        sources: vec!["RTSP_1".to_owned()],
-                        unrouted_sources: false,
-                    },
+                    ClassifierStatus::judging(vec!["RTSP_1".to_owned()], false, false),
                 ),
             ],
             occurrence_filter: FilterState::Active {

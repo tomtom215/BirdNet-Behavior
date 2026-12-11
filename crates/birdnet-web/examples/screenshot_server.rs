@@ -1450,10 +1450,7 @@ fn seed_model_state(state: &AppState, models: &std::path::Path) {
         labels_path: Some(models.join(format!("{id}_labels.csv"))),
         status,
     };
-    let judging = |primary: bool| ClassifierStatus::Judging {
-        sources: Vec::new(),
-        unrouted_sources: primary,
-    };
+    let judging = |primary: bool| ClassifierStatus::judging(Vec::new(), primary, false);
     let mode = std::env::var("BNB_FIXTURE_MODELS").unwrap_or_default();
     let ids: &[&str] = match mode.as_str() {
         "none" => &[],

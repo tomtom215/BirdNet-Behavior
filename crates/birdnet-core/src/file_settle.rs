@@ -48,14 +48,6 @@ impl PendingFiles {
         Self::default()
     }
 
-    /// How many files are waiting to settle: the analysis queue's depth, since
-    /// a segment sits here from its first watcher event until the sweep that
-    /// yields it (PR-2).
-    #[must_use]
-    pub fn len(&self) -> usize {
-        self.seen.len()
-    }
-
     /// Every path still waiting to settle, consuming the tracker — what a
     /// stopping daemon leaves unanalysed.
     #[must_use]

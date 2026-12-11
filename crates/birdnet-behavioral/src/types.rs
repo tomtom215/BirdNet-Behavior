@@ -401,6 +401,26 @@ pub struct FunnelParams {
     pub scope: SourceScope,
 }
 
+/// Canonical scientific names paired with fallback English common names for
+/// default five-species dawn-chorus funnel/assembly queries when a station has
+/// no local detections yet.
+pub const DEFAULT_FUNNEL_SPECIES: [(&str, &str); 5] = [
+    ("Erithacus rubecula", "European Robin"),
+    ("Turdus merula", "Common Blackbird"),
+    ("Turdus philomelos", "Song Thrush"),
+    ("Troglodytes troglodytes", "Eurasian Wren"),
+    ("Parus major", "Great Tit"),
+];
+
+/// Canonical scientific names paired with fallback English common names for
+/// default three-species dawn sequence queries when a station has no local
+/// detections yet.
+pub const DEFAULT_PATTERN_SPECIES: [(&str, &str); 3] = [
+    ("Erithacus rubecula", "European Robin"),
+    ("Turdus merula", "Common Blackbird"),
+    ("Troglodytes troglodytes", "Eurasian Wren"),
+];
+
 impl Default for FunnelParams {
     fn default() -> Self {
         Self {

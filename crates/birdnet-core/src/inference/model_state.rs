@@ -185,12 +185,57 @@ pub struct ClassifierState {
     pub status: ClassifierStatus,
 }
 
+/// How a judging classifier is routed to capture sources.
+///
+/// Exposed alongside `sources` and `unrouted_sources` on `/api/v2/health` so a
+/// catch-all primary classifier reads unambiguously as `"all_sources"` rather
+/// than `"sources": [], "unrouted_sources": true`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ClassifierRouting {
+    /// Catch-all primary judging every source (no `MODEL_ROUTES` entry excludes it).
+    AllSources,
+    /// Primary judging its explicitly routed sources plus any source no route names.
+    DefaultAndExplicit,
+    /// Primary judging every source no `MODEL_ROUTES` entry names (other sources are routed elsewhere).
+    UnroutedFallback,
+    /// Classifier judging only the sources explicitly listed in `sources`.
+    ExplicitSources,
+    /// Classifier judging no sources.
+    None,
+}
+
+impl ClassifierRouting {
+    /// Resolve the routing mode from primary status, explicit routes, and
+    /// whether any `MODEL_ROUTES` entry routes a source away from the primary.
+    #[must_use]
+    pub const fn resolve(
+        unrouted_sources: bool,
+        has_explicit_sources: bool,
+        has_exclusive_other_routes: bool,
+    ) -> Self {
+        match (
+            unrouted_sources,
+            has_explicit_sources,
+            has_exclusive_other_routes,
+        ) {
+            (true, false, false) => Self::AllSources,
+            (true, false, true) => Self::UnroutedFallback,
+            (true, true, _) => Self::DefaultAndExplicit,
+            (false, true, _) => Self::ExplicitSources,
+            (false, false, _) => Self::None,
+        }
+    }
+}
+
 /// What became of one configured classifier.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(tag = "state", rename_all = "snake_case")]
 pub enum ClassifierStatus {
     /// Loaded, and judging recordings.
     Judging {
+        /// Unambiguous routing scope for operators and health probes.
+        routing: ClassifierRouting,
         /// The sources a `MODEL_ROUTES` entry sends to it, sorted.
         sources: Vec<String>,
         /// Whether it also judges every source no route names. True of the
@@ -295,6 +340,36 @@ impl ClassifierStatus {
         }
     }
 
+    /// A classifier judging recordings, deriving [`ClassifierRouting`] from its
+    /// explicit routes and whether it handles unrouted sources.
+    #[must_use]
+    pub const fn judging(
+        sources: Vec<String>,
+        unrouted_sources: bool,
+        has_exclusive_other_routes: bool,
+    ) -> Self {
+        let routing = ClassifierRouting::resolve(
+            unrouted_sources,
+            !sources.is_empty(),
+            has_exclusive_other_routes,
+        );
+        Self::Judging {
+            routing,
+            sources,
+            unrouted_sources,
+        }
+    }
+
+    /// A catch-all primary classifier judging every source.
+    #[must_use]
+    pub const fn judging_all() -> Self {
+        Self::Judging {
+            routing: ClassifierRouting::AllSources,
+            sources: Vec::new(),
+            unrouted_sources: true,
+        }
+    }
+
     /// A left-out classifier, with the reason a person reads.
     #[must_use]
     pub fn left_out(fault: ClassifierFault, why: impl Into<String>) -> Self {
@@ -311,17 +386,24 @@ impl ClassifierState {
     pub fn message(&self) -> String {
         match &self.status {
             ClassifierStatus::Judging {
-                sources,
-                unrouted_sources,
-            } => match (sources.is_empty(), unrouted_sources) {
-                (true, true) => format!("classifier `{}` is judging every source", self.id),
-                (true, false) => format!("classifier `{}` is judging no source", self.id),
-                (false, true) => format!(
+                routing, sources, ..
+            } => match routing {
+                ClassifierRouting::AllSources => {
+                    format!("classifier `{}` is judging every source", self.id)
+                }
+                ClassifierRouting::UnroutedFallback => format!(
+                    "classifier `{}` is judging every source no route names",
+                    self.id
+                ),
+                ClassifierRouting::None => {
+                    format!("classifier `{}` is judging no source", self.id)
+                }
+                ClassifierRouting::DefaultAndExplicit => format!(
                     "classifier `{}` is judging {} and every source no route names",
                     self.id,
                     sources.join(", ")
                 ),
-                (false, false) => {
+                ClassifierRouting::ExplicitSources => {
                     format!("classifier `{}` is judging {}", self.id, sources.join(", "))
                 }
             },
@@ -648,10 +730,7 @@ mod tests {
             ClassifierFault::DetectorNotRunning,
         ];
         let mut classifier = vec![
-            ClassifierStatus::Judging {
-                sources: Vec::new(),
-                unrouted_sources: true,
-            },
+            ClassifierStatus::judging_all(),
             ClassifierStatus::Unrouted {
                 primary: String::new(),
             },
@@ -742,13 +821,7 @@ mod tests {
         };
         let mut state = ModelsState {
             classifiers: vec![
-                classifier(
-                    "birdnet",
-                    ClassifierStatus::Judging {
-                        sources: Vec::new(),
-                        unrouted_sources: true,
-                    },
-                ),
+                classifier("birdnet", ClassifierStatus::judging_all()),
                 classifier(
                     "perch",
                     ClassifierStatus::left_out(ClassifierFault::LabelsMissing, "no labels"),

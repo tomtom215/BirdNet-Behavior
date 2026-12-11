@@ -1770,10 +1770,7 @@ mod tests {
             labels_path: None,
             status,
         };
-        let judging = || ClassifierStatus::Judging {
-            sources: Vec::new(),
-            unrouted_sources: true,
-        };
+        let judging = ClassifierStatus::judging_all;
         let running = ModelsState {
             detector: DetectorState::Running,
             classifiers: vec![

@@ -969,10 +969,7 @@ mod tests {
     }
 
     fn judging() -> ClassifierStatus {
-        ClassifierStatus::Judging {
-            sources: Vec::new(),
-            unrouted_sources: true,
-        }
+        ClassifierStatus::judging_all()
     }
 
     /// A station running `primary` with the given filter state.

@@ -332,6 +332,10 @@ struct SupervisedSource<S: Source> {
     restarts: VecDeque<Instant>,
     /// Last instant a "flapping" warning was emitted, to rate-limit it.
     last_flap_warn: Option<Instant>,
+    /// Whether this source has been started at least once (or observed running
+    /// on an earlier tick). Keeps the initial boot launch out of the restart
+    /// counter and flap ring so a clean start reads `0` restarts.
+    has_started: bool,
     /// An operator asked for this source to be restarted, and the restart has
     /// not been issued yet. Set by [`SupervisedSource::force_restart`] and
     /// cleared by the next reconcile, whichever branch it takes.
@@ -365,6 +369,7 @@ impl<S: Source> SupervisedSource<S> {
             uptime_ring: UptimeRing::new(),
             restarts: VecDeque::new(),
             last_flap_warn: None,
+            has_started: false,
             operator_restart: false,
         }
     }
@@ -379,6 +384,7 @@ impl<S: Source> SupervisedSource<S> {
     /// when this is called stays paused, and the request is spent.
     fn force_restart(&mut self) {
         if self.source.is_running() {
+            self.has_started = true;
             self.source.stop();
         }
         self.clear_fault();
@@ -505,6 +511,7 @@ impl<S: Source> SupervisedSource<S> {
         // stopped, clear fault state, gauge 0.
         if !allowed {
             if self.source.is_running() {
+                self.has_started = true;
                 self.source.stop();
                 tracing::info!(
                     source = %self.label,
@@ -528,6 +535,7 @@ impl<S: Source> SupervisedSource<S> {
         // here and falls through to the shared down/backoff/restart path, so
         // stall recovery degrades gracefully per source exactly like death.
         if self.source.is_running() {
+            self.has_started = true;
             if self.stalled(now, now_min.is_some()) {
                 tracing::warn!(
                     source = %self.label,
@@ -554,6 +562,7 @@ impl<S: Source> SupervisedSource<S> {
 
         // Desired ON but not running: it died, never started, or must
         // resume after a scheduled pause.
+        let resuming_from_pause = self.last_state == SourceState::Paused;
         metrics.set_source_up(&self.label, false);
         if self.down_since.is_none() {
             self.down_since = Some(now);
@@ -578,9 +587,16 @@ impl<S: Source> SupervisedSource<S> {
         // the next tick must still back off, or a flapping source would hot
         // loop. The attempt counter is only refunded once the process is
         // actually observed running (the healthy branch above).
+        //
+        // Initial boot launches (`!has_started`) and scheduled resumes after an
+        // intentional pause (`resuming_from_pause`) are normal starts rather
+        // than fault restarts: they do not increment the Prometheus restart
+        // counter or enter the flap ring.
+        let is_restart = self.has_started && !resuming_from_pause;
+        self.has_started = true;
         self.attempts_since_healthy = self.attempts_since_healthy.saturating_add(1);
         let operator_asked = std::mem::take(&mut self.operator_restart);
-        if !operator_asked {
+        if is_restart && !operator_asked {
             self.restarts.push_back(now);
         }
         let delay = backoff_delay(self.attempts_since_healthy, watchdog);
@@ -589,11 +605,14 @@ impl<S: Source> SupervisedSource<S> {
         // attempt}: a process that starts and then never writes a segment is
         // stalled `stall_after` from HERE, not from a stale output watermark.
         self.started_at = Some(now);
-        metrics.inc_capture_restart(&self.label);
+        if is_restart {
+            metrics.inc_capture_restart(&self.label);
+        }
         match self.source.start() {
             Ok(()) => tracing::info!(
                 source = %self.label,
                 attempt = self.attempts_since_healthy,
+                initial_start = !is_restart,
                 operator_requested = operator_asked,
                 "capture (re)start issued"
             ),
@@ -1632,6 +1651,109 @@ mod tests {
         );
         assert_eq!(sup.sources[0].source.start_calls, 1);
         assert!(sup.sources[0].source.running);
+        let restarts = |label: &str| {
+            m.snapshot()
+                .capture_restarts
+                .iter()
+                .find(|(k, _)| k == label)
+                .map_or(0, |(_, v)| *v)
+        };
+        assert_eq!(
+            restarts("local"),
+            0,
+            "resuming from a scheduled quiet window is not a fault restart"
+        );
+        assert_eq!(
+            sup.sources[0]
+                .snapshot(t0 + Duration::from_secs(1), 1_700_000_000)
+                .restarts_last_hour,
+            0
+        );
+    }
+
+    fn restart_counter(m: &SharedMetrics, label: &str) -> u64 {
+        m.snapshot()
+            .capture_restarts
+            .iter()
+            .find(|(k, _)| k == label)
+            .map_or(0, |(_, v)| *v)
+    }
+
+    #[test]
+    fn initial_launch_does_not_count_as_restart_but_retry_and_death_do() {
+        let m = metrics();
+        let mut sup = one(FakeSource::dead());
+        let t0 = Instant::now();
+
+        // First tick launches the capture source from stopped state (boot).
+        sup.tick(t0, true, None, SolarMinutes::default(), &m);
+        assert_eq!(sup.sources[0].source.start_calls, 1);
+        assert_eq!(
+            restart_counter(&m, "local"),
+            0,
+            "initial boot launch must not increment birdnet_capture_restarts_total"
+        );
+        assert_eq!(
+            sup.sources[0]
+                .snapshot(t0, 1_700_000_000)
+                .restarts_last_hour,
+            0,
+            "initial boot launch must not enter the flap ring"
+        );
+
+        // Observed healthy on the next tick.
+        let t1 = t0 + Duration::from_secs(1);
+        sup.tick(t1, true, None, SolarMinutes::default(), &m);
+        assert_eq!(gauge(&m, "local"), Some(1));
+
+        // Now inject a real crash: recovery MUST count as a restart.
+        sup.sources[0].source.running = false;
+        let t2 = t1 + Duration::from_secs(10);
+        sup.tick(t2, true, None, SolarMinutes::default(), &m);
+        assert_eq!(sup.sources[0].source.start_calls, 2);
+        assert_eq!(
+            restart_counter(&m, "local"),
+            1,
+            "crash recovery must increment birdnet_capture_restarts_total"
+        );
+        assert_eq!(
+            sup.sources[0]
+                .snapshot(t2, 1_700_000_011)
+                .restarts_last_hour,
+            1,
+            "crash recovery must enter the flap ring"
+        );
+    }
+
+    #[test]
+    fn failed_initial_launch_retry_counts_as_restart() {
+        let m = metrics();
+        let src = FakeSource {
+            running: false,
+            fail_starts: 1,
+            start_calls: 0,
+            stop_calls: 0,
+            output_age: None,
+        };
+        let mut sup = one(src);
+        let t0 = Instant::now();
+
+        // Attempt #1 (initial boot) fails -> 0 restarts so far.
+        sup.tick(t0, true, None, SolarMinutes::default(), &m);
+        assert_eq!(sup.sources[0].source.start_calls, 1);
+        assert_eq!(restart_counter(&m, "local"), 0);
+
+        // Attempt #2 after backoff IS a restart retry -> counts as 1.
+        let t1 = t0 + Duration::from_secs(2);
+        sup.tick(t1, true, None, SolarMinutes::default(), &m);
+        assert_eq!(sup.sources[0].source.start_calls, 2);
+        assert_eq!(restart_counter(&m, "local"), 1);
+        assert_eq!(
+            sup.sources[0]
+                .snapshot(t1, 1_700_000_002)
+                .restarts_last_hour,
+            1
+        );
     }
 
     #[test]

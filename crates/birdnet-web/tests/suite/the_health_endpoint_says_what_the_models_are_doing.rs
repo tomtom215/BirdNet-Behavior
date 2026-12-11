@@ -34,10 +34,7 @@ fn station() -> AppState {
         primary,
         model_path: std::path::PathBuf::from(format!("/m/{id}.onnx")),
         labels_path: None,
-        status: ClassifierStatus::Judging {
-            sources: Vec::new(),
-            unrouted_sources: primary,
-        },
+        status: ClassifierStatus::judging(Vec::new(), primary, false),
     };
     let m = state.metrics();
     m.set_classifier_states(vec![
@@ -82,6 +79,14 @@ async fn a_station_whose_models_run_as_configured_is_healthy() {
         assert_eq!(status, StatusCode::OK, "{uri}: {body}");
         assert_eq!(keys(&body), Vec::<String>::new(), "{uri}");
         assert_eq!(body["models"]["detector"]["state"], "running", "{body}");
+        assert_eq!(
+            body["models"]["classifiers"][0]["status"]["routing"], "all_sources",
+            "{body}"
+        );
+        assert_eq!(
+            body["models"]["classifiers"][0]["status"]["unrouted_sources"], true,
+            "backward-compatible field preserved: {body}"
+        );
     }
 }
 

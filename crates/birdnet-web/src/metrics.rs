@@ -2158,10 +2158,7 @@ mod operational_metrics_tests {
                 primary: true,
                 model_path: "/m/v24.onnx".into(),
                 labels_path: Some("/m/v24.txt".into()),
-                status: ClassifierStatus::Judging {
-                    sources: Vec::new(),
-                    unrouted_sources: true,
-                },
+                status: ClassifierStatus::judging_all(),
             },
             ClassifierState {
                 id: "perch".to_owned(),
