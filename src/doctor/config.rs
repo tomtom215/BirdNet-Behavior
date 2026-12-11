@@ -276,7 +276,7 @@ pub(super) fn check_occurrence_filter(cli: &Cli, config: Option<&Config>) -> Che
         return Check::pass(
             NAME,
             format!(
-                "active in running detector — {}{how}; loaded (reusing live session)",
+                "active in running detector — {}{how}; validated at startup",
                 model.display()
             ),
         );

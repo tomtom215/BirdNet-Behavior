@@ -135,11 +135,20 @@ pub fn insert_model_scores(
     key: &DetectionKey<'_>,
     scores: &[ModelScore],
 ) -> Result<(), DbError> {
-    let tx = conn.unchecked_transaction()?;
+    // Use a SAVEPOINT rather than a top-level transaction so this helper
+    // remains all-or-none both standalone and when nested inside an outer
+    // `BEGIN IMMEDIATE` per-detection write transaction.
+    conn.execute_batch("SAVEPOINT bnb_insert_model_scores;")?;
     for score in scores {
-        insert_model_score(&tx, key, score)?;
+        if let Err(e) = insert_model_score(conn, key, score) {
+            let _ = conn.execute_batch(
+                "ROLLBACK TO SAVEPOINT bnb_insert_model_scores;
+                 RELEASE SAVEPOINT bnb_insert_model_scores;",
+            );
+            return Err(e);
+        }
     }
-    tx.commit()?;
+    conn.execute_batch("RELEASE SAVEPOINT bnb_insert_model_scores;")?;
     Ok(())
 }
 
@@ -982,5 +991,61 @@ mod tests {
         .expect("reject");
         let got = model_lead_counts(&conn, "2026-11-01").expect("read");
         assert_eq!(got[0].detections, 1);
+    }
+
+    #[test]
+    fn insert_model_scores_nests_inside_immediate_tx_and_savepoint_rolls_back_atomically() {
+        let conn = db();
+        let tx =
+            rusqlite::Transaction::new_unchecked(&conn, rusqlite::TransactionBehavior::Immediate)
+                .expect("immediate tx");
+        insert_detection(&tx, "Turdus merula", Some("v3"), Some(2));
+        let key = DetectionKey {
+            date: "2026-11-01",
+            time: "08:00:00",
+            sci_name: "Turdus merula",
+            file_name: Some("a.wav"),
+        };
+        // First score is valid; second violates the CHECK constraint (Heard without a score).
+        let bad_batch = [
+            ModelScore {
+                model_id: "v3".into(),
+                state: ModelScoreState::Heard,
+                score: Some(0.9),
+                bar: Some(0.5),
+                window_start_secs: Some(0.0),
+                window_end_secs: Some(3.0),
+            },
+            ModelScore {
+                model_id: "perch".into(),
+                state: ModelScoreState::Heard,
+                score: None,
+                bar: Some(0.5),
+                window_start_secs: None,
+                window_end_secs: None,
+            },
+        ];
+        assert!(insert_model_scores(&tx, &key, &bad_batch).is_err());
+        // Savepoint rolled back the first score too, while keeping the outer detection intact.
+        assert!(
+            model_scores_for_detection(&tx, &key)
+                .expect("read")
+                .is_empty()
+        );
+
+        let good_batch = [ModelScore {
+            model_id: "v3".into(),
+            state: ModelScoreState::Heard,
+            score: Some(0.9),
+            bar: Some(0.5),
+            window_start_secs: Some(0.0),
+            window_end_secs: Some(3.0),
+        }];
+        insert_model_scores(&tx, &key, &good_batch).expect("nested savepoint commit");
+        tx.commit().expect("outer immediate tx commit");
+
+        let stored = model_scores_for_detection(&conn, &key).expect("read after commit");
+        assert_eq!(stored.len(), 1);
+        assert_eq!(stored[0].model_id, "v3");
     }
 }

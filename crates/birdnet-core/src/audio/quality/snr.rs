@@ -84,28 +84,55 @@ pub fn estimate_snr(samples: &[f32]) -> (f32, f32) {
 /// Bird vocalisations typically produce values in the range 0.05–0.5.
 /// Values above 0.85 suggest white-noise or broadband interference.
 ///
-/// The input is the **linear** power spectrum (squared magnitudes).
-#[allow(clippy::cast_precision_loss)]
+/// The input is the **linear** power spectrum (squared magnitudes). Uses
+/// `f64` log-mean accumulation and a relative bin floor (`mean * 1e-12`) so
+/// the result is invariant under uniform gain scaling even at quiet (`-70 dBFS`)
+/// microphone levels.
 pub fn spectral_flatness(power_spectrum: &[f32]) -> f32 {
     if power_spectrum.is_empty() {
         return 0.0;
     }
 
-    let n = power_spectrum.len() as f32;
-    let epsilon = 1e-10_f32;
-
-    // Geometric mean = exp(mean(log(x)))
-    let log_sum: f32 = power_spectrum.iter().map(|&p| (p + epsilon).ln()).sum();
-    let geometric_mean = (log_sum / n).exp();
-
-    // Arithmetic mean
-    let arithmetic_mean = power_spectrum.iter().sum::<f32>() / n;
-
-    if arithmetic_mean < epsilon {
+    #[allow(
+        clippy::cast_precision_loss,
+        reason = "spectrum length is at most a few thousand FFT bins"
+    )]
+    let n = power_spectrum.len() as f64;
+    let sum: f64 = power_spectrum
+        .iter()
+        .map(|&p| {
+            if p.is_finite() && p > 0.0 {
+                f64::from(p)
+            } else {
+                0.0
+            }
+        })
+        .sum();
+    let arithmetic_mean = sum / n;
+    if arithmetic_mean <= 1e-24 {
         return 0.0;
     }
 
-    (geometric_mean / arithmetic_mean).clamp(0.0, 1.0)
+    let floor = arithmetic_mean * 1e-12;
+    let log_sum: f64 = power_spectrum
+        .iter()
+        .map(|&p| {
+            let v = if p.is_finite() && p > 0.0 {
+                f64::from(p)
+            } else {
+                0.0
+            };
+            v.max(floor).ln()
+        })
+        .sum();
+    let geometric_mean = (log_sum / n).exp();
+
+    #[allow(
+        clippy::cast_possible_truncation,
+        reason = "clamped Wiener entropy in [0.0, 1.0] fits in f32 without range loss"
+    )]
+    let flatness = (geometric_mean / arithmetic_mean).clamp(0.0, 1.0) as f32;
+    flatness
 }
 
 // ---------------------------------------------------------------------------
@@ -215,6 +242,19 @@ mod tests {
     #[test]
     fn spectral_flatness_empty_returns_zero() {
         assert_eq!(spectral_flatness(&[]), 0.0);
+    }
+
+    #[test]
+    fn spectral_flatness_is_scale_invariant_across_quiet_levels() {
+        let mut base = vec![0.001_f32; 256];
+        base[40] = 1.0;
+        let sf_loud = spectral_flatness(&base);
+        let quiet: Vec<f32> = base.iter().map(|&p| p * 1e-9).collect();
+        let sf_quiet = spectral_flatness(&quiet);
+        assert!(
+            (sf_loud - sf_quiet).abs() < 1e-4,
+            "Wiener entropy must be invariant under gain scaling: loud={sf_loud}, quiet={sf_quiet}"
+        );
     }
 
     #[test]

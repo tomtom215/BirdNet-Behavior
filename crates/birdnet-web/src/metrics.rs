@@ -244,6 +244,10 @@ pub struct MetricsRegistry {
     /// What each classifier is (window, rate, labels, bar), as the daemon stated
     /// it once the classifiers had loaded, primary first. Empty until then.
     model_info: RwLock<Vec<birdnet_core::inference::registry::ModelInfo>>,
+    /// The occurrence (geomodel) file path and SHA-256 validated by the live
+    /// detector at startup, populated synchronously as soon as `run_daemon`
+    /// succeeds so in-process `/admin/doctor` never races async `register_run`.
+    live_geomodel: RwLock<Option<(std::path::PathBuf, String)>>,
     /// Notifications that never left the station, by why.
     ///
     /// Both guards on the outbound path — the per-destination circuit breaker
@@ -340,6 +344,7 @@ impl MetricsRegistry {
             analysis_queue_depth: AtomicU64::new(u64::MAX),
             model_health: RwLock::new(Vec::new()),
             model_info: RwLock::new(Vec::new()),
+            live_geomodel: RwLock::new(None),
             notifications_dropped: RwLock::new(HashMap::new()),
             capture_restarts: RwLock::new(HashMap::new()),
             capture_stalls: RwLock::new(HashMap::new()),
@@ -574,10 +579,33 @@ impl MetricsRegistry {
             .classifiers = states;
     }
 
+    /// Publish the geomodel path and SHA-256 validated by the running detector.
+    pub fn set_live_geomodel(&self, identity: Option<(std::path::PathBuf, String)>) {
+        if let Ok(mut current) = self.live_geomodel.write() {
+            *current = identity;
+        }
+    }
+
+    /// The geomodel path and SHA-256 validated by the running detector, if any.
+    #[must_use]
+    pub fn live_geomodel(&self) -> Option<(std::path::PathBuf, String)> {
+        self.live_geomodel
+            .read()
+            .ok()
+            .and_then(|guard| guard.clone())
+    }
+
     /// Publish the detector's state. One that is not running takes the
     /// classifiers it had loaded and the occurrence filter with it (see
     /// [`birdnet_core::inference::model_state::ModelsState::set_detector`]).
     pub fn set_detector_state(&self, state: birdnet_core::inference::model_state::DetectorState) {
+        if !matches!(
+            state,
+            birdnet_core::inference::model_state::DetectorState::Running
+                | birdnet_core::inference::model_state::DetectorState::Starting
+        ) {
+            self.set_live_geomodel(None);
+        }
         self.models
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner)

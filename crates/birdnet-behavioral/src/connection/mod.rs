@@ -18,7 +18,7 @@ mod live;
 mod sync;
 
 pub use embeddings::{EMBEDDING_ARRAY_DIM, SimilarEmbeddingRow};
-pub use sync::LiveDetection;
+pub use sync::{LiveDetection, RecentRecordingEffort, RecordingEffortRow};
 
 use duckdb::{Connection, Error as DuckDbError};
 use std::fmt;
@@ -742,6 +742,9 @@ impl AnalyticsDb {
             std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get),
         );
         conn.execute_batch(&format!("SET threads={threads};"))?;
+        // Keep `analytics.duckdb.wal` bounded on SD cards instead of letting it
+        // grow to DuckDB's 16 MB default between restarts.
+        let _ = conn.execute_batch("SET checkpoint_threshold='4MB';");
 
         // Before anything can install or load: keep extension writes inside the
         // data directory rather than `$HOME`, which the unit mounts read-only.
@@ -803,6 +806,19 @@ impl AnalyticsDb {
             path: path.to_path_buf(),
             extension_loaded: false,
         })
+    }
+
+    /// Flush DuckDB's write-ahead log into the main database file so
+    /// `analytics.duckdb.wal` stays small on disk and restart recovery is
+    /// near-instant.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if DuckDB refuses the checkpoint (for example while an
+    /// external read transaction is active or the volume is read-only).
+    pub fn checkpoint(&self) -> Result<(), AnalyticsError> {
+        self.conn.execute_batch("CHECKPOINT;")?;
+        Ok(())
     }
 
     /// Open the analytics database, quarantining and rebuilding it if it is

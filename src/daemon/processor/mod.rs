@@ -647,6 +647,22 @@ pub(super) fn event_processor(
                 |row| birdnet_web::routes::admin::audio::public_name(&row),
             );
 
+        // If database integrity checks already halted ingest, refuse the
+        // detection BEFORE extracting an audio clip to disk so we never create
+        // orphaned `.wav` files while halted.
+        if state.ingest_halted() {
+            let metrics = state.metrics();
+            metrics.set_source_up(&source_label, true);
+            metrics.inc_detection_write_failed();
+            tracing::warn!(
+                correlation_id,
+                species = %detection.scientific_name,
+                "detection classified but not recorded: this station's database \
+                 failed its integrity check and detection writes are halted"
+            );
+            continue;
+        }
+
         // Extract the clip FIRST, so the DB row can reference the SAVED CLIP's
         // filename — the flat name the web serves recordings by (`File_Name`) —
         // rather than the transient source segment, which lives on the RAM tmpfs
@@ -776,10 +792,17 @@ pub(super) fn event_processor(
         let db_start = std::time::Instant::now();
         // `with_ingest_db`, not `with_db`: PS-5. A database that has failed its
         // daily integrity check stops taking detection rows, and this is one of
-        // the three writes that stop.
+        // the three writes that stop. Wrap detection + classifier scores +
+        // embedding in a single `BEGIN IMMEDIATE` transaction (1 WAL commit
+        // instead of 3, keeping score/embedding errors non-fatal via
+        // `insert_model_scores`'s SAVEPOINT).
         let model_scores = db_model_scores(&detection.model_scores);
         let Some(insert_result) = state.with_ingest_db(|conn| {
-            let inserted = birdnet_db::sqlite::insert_detection(conn, &record);
+            let tx = rusqlite::Transaction::new_unchecked(
+                conn,
+                rusqlite::TransactionBehavior::Immediate,
+            )?;
+            let inserted = birdnet_db::sqlite::insert_detection(&tx, &record);
             // What each classifier said, kept beside the row so a page can show
             // it (migrations 57 and 58). Only for a row that was stored: an
             // answer set for a detection the station has no record of would be
@@ -792,7 +815,7 @@ pub(super) fn event_processor(
             if inserted.is_ok()
                 && !model_scores.is_empty()
                 && let Err(e) = birdnet_db::sqlite::insert_model_scores(
-                    conn,
+                    &tx,
                     &birdnet_db::sqlite::DetectionKey {
                         date: record.date,
                         time: record.time,
@@ -828,7 +851,7 @@ pub(super) fn event_processor(
                     vector_f16: &vector_f16,
                     l2_norm: f64::from(norm),
                 };
-                if let Err(e) = birdnet_db::embeddings::upsert_detection_embedding(conn, &emb_row) {
+                if let Err(e) = birdnet_db::embeddings::upsert_detection_embedding(&tx, &emb_row) {
                     tracing::warn!(
                         correlation_id,
                         error = %e,
@@ -837,13 +860,26 @@ pub(super) fn event_processor(
                     );
                 }
             }
-            inserted
+            match inserted {
+                Ok(rowid) => {
+                    tx.commit()?;
+                    Ok(rowid)
+                }
+                Err(e) => Err(e),
+            }
         }) else {
             // Not a database failure — a refusal. Counted through the same
             // metric anyway, because that metric's contract is "a classified
             // detection was lost after the model agreed it was real", and this
             // is exactly that. An operator already alerting on it should hear
             // about this too.
+            // If ingest halted between clip extraction and the DB write, remove
+            // the clip we just wrote so it is not left orphaned on disk.
+            if let Ok(clip) = &extracted
+                && let Err(e) = std::fs::remove_file(&clip.path)
+            {
+                tracing::debug!(error = %e, path = %clip.path.display(), "could not remove clip after ingest halt");
+            }
             metrics.inc_detection_write_failed();
             tracing::warn!(
                 correlation_id,
@@ -968,7 +1004,7 @@ pub(super) fn event_processor(
             .to_owned();
 
         // Evaluate alert rules (loaded fresh for each detection to reflect UI changes).
-        let rule_suppressed = state.with_db(|conn| {
+        let rule_suppressed = state.with_read_db(|conn| {
             // The rules as just read — or, if the read failed, as last read.
             // Defaulting a failed read to "no rules" switched every rule off
             // for that detection, suppress rules included, and said nothing.
@@ -1097,7 +1133,7 @@ pub(super) fn event_processor(
 
         // Check if this is the first detection of this species today
         // (to power the rare-species celebration in the dashboard).
-        let is_new_today = state.with_db(|conn| {
+        let is_new_today = state.with_read_db(|conn| {
             birdnet_db::sqlite::detection_count_for_species_date(
                 conn,
                 &detection.date,
@@ -1454,7 +1490,7 @@ pub(super) fn event_processor(
         if let Some(ref mqtt_client) = mqtt {
             // Read on this thread, which already owns the database round trips
             // for this detection; the publish below is what is detached.
-            let species_history = species_history(state.with_db(|conn| {
+            let species_history = species_history(state.with_read_db(|conn| {
                 birdnet_db::species_tracking::prior_detections(
                     conn,
                     &detection.scientific_name,

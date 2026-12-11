@@ -52,7 +52,7 @@ impl DynamicThresholdState {
             };
         }
         let now_ms = crate::daemon::disposition::epoch_ms();
-        match state.with_db(birdnet_db::dynamic_thresholds::load_all) {
+        match state.with_read_db(birdnet_db::dynamic_thresholds::load_all) {
             Ok(rows) => {
                 let count = rows.len();
                 tracker.restore_scoped(
@@ -281,7 +281,7 @@ impl ThresholdCache {
     /// refresh. Keeps the in-memory `initial` map when the table is empty or
     /// unreadable.
     pub(super) fn with_scoped_from(mut self, state: &birdnet_web::state::AppState) -> Self {
-        if let Ok(fresh) = state.with_db(birdnet_db::sqlite::get_scoped_species_threshold_map)
+        if let Ok(fresh) = state.with_read_db(birdnet_db::sqlite::get_scoped_species_threshold_map)
             && !fresh.is_empty()
         {
             self.map = flatten_min_thresholds(&fresh);
@@ -360,7 +360,7 @@ impl ThresholdCache {
         state: &birdnet_web::state::AppState,
     ) -> &std::collections::HashMap<(String, Option<String>), f64> {
         if self.refreshed.elapsed() >= Self::TTL {
-            match state.with_db(birdnet_db::sqlite::get_scoped_species_threshold_map) {
+            match state.with_read_db(birdnet_db::sqlite::get_scoped_species_threshold_map) {
                 Ok(fresh) => {
                     self.map = flatten_min_thresholds(&fresh);
                     self.scoped = fresh;

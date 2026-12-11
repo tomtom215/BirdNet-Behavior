@@ -1,48 +1,49 @@
-//! Rain and wind noise detection.
+//! Rain and wind noise detection via multi-frame Hann-windowed STFT.
 //!
 //! Detects environmental interference that degrades bird detection accuracy.
-//! Both detectors are purely time-domain to avoid FFT overhead, making them
-//! suitable for low-power field deployments (Raspberry Pi).
+//! Runs on the periodic acoustic-health path (not per-chunk inference) using
+//! bounded strided 1024-point real FFTs (`<= 512` frames, ~1–2 ms on a
+//! Raspberry Pi 4B).
 //!
 //! ## Rain detection
 //!
-//! Rain produces broadband, stationary high-frequency energy from droplet
-//! impacts on the microphone capsule.  The detector uses a first-order IIR
-//! high-pass filter to isolate frequencies above 4 kHz and measures:
+//! Outdoor rain produces a **stationary, broadband high-frequency floor**
+//! (4–12 kHz) that lifts the 20th-percentile HF band well above USB preamp
+//! self-noise while keeping frame-to-frame HF spread small (unlike bursty
+//! birdsong, where the 80th percentile rises sharply while the 20th percentile
+//! remains near the ambient floor). Four independent physical gates must hold:
 //!
-//! 1. The fraction of total RMS energy in the high-frequency band.
-//! 2. The temporal variance of short-time high-frequency energy.
-//!
-//! High values for both metrics are characteristic of rainfall.
+//! 1. **Stationary HF floor (`hf_p20_db`)**: 20th percentile of 4–12 kHz
+//!    Parseval power above preamp self-noise (`> -68.5 dBFS`).
+//! 2. **Temporal stationarity (`hf_spread_db = p80 - p20`)**: low spread
+//!    (`< 5.5 dB`), rejecting transient birdsong bursts.
+//! 3. **Band-isolated HF share (`hf_p20 / above_500hz_p20`)**: isolates HF
+//!    rainfall from low-frequency traffic/wind rumble (`> 0.055`).
+//! 4. **Broadband flatness (`sf_1_12`)**: Wiener entropy across 1–12 kHz on
+//!    the quietest half of frames (`> 0.16`), rejecting narrowband tones.
 //!
 //! ## Wind detection
 //!
-//! Wind produces turbulent low-frequency energy and slow amplitude
-//! modulation.  The detector uses a first-order IIR low-pass filter
-//! and measures low-frequency energy dominance.
+//! Wind rumble concentrates energy below 500 Hz at high absolute level
+//! (`lf_p50_db > -48 dBFS`) and high fraction of total AC power
+//! (`lf_frac > 0.72`). Wind is scored independently of rain so dry windy
+//! mornings never inflate `rain_samples`.
 
-use std::f32::consts::PI;
+use std::f64::consts::PI;
 
-/// Short-time energy frame size in samples.
-const ENERGY_FRAME: usize = 256;
+use realfft::RealFftPlanner;
 
-/// Minimum number of frames required for a reliable assessment.
-const MIN_FRAMES: usize = 8;
+/// STFT frame length in samples (21.3 ms at 48 kHz; 46.9 Hz bin spacing).
+const NFFT: usize = 1024;
 
-/// High-pass filter cutoff frequency for rain detection (Hz).
-const RAIN_CUTOFF_HZ: f32 = 4_000.0;
+/// Minimum number of non-overlapping STFT frames required for percentile stats.
+const MIN_FRAMES: usize = 4;
 
-/// Low-pass filter cutoff frequency for wind detection (Hz).
-const WIND_CUTOFF_HZ: f32 = 500.0;
+/// Maximum strided frames evaluated per buffer so runtime stays O(1) on long clips.
+const MAX_FRAMES: usize = 512;
 
-/// HF energy fraction threshold above which rain is suspected.
-const RAIN_HF_THRESHOLD: f32 = 0.35;
-
-/// HF temporal variance threshold above which rain is suspected.
-const RAIN_VAR_THRESHOLD: f32 = 5e-5;
-
-/// LF energy fraction threshold above which wind is suspected.
-const WIND_LF_THRESHOLD: f32 = 0.70;
+/// Minimum AC RMS amplitude below which the signal is near-silent.
+const MIN_RMS_FOR_ANALYSIS: f64 = 1e-4;
 
 /// Result of environmental interference detection.
 #[derive(Debug, Clone)]
@@ -51,15 +52,147 @@ pub struct EnvironmentalAssessment {
     pub rain_probability: f32,
     /// Estimated probability of wind interference \[0.0, 1.0\].
     pub wind_probability: f32,
-    /// `true` when either probability exceeds 0.5.
+    /// `true` when either rain or wind probability exceeds 0.5.
     pub interference_likely: bool,
 }
 
-/// Minimum RMS amplitude to bother running the interference detector.
-///
-/// Below this level the signal is too quiet to produce meaningful spectral
-/// features; we conservatively assume no interference.
-const MIN_RMS_FOR_ANALYSIS: f32 = 1e-4;
+struct SpectralBands {
+    low_freq: Vec<usize>,
+    high_freq: Vec<usize>,
+    band_1_12: Vec<usize>,
+    above_500: Vec<usize>,
+}
+
+impl SpectralBands {
+    fn for_sample_rate(sample_rate: u32) -> Self {
+        let bin_hz = f64::from(sample_rate) / f64::from(u32::try_from(NFFT).unwrap_or(1024));
+        let n_bins = NFFT / 2 + 1;
+        let mut low_freq = Vec::new();
+        let mut high_freq = Vec::new();
+        let mut band_1_12 = Vec::new();
+        let mut above_500 = Vec::new();
+        for k in 1..n_bins {
+            #[allow(
+                clippy::cast_precision_loss,
+                reason = "FFT bin index <= 512 is exact in f64"
+            )]
+            let freq = (k as f64) * bin_hz;
+            if freq < 500.0 {
+                low_freq.push(k);
+            } else {
+                above_500.push(k);
+            }
+            if (4_000.0..=12_000.0).contains(&freq) {
+                high_freq.push(k);
+            }
+            if (1_000.0..=12_000.0).contains(&freq) {
+                band_1_12.push(k);
+            }
+        }
+        Self {
+            low_freq,
+            high_freq,
+            band_1_12,
+            above_500,
+        }
+    }
+}
+
+/// Build the `NFFT`-point Hann window (`np.hanning(1024)`) and its one-sided
+/// Parseval power normalisation constant.
+fn build_hann_window() -> (Vec<f32>, f64) {
+    #[allow(
+        clippy::cast_precision_loss,
+        reason = "NFFT (1024) is exact in f64 and f32"
+    )]
+    let window_f64: Vec<f64> = (0..NFFT)
+        .map(|i| 0.5 * (1.0 - (2.0 * PI * (i as f64) / ((NFFT - 1) as f64)).cos()))
+        .collect();
+    let window_energy: f64 = window_f64.iter().map(|&w| w * w).sum();
+    #[allow(
+        clippy::cast_possible_truncation,
+        reason = "Hann window weights in [0, 1] fit in f32"
+    )]
+    let window_f32: Vec<f32> = window_f64.iter().map(|&w| w as f32).collect();
+    #[allow(clippy::cast_precision_loss, reason = "NFFT (1024) is exact in f64")]
+    let parseval_norm = 1.0 / (NFFT as f64 * window_energy);
+    (window_f32, parseval_norm)
+}
+
+fn score_wind(low_band_power: &[f64], total_power: &[f64]) -> f64 {
+    let lf_p50 = percentile(low_band_power, 50.0);
+    let lf_p50_db = 10.0 * (lf_p50 + 1e-20).log10();
+    #[allow(
+        clippy::cast_precision_loss,
+        reason = "frame count <= 512 is exact in f64"
+    )]
+    let lf_frac = low_band_power
+        .iter()
+        .zip(total_power)
+        .map(|(&l, &t)| l / (t + 1e-20))
+        .sum::<f64>()
+        / total_power.len() as f64;
+    sigmoid((lf_p50_db - (-48.0)) * 0.35) * sigmoid((lf_frac - 0.72) * 12.0)
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "internal helper borrowing preallocated FFT scratch buffers to avoid reallocations"
+)]
+fn quiet_band_flatness(
+    samples: &[f32],
+    mean_f32: f32,
+    valid_starts: &[usize],
+    high_band_power: &[f64],
+    band_1_12_bins: &[usize],
+    window_f32: &[f32],
+    parseval_norm: f64,
+    fft: &dyn realfft::RealToComplex<f32>,
+    input: &mut [f32],
+    output: &mut [realfft::num_complex::Complex<f32>],
+    scratch: &mut [realfft::num_complex::Complex<f32>],
+) -> f64 {
+    let nf = valid_starts.len();
+    let nyquist_idx = NFFT / 2;
+    let mut order: Vec<usize> = (0..nf).collect();
+    order.sort_unstable_by(|&a, &b| high_band_power[a].total_cmp(&high_band_power[b]));
+    let quiet_count = (nf / 2).max(1);
+    let mut q_psd = vec![0.0_f64; band_1_12_bins.len()];
+    let mut quiet_used = 0_usize;
+    for &idx in &order[..quiet_count] {
+        let start = valid_starts[idx];
+        for ((dst, &src), &w) in input
+            .iter_mut()
+            .zip(&samples[start..start + NFFT])
+            .zip(window_f32)
+        {
+            *dst = (src - mean_f32) * w;
+        }
+        if fft.process_with_scratch(input, output, scratch).is_err() {
+            continue;
+        }
+        for (dst, &k) in q_psd.iter_mut().zip(band_1_12_bins) {
+            let c = output[k];
+            let mag_sq =
+                f64::from(c.re).mul_add(f64::from(c.re), f64::from(c.im) * f64::from(c.im));
+            let scale = if k > 0 && k < nyquist_idx { 2.0 } else { 1.0 };
+            *dst += mag_sq * parseval_norm * scale;
+        }
+        quiet_used += 1;
+    }
+    if quiet_used == 0 {
+        return 0.0;
+    }
+    #[allow(
+        clippy::cast_precision_loss,
+        reason = "frame count <= 512 is exact in f64"
+    )]
+    let inv_frames = 1.0 / quiet_used as f64;
+    for v in &mut q_psd {
+        *v *= inv_frames;
+    }
+    wiener_entropy_f64(&q_psd)
+}
 
 /// Assess whether rain or wind is present in the audio signal.
 ///
@@ -68,204 +201,288 @@ const MIN_RMS_FOR_ANALYSIS: f32 = 1e-4;
 /// * `samples`     – Mono audio samples, normalised to \[−1.0, 1.0\].
 /// * `sample_rate` – Sample rate in Hz (must be > 0).
 ///
-/// Returns [`EnvironmentalAssessment`] with probabilities and a
-/// combined `interference_likely` flag.
-#[allow(clippy::cast_precision_loss)]
+/// Returns [`EnvironmentalAssessment`] with independent rain and wind
+/// probabilities and a combined `interference_likely` flag.
 pub fn assess_environment(samples: &[f32], sample_rate: u32) -> EnvironmentalAssessment {
-    if sample_rate == 0 || samples.len() < ENERGY_FRAME * MIN_FRAMES {
-        return EnvironmentalAssessment {
-            rain_probability: 0.0,
-            wind_probability: 0.0,
-            interference_likely: false,
-        };
+    let zero = EnvironmentalAssessment {
+        rain_probability: 0.0,
+        wind_probability: 0.0,
+        interference_likely: false,
+    };
+    if sample_rate == 0 || samples.len() < NFFT * MIN_FRAMES {
+        return zero;
     }
 
-    // Remove DC offset: all detectors operate on AC fluctuations only.
-    // A constant-amplitude signal (e.g. calibration tone) has zero AC energy
-    // and should not be flagged as rain or wind.
-    let n = samples.len() as f32;
-    let mean_val = samples.iter().sum::<f32>() / n;
-    let ac: Vec<f32> = samples.iter().map(|s| s - mean_val).collect();
-
-    // Skip analysis when the AC signal is near-silent.
-    let rms_ac = (ac.iter().map(|s| s * s).sum::<f32>() / n).sqrt();
-    if rms_ac < MIN_RMS_FOR_ANALYSIS {
-        return EnvironmentalAssessment {
-            rain_probability: 0.0,
-            wind_probability: 0.0,
-            interference_likely: false,
-        };
-    }
-
-    let hf = highpass(&ac, sample_rate, RAIN_CUTOFF_HZ);
-    let lf = lowpass(&ac, sample_rate, WIND_CUTOFF_HZ);
-
-    let rain_prob = rain_probability(&hf, &ac, sample_rate);
-    let wind_prob = wind_probability(&lf, &ac);
-    let combined = rain_prob.max(wind_prob);
-
-    EnvironmentalAssessment {
-        rain_probability: rain_prob,
-        wind_probability: wind_prob,
-        interference_likely: combined > 0.5,
-    }
-}
-
-// ---------------------------------------------------------------------------
-// Rain probability
-// ---------------------------------------------------------------------------
-
-/// Compute rain probability from high-frequency filtered signal.
-fn rain_probability(hf: &[f32], original: &[f32], _sample_rate: u32) -> f32 {
-    let hf_energies = frame_energies(hf);
-    let total_energies = frame_energies(original);
-
-    if hf_energies.is_empty() {
-        return 0.0;
-    }
-
-    // Mean fraction of energy in the HF band
-    let hf_fractions: Vec<f32> = hf_energies
+    #[allow(
+        clippy::cast_precision_loss,
+        reason = "sample count precision loss in f64 mean/RMS is negligible"
+    )]
+    let n_f64 = samples.len() as f64;
+    let mean_val = samples.iter().map(|&s| f64::from(s)).sum::<f64>() / n_f64;
+    let sum_sq: f64 = samples
         .iter()
-        .zip(total_energies.iter())
-        .map(|(h, t)| h / (t + 1e-10))
-        .collect();
-
-    let mean_hf = mean(&hf_fractions);
-    let var_hf = variance(&hf_fractions);
-
-    // Sigmoid scoring: both mean energy fraction AND variance must be elevated
-    let mean_score = sigmoid((mean_hf - RAIN_HF_THRESHOLD) * 25.0);
-    let var_score = sigmoid((var_hf - RAIN_VAR_THRESHOLD) * 50_000.0);
-
-    // Geometric mean: both conditions must hold
-    (mean_score * var_score).sqrt()
-}
-
-// ---------------------------------------------------------------------------
-// Wind probability
-// ---------------------------------------------------------------------------
-
-/// Compute wind probability from low-frequency filtered signal.
-fn wind_probability(lf: &[f32], original: &[f32]) -> f32 {
-    let lf_energies = frame_energies(lf);
-    let total_energies = frame_energies(original);
-
-    if lf_energies.is_empty() {
-        return 0.0;
-    }
-
-    let lf_fractions: Vec<f32> = lf_energies
-        .iter()
-        .zip(total_energies.iter())
-        .map(|(l, t)| l / (t + 1e-10))
-        .collect();
-
-    let mean_lf = mean(&lf_fractions);
-    sigmoid((mean_lf - WIND_LF_THRESHOLD) * 20.0)
-}
-
-// ---------------------------------------------------------------------------
-// IIR filters
-// ---------------------------------------------------------------------------
-
-/// First-order IIR high-pass filter.
-///
-/// Transfer function: `y[n] = α × (y[n−1] + x[n] − x[n−1])` where
-/// `α = RC / (RC + 1/sample_rate)`, `RC = 1 / (2π × cutoff_hz)`.
-fn highpass(samples: &[f32], sample_rate: u32, cutoff_hz: f32) -> Vec<f32> {
-    let rc = 1.0 / (2.0 * PI * cutoff_hz);
-    #[allow(clippy::cast_precision_loss)]
-    let dt = 1.0 / sample_rate as f32;
-    let alpha = rc / (rc + dt);
-
-    let mut output = vec![0.0_f32; samples.len()];
-    let mut prev_y = 0.0_f32;
-    let mut prev_x = 0.0_f32;
-
-    for (i, &x) in samples.iter().enumerate() {
-        let y = alpha * (prev_y + x - prev_x);
-        output[i] = y;
-        prev_y = y;
-        prev_x = x;
-    }
-    output
-}
-
-/// First-order IIR low-pass filter.
-///
-/// Transfer function: `y[n] = α × y[n−1] + (1−α) × x[n]` where
-/// `α = exp(−2π × cutoff_hz / sample_rate)`.
-fn lowpass(samples: &[f32], sample_rate: u32, cutoff_hz: f32) -> Vec<f32> {
-    #[allow(clippy::cast_precision_loss)]
-    let alpha = (-2.0 * PI * cutoff_hz / sample_rate as f32).exp();
-    let one_minus = 1.0 - alpha;
-
-    let mut output = vec![0.0_f32; samples.len()];
-    let mut prev_y = 0.0_f32;
-
-    for (i, &x) in samples.iter().enumerate() {
-        let y = alpha * prev_y + one_minus * x;
-        output[i] = y;
-        prev_y = y;
-    }
-    output
-}
-
-// ---------------------------------------------------------------------------
-// Energy helpers
-// ---------------------------------------------------------------------------
-
-/// Compute per-frame mean squared energy.
-#[allow(clippy::cast_precision_loss)]
-fn frame_energies(samples: &[f32]) -> Vec<f32> {
-    samples
-        .chunks(ENERGY_FRAME)
-        .filter(|c| c.len() >= ENERGY_FRAME / 2)
-        .map(|frame| {
-            let sum_sq: f32 = frame.iter().map(|s| s * s).sum();
-            sum_sq / frame.len() as f32
+        .map(|&s| {
+            let d = f64::from(s) - mean_val;
+            d * d
         })
-        .collect()
-}
+        .sum();
+    if (sum_sq / n_f64).sqrt() < MIN_RMS_FOR_ANALYSIS {
+        return zero;
+    }
 
-#[allow(clippy::cast_precision_loss)]
-fn mean(v: &[f32]) -> f32 {
-    if v.is_empty() {
+    let max_non_overlapping = samples.len() / NFFT;
+    let num_frames = max_non_overlapping.min(MAX_FRAMES);
+    if num_frames < MIN_FRAMES {
+        return zero;
+    }
+
+    let (window_f32, parseval_norm) = build_hann_window();
+    let bands = SpectralBands::for_sample_rate(sample_rate);
+    let n_bins = NFFT / 2 + 1;
+    let nyquist_idx = n_bins - 1;
+
+    let mut planner = RealFftPlanner::<f32>::new();
+    let fft = planner.plan_fft_forward(NFFT);
+    let mut input = vec![0.0_f32; NFFT];
+    let mut output = fft.make_output_vec();
+    let mut scratch = fft.make_scratch_vec();
+
+    let max_start = samples.len() - NFFT;
+    let frame_starts: Vec<usize> = if num_frames == max_non_overlapping {
+        (0..num_frames).map(|i| i * NFFT).collect()
+    } else {
+        (0..num_frames)
+            .map(|i| (i * max_start) / (num_frames - 1))
+            .collect()
+    };
+
+    let mut total_power = Vec::with_capacity(num_frames);
+    let mut low_band_power = Vec::with_capacity(num_frames);
+    let mut high_band_power = Vec::with_capacity(num_frames);
+    let mut above_500_power = Vec::with_capacity(num_frames);
+    let mut valid_starts = Vec::with_capacity(num_frames);
+
+    #[allow(
+        clippy::cast_possible_truncation,
+        reason = "DC mean of normalised audio fits in f32"
+    )]
+    let mean_f32 = mean_val as f32;
+
+    for &start in &frame_starts {
+        for ((dst, &src), &w) in input
+            .iter_mut()
+            .zip(&samples[start..start + NFFT])
+            .zip(&window_f32)
+        {
+            *dst = (src - mean_f32) * w;
+        }
+        if fft
+            .process_with_scratch(&mut input, &mut output, &mut scratch)
+            .is_err()
+        {
+            continue;
+        }
+        let bin_power = |k: usize| -> f64 {
+            let c = output[k];
+            let mag_sq =
+                f64::from(c.re).mul_add(f64::from(c.re), f64::from(c.im) * f64::from(c.im));
+            let scale = if k > 0 && k < nyquist_idx { 2.0 } else { 1.0 };
+            mag_sq * parseval_norm * scale
+        };
+
+        total_power.push((1..n_bins).map(bin_power).sum());
+        low_band_power.push(bands.low_freq.iter().map(|&k| bin_power(k)).sum());
+        high_band_power.push(bands.high_freq.iter().map(|&k| bin_power(k)).sum());
+        above_500_power.push(bands.above_500.iter().map(|&k| bin_power(k)).sum());
+        valid_starts.push(start);
+    }
+
+    if total_power.len() < MIN_FRAMES {
+        return zero;
+    }
+
+    let wind_prob = if bands.low_freq.is_empty() {
         0.0
     } else {
-        v.iter().sum::<f32>() / v.len() as f32
+        score_wind(&low_band_power, &total_power)
+    };
+
+    let rain_prob =
+        if bands.high_freq.is_empty() || bands.band_1_12.is_empty() || bands.above_500.is_empty() {
+            0.0
+        } else {
+            let hf_p20 = percentile(&high_band_power, 20.0);
+            let hf_p80 = percentile(&high_band_power, 80.0);
+            let a500_p20 = percentile(&above_500_power, 20.0);
+            let hf_p20_db = 10.0 * (hf_p20 + 1e-20).log10();
+            let hf_spread_db = 10.0 * ((hf_p80 + 1e-20) / (hf_p20 + 1e-20)).log10();
+            let hf_share = hf_p20 / (a500_p20 + 1e-20);
+            let sf_1_12 = quiet_band_flatness(
+                samples,
+                mean_f32,
+                &valid_starts,
+                &high_band_power,
+                &bands.band_1_12,
+                &window_f32,
+                parseval_norm,
+                fft.as_ref(),
+                &mut input,
+                &mut output,
+                &mut scratch,
+            );
+            sigmoid((hf_p20_db - (-68.5)) * 0.6)
+                * sigmoid((5.5 - hf_spread_db) * 0.8)
+                * sigmoid((hf_share - 0.055) * 45.0)
+                * sigmoid((sf_1_12 - 0.16) * 20.0)
+        };
+
+    #[allow(
+        clippy::cast_possible_truncation,
+        reason = "probabilities clamped to [0.0, 1.0] fit in f32"
+    )]
+    let rain_f32 = rain_prob.clamp(0.0, 1.0) as f32;
+    #[allow(
+        clippy::cast_possible_truncation,
+        reason = "probabilities clamped to [0.0, 1.0] fit in f32"
+    )]
+    let wind_f32 = wind_prob.clamp(0.0, 1.0) as f32;
+
+    EnvironmentalAssessment {
+        rain_probability: rain_f32,
+        wind_probability: wind_f32,
+        interference_likely: rain_f32.max(wind_f32) > 0.5,
     }
 }
 
-#[allow(clippy::cast_precision_loss)]
-fn variance(v: &[f32]) -> f32 {
-    if v.len() < 2 {
+/// Linearly interpolated percentile matching `numpy.percentile(v, pct)`.
+fn percentile(values: &[f64], pct: f64) -> f64 {
+    if values.is_empty() {
         return 0.0;
     }
-    let m = mean(v);
-    v.iter().map(|x| (x - m).powi(2)).sum::<f32>() / (v.len() as f32 - 1.0)
+    let mut sorted = values.to_vec();
+    sorted.sort_unstable_by(f64::total_cmp);
+    if sorted.len() == 1 {
+        return sorted[0];
+    }
+    #[allow(
+        clippy::cast_precision_loss,
+        reason = "frame count <= 512 is exact in f64"
+    )]
+    let pos = ((sorted.len() - 1) as f64) * (pct.clamp(0.0, 100.0) / 100.0);
+    #[allow(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "pos is clamped to [0, len - 1]"
+    )]
+    let lo = pos.floor() as usize;
+    let hi = (lo + 1).min(sorted.len() - 1);
+    #[allow(clippy::cast_precision_loss, reason = "lo <= 512 is exact in f64")]
+    let frac = pos - lo as f64;
+    sorted[lo] + frac * (sorted[hi] - sorted[lo])
 }
 
-fn sigmoid(x: f32) -> f32 {
-    1.0 / (1.0 + (-x).exp())
+/// Scale-invariant Wiener entropy (spectral flatness) in `[0.0, 1.0]`.
+fn wiener_entropy_f64(psd: &[f64]) -> f64 {
+    if psd.is_empty() {
+        return 0.0;
+    }
+    #[allow(
+        clippy::cast_precision_loss,
+        reason = "bin count <= 512 is exact in f64"
+    )]
+    let n = psd.len() as f64;
+    let mean = psd.iter().sum::<f64>() / n;
+    if mean <= 1e-20 {
+        return 0.0;
+    }
+    let floor = mean * 1e-12;
+    let log_mean = psd.iter().map(|&p| p.max(floor).ln()).sum::<f64>() / n;
+    (log_mean.exp() / mean).clamp(0.0, 1.0)
+}
+
+/// Numerically stable logistic sigmoid.
+fn sigmoid(x: f64) -> f64 {
+    if x >= 0.0 {
+        1.0 / (1.0 + (-x).exp())
+    } else {
+        let z = x.exp();
+        z / (1.0 + z)
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn make_samples(n: usize) -> Vec<f32> {
-        vec![0.001_f32; n]
+    fn required_len() -> usize {
+        NFFT * MIN_FRAMES * 4
     }
 
-    fn required_len() -> usize {
-        ENERGY_FRAME * MIN_FRAMES * 2
+    /// Deterministic Gaussian-ish white noise via summed uniform LCG draws
+    /// (Central Limit Theorem) scaled to exact target RMS amplitude.
+    fn white_noise(n: usize, rms_target: f32, seed: u64) -> Vec<f32> {
+        let mut state = seed;
+        let mut next_u = || -> f32 {
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            #[allow(
+                clippy::cast_precision_loss,
+                reason = "deterministic LCG noise for unit test"
+            )]
+            let u = ((state >> 33) as f32) / (u32::MAX as f32);
+            u.mul_add(2.0, -1.0)
+        };
+        let mut out: Vec<f32> = (0..n)
+            .map(|_| (next_u() + next_u() + next_u()) * 0.5)
+            .collect();
+        #[allow(
+            clippy::cast_precision_loss,
+            reason = "test length precision loss negligible"
+        )]
+        let cur_rms = (out
+            .iter()
+            .map(|&x| f64::from(x) * f64::from(x))
+            .sum::<f64>()
+            / out.len() as f64)
+            .sqrt();
+        if cur_rms > 0.0 {
+            #[allow(
+                clippy::cast_possible_truncation,
+                reason = "normalised gain fits in f32"
+            )]
+            let gain = (f64::from(rms_target) / cur_rms) as f32;
+            for x in &mut out {
+                *x *= gain;
+            }
+        }
+        out
+    }
+
+    fn sine_wave(freq_hz: f64, amplitude: f32, n: usize, sr: u32) -> Vec<f32> {
+        (0..n)
+            .map(|i| {
+                #[allow(
+                    clippy::cast_precision_loss,
+                    clippy::cast_possible_truncation,
+                    reason = "test sine synthesis"
+                )]
+                let v =
+                    f64::from(amplitude) * (2.0 * PI * freq_hz * (i as f64) / f64::from(sr)).sin();
+                #[allow(
+                    clippy::cast_possible_truncation,
+                    reason = "sine sample in [-1, 1] fits in f32"
+                )]
+                {
+                    v as f32
+                }
+            })
+            .collect()
     }
 
     #[test]
     fn quiet_audio_no_interference() {
-        let s = make_samples(required_len());
+        let s = vec![0.001_f32; required_len()];
         let r = assess_environment(&s, 48_000);
         assert!(!r.interference_likely);
         assert!(r.rain_probability < 0.5);
@@ -274,78 +491,97 @@ mod tests {
 
     #[test]
     fn too_short_no_interference() {
-        let s = make_samples(10);
+        let s = vec![0.1_f32; 10];
         let r = assess_environment(&s, 48_000);
         assert!(!r.interference_likely);
     }
 
     #[test]
     fn zero_sample_rate_no_interference() {
-        let s = make_samples(required_len());
+        let s = vec![0.1_f32; required_len()];
         let r = assess_environment(&s, 0);
         assert!(!r.interference_likely);
     }
 
     #[test]
-    #[allow(clippy::cast_precision_loss)]
     fn probabilities_within_range() {
-        let s: Vec<f32> = (0..required_len())
-            .map(|i| 0.1 * ((i as f32) * 0.01).sin())
-            .collect();
+        let s = sine_wave(75.0, 0.1, required_len(), 48_000);
         let r = assess_environment(&s, 48_000);
         assert!((0.0..=1.0).contains(&r.rain_probability));
         assert!((0.0..=1.0).contains(&r.wind_probability));
     }
 
     #[test]
-    #[allow(clippy::cast_precision_loss)]
-    fn high_frequency_dominant_raises_rain_score() {
-        // Simulate a HF-dominated signal (high-frequency content)
-        let s: Vec<f32> = (0..required_len())
-            .map(|i| 0.3 * (2.0 * PI * 10_000.0 * i as f32 / 48_000.0).sin())
-            .collect();
+    fn quiet_preamp_noise_floor_is_not_rain() {
+        // -80 dBFS white self-noise is stationary & flat, but below rain floor.
+        let s = white_noise(48_000 * 3, 1e-4, 0x1111_2222);
         let r = assess_environment(&s, 48_000);
-        // Rain probability should be non-trivial for a HF-dominant signal
-        assert!(r.rain_probability >= 0.0); // can't guarantee > 0.5 for a pure tone
-    }
-
-    #[test]
-    fn highpass_attenuates_low_frequencies() {
-        // 100 Hz sine at 48kHz → should be heavily attenuated by 4kHz HPF
-        #[allow(clippy::cast_precision_loss)]
-        let samples: Vec<f32> = (0..4096)
-            .map(|i| (2.0 * PI * 100.0 * i as f32 / 48_000.0).sin())
-            .collect();
-        let filtered = highpass(&samples, 48_000, 4_000.0);
-        let orig_rms = rms(&samples);
-        let filt_rms = rms(&filtered);
         assert!(
-            filt_rms < orig_rms * 0.1,
-            "HPF should attenuate LF: {filt_rms} vs {orig_rms}"
+            r.rain_probability < 0.1,
+            "quiet -80 dBFS self-noise must not trigger rain: {r:?}"
         );
     }
 
     #[test]
-    fn lowpass_attenuates_high_frequencies() {
-        // 10 kHz sine at 48kHz → should be heavily attenuated by 500 Hz LPF
-        #[allow(clippy::cast_precision_loss)]
-        let samples: Vec<f32> = (0..4096)
-            .map(|i| (2.0 * PI * 10_000.0 * i as f32 / 48_000.0).sin())
-            .collect();
-        let filtered = lowpass(&samples, 48_000, 500.0);
-        let orig_rms = rms(&samples);
-        let filt_rms = rms(&filtered);
-        assert!(
-            filt_rms < orig_rms * 0.1,
-            "LPF should attenuate HF: {filt_rms} vs {orig_rms}"
-        );
-    }
-
-    #[allow(clippy::cast_precision_loss)]
-    fn rms(s: &[f32]) -> f32 {
-        if s.is_empty() {
-            return 0.0;
+    fn stationary_broadband_rain_triggers_high_rain_probability() {
+        for (label, rms) in [("moderate -40 dB", 0.01_f32), ("heavy -20 dB", 0.1_f32)] {
+            let s = white_noise(48_000 * 3, rms, 0xCAFE_BABE);
+            let r = assess_environment(&s, 48_000);
+            assert!(
+                r.rain_probability > 0.85,
+                "{label} broadband rain should score > 0.85, got {r:?}"
+            );
+            assert!(r.interference_likely);
         }
-        (s.iter().map(|x| x * x).sum::<f32>() / s.len() as f32).sqrt()
+    }
+
+    #[test]
+    fn pure_tones_do_not_trigger_rain() {
+        for freq in [2_000.0_f64, 8_000.0_f64, 10_000.0_f64] {
+            let s = sine_wave(freq, 0.25, 48_000 * 3, 48_000);
+            let r = assess_environment(&s, 48_000);
+            assert!(
+                r.rain_probability < 0.2,
+                "{freq} Hz pure tone must not trigger rain: {r:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn wind_rumble_triggers_wind_only_not_rain() {
+        let mut s = sine_wave(100.0, 0.045, 48_000 * 3, 48_000);
+        let floor = white_noise(s.len(), 1e-4, 0x5555_6666);
+        for (a, b) in s.iter_mut().zip(&floor) {
+            *a += *b;
+        }
+        let r = assess_environment(&s, 48_000);
+        assert!(
+            r.wind_probability > 0.8,
+            "100 Hz wind rumble should score high wind_probability: {r:?}"
+        );
+        assert!(
+            r.rain_probability < 0.05,
+            "100 Hz wind rumble must never trigger rain_probability: {r:?}"
+        );
+    }
+
+    #[test]
+    fn bursty_high_frequency_birdsong_over_quiet_floor_is_not_rain() {
+        // Quiet ambient floor with periodic loud 5 kHz–7 kHz bursts (25% duty cycle)
+        // mimicking an active dawn chorus: high mean HF energy, but p20 stays quiet
+        // and p80-p20 spread is large.
+        let mut s = white_noise(48_000 * 4, 2e-4, 0x7777_8888);
+        let chirp = sine_wave(6_000.0, 0.08, 12_000, 48_000);
+        for burst in 0..4 {
+            let start = burst * 48_000;
+            for (dst, &src) in s[start..start + chirp.len()].iter_mut().zip(&chirp) {
+                *dst += src;
+            }
+        }
+        let r = assess_environment(&s, 48_000);
+        assert!(
+            r.rain_probability < 0.1,
+            "bursty HF birdsong over quiet floor must not trigger rain: {r:?}"
+        );
     }
 }

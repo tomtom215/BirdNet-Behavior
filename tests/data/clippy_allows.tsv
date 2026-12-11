@@ -25,8 +25,7 @@ crates/birdnet-core/src/audio/extraction/wav.rs	1
 crates/birdnet-core/src/audio/input_level.rs	1
 crates/birdnet-core/src/audio/quality/mod.rs	2
 crates/birdnet-core/src/audio/quality/noise_floor.rs	2
-crates/birdnet-core/src/audio/quality/rain_detector.rs	11
-crates/birdnet-core/src/audio/quality/snr.rs	4
+crates/birdnet-core/src/audio/quality/snr.rs	3
 crates/birdnet-core/src/audio/quality/stream_fault.rs	2
 crates/birdnet-core/src/audio/resample.rs	2
 crates/birdnet-core/src/audio/soundlevel/bands.rs	3

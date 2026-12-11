@@ -102,6 +102,36 @@ fn heavy_gate(readers: Option<&ReaderPool>) -> Arc<tokio::sync::Semaphore> {
     Arc::new(tokio::sync::Semaphore::new(slots))
 }
 
+/// Result of a `SQLite` `PRAGMA wal_checkpoint(...)` call.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WalCheckpointReport {
+    /// Non-zero when at least one reader or writer prevented the checkpoint
+    /// from completing all frames.
+    pub busy: i64,
+    /// Total frames currently in the WAL file.
+    pub log_frames: i64,
+    /// Frames successfully copied back into the main database file.
+    pub checkpointed_frames: i64,
+}
+
+fn run_sqlite_wal_checkpoint(
+    conn: &Connection,
+    truncate: bool,
+) -> rusqlite::Result<WalCheckpointReport> {
+    let sql = if truncate {
+        "PRAGMA wal_checkpoint(TRUNCATE)"
+    } else {
+        "PRAGMA wal_checkpoint(PASSIVE)"
+    };
+    conn.query_row(sql, [], |row| {
+        Ok(WalCheckpointReport {
+            busy: row.get(0)?,
+            log_frames: row.get(1)?,
+            checkpointed_frames: row.get(2)?,
+        })
+    })
+}
+
 /// Inner state (wrapped in Arc for sharing).
 #[derive(Debug)]
 struct AppStateInner {
@@ -1259,22 +1289,135 @@ impl AppState {
     /// Mirror the last two local days of recording effort into the analytics
     /// store, after the effort recorder has credited a sample.
     ///
-    /// Returns `None` when analytics is not enabled. Lock order as in
-    /// [`Self::resync_analytics_full`].
+    /// Reads from a pooled `SQLite` reader first, releases it, and only then
+    /// acquires the `DuckDB` writer mutex — zero nested dual-DB locks and zero
+    /// contention with live detection writes.
+    ///
+    /// Returns `None` when analytics is not enabled.
     #[cfg(feature = "analytics")]
     pub fn mirror_recent_recording_effort(
         &self,
     ) -> Option<Result<u64, birdnet_behavioral::connection::AnalyticsError>> {
         let analytics = self.inner.analytics_db.as_ref()?;
+        Some(
+            self.with_read_db(
+                birdnet_behavioral::connection::AnalyticsDb::read_recent_recording_effort_from_sqlite,
+            )
+            .and_then(|recent| {
+                let adb = analytics
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                adb.replace_recent_recording_effort_rows(Some(&recent.since), &recent.rows)
+            }),
+        )
+    }
+
+    /// Move `SQLite` WAL checkpointing off the per-detection writer hot path.
+    ///
+    /// By default `SQLite` triggers a synchronous `PASSIVE` checkpoint every
+    /// `1000` WAL pages (`~4 MiB`) inside the committing `INSERT`, causing
+    /// bimodal 100–500 ms write-latency spikes on SD cards. Disabling
+    /// `wal_autocheckpoint` (while capping `journal_size_limit` at 8 MiB) lets
+    /// the server's background checkpointer flush the WAL concurrently without
+    /// stalling detection inserts.
+    ///
+    /// # Errors
+    ///
+    /// Returns any `SQLite` error from applying the PRAGMAs.
+    pub fn configure_background_wal_checkpointing(&self) -> rusqlite::Result<()> {
         let conn = self
             .inner
             .db
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        conn.execute_batch(
+            "PRAGMA wal_autocheckpoint = 0;
+             PRAGMA journal_size_limit = 8388608;",
+        )
+    }
+
+    /// Current size in bytes of the `SQLite` `-wal` sidecar file, if present.
+    #[must_use]
+    pub fn sqlite_wal_size_bytes(&self) -> Option<u64> {
+        if self.inner.db_path.as_os_str().is_empty()
+            || self.inner.db_path == std::path::Path::new(":memory:")
+        {
+            return None;
+        }
+        let mut wal = self.inner.db_path.as_os_str().to_os_string();
+        wal.push("-wal");
+        std::fs::metadata(std::path::PathBuf::from(wal))
+            .ok()
+            .map(|m| m.len())
+    }
+
+    /// Checkpoint the `SQLite` WAL back into the main database file.
+    ///
+    /// When `truncate` is `false` (routine periodic ticks), opens a separate
+    /// connection and runs `PRAGMA wal_checkpoint(PASSIVE)` so live detection
+    /// inserts never wait on the in-process writer mutex. When `truncate` is
+    /// `true` (high-water reclaim or graceful shutdown), runs
+    /// `PRAGMA wal_checkpoint(TRUNCATE)` on the writer connection.
+    ///
+    /// # Errors
+    ///
+    /// Returns any `SQLite` error from opening or checkpointing the WAL.
+    pub fn checkpoint_sqlite_wal(&self, truncate: bool) -> rusqlite::Result<WalCheckpointReport> {
+        if !truncate
+            && !self.inner.db_path.as_os_str().is_empty()
+            && self.inner.db_path != std::path::Path::new(":memory:")
+            && self.inner.db_path.exists()
+        {
+            let conn = Connection::open_with_flags(
+                &self.inner.db_path,
+                rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE,
+            )?;
+            conn.busy_timeout(std::time::Duration::from_secs(2))?;
+            return run_sqlite_wal_checkpoint(&conn, false);
+        }
+        let conn = self
+            .inner
+            .db
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        run_sqlite_wal_checkpoint(&conn, truncate)
+    }
+
+    /// Flush the `DuckDB` analytics WAL into the main database file.
+    ///
+    /// Returns `None` when analytics is not enabled.
+    #[cfg(feature = "analytics")]
+    pub fn checkpoint_analytics(
+        &self,
+    ) -> Option<Result<(), birdnet_behavioral::connection::AnalyticsError>> {
+        let analytics = self.inner.analytics_db.as_ref()?;
         let adb = analytics
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        Some(adb.sync_recent_recording_effort(&conn))
+        Some(adb.checkpoint())
+    }
+
+    /// Flush and truncate both `SQLite` and `DuckDB` WAL files cleanly during
+    /// graceful server shutdown (after the detection daemon has stopped).
+    pub fn checkpoint_for_shutdown(&self) {
+        match self.checkpoint_sqlite_wal(true) {
+            Ok(report) => tracing::info!(
+                busy = report.busy,
+                log_frames = report.log_frames,
+                checkpointed_frames = report.checkpointed_frames,
+                "SQLite WAL checkpointed for shutdown"
+            ),
+            Err(e) => tracing::warn!(error = %e, "SQLite shutdown WAL checkpoint failed"),
+        }
+        #[cfg(feature = "analytics")]
+        if let Some(res) = self.checkpoint_analytics() {
+            match res {
+                Ok(()) => tracing::info!("DuckDB analytics WAL checkpointed for shutdown"),
+                Err(e) => {
+                    tracing::warn!(error = %e, "DuckDB analytics shutdown checkpoint failed");
+                }
+            }
+        }
     }
 
     /// Rebuild the `DuckDB` analytics copy from the full `SQLite` detections
@@ -1622,11 +1765,31 @@ impl AppState {
     /// Returns `DbError` if the `SQLite` delete fails; see
     /// [`Self::delete_detection`] for why a mirror failure is not returned.
     pub fn clear_detections(&self) -> Result<u64, birdnet_db::sqlite::DbError> {
-        let removed = self.with_db(|conn| {
-            conn.execute("DELETE FROM detections", [])
-                .map(|n| n as u64)
-                .map_err(birdnet_db::sqlite::DbError::from)
-        })?;
+        let (removed, clips_to_remove) = self.with_db(
+            |conn| -> Result<(u64, Vec<String>), birdnet_db::sqlite::DbError> {
+                let tx = conn.unchecked_transaction()?;
+                let mut stmt = tx.prepare(
+                    "SELECT DISTINCT d.File_Name
+                       FROM detections d
+                      WHERE d.File_Name IS NOT NULL
+                        AND d.File_Name <> ''
+                        AND (d.clip_pruned_at IS NULL OR d.clip_pruned_at = '')
+                        AND NOT EXISTS (
+                            SELECT 1 FROM quarantine q WHERE q.File_Name = d.File_Name
+                        )",
+                )?;
+                let clips: Vec<String> = stmt
+                    .query_map([], |row| row.get::<_, String>(0))?
+                    .collect::<Result<_, _>>()?;
+                drop(stmt);
+                let removed = tx.execute("DELETE FROM detections", [])? as u64;
+                tx.commit()?;
+                Ok((removed, clips))
+            },
+        )?;
+        for file in &clips_to_remove {
+            self.remove_orphaned_clip(file);
+        }
         #[cfg(feature = "analytics")]
         if let Some(Err(e)) =
             self.with_analytics(birdnet_behavioral::connection::AnalyticsDb::clear_detections)
@@ -2527,5 +2690,122 @@ mod tests {
             *rx.borrow_and_update(),
             "late subscriber must observe the latched shutdown value"
         );
+    }
+
+    #[test]
+    fn background_wal_checkpoint_flushes_and_truncates_wal() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("birds.db");
+        let state = AppState::new(db_path).unwrap();
+        state.configure_background_wal_checkpointing().unwrap();
+
+        // Write rows so the WAL grows without autocheckpointing.
+        state
+            .with_db(|conn| {
+                for i in 0..20 {
+                    conn.execute(
+                        "INSERT INTO detections (Date, Time, Sci_Name, Com_Name, Confidence, File_Name)
+                         VALUES ('2026-05-01', ?1, 'Turdus merula', 'Common Blackbird', 0.9, ?2)",
+                        rusqlite::params![format!("08:00:{i:02}"), format!("clip_{i}.wav")],
+                    )?;
+                }
+                Ok::<_, rusqlite::Error>(())
+            })
+            .unwrap();
+        assert!(
+            state.sqlite_wal_size_bytes().unwrap_or(0) > 0,
+            "WAL should hold uncommitted-to-main frames while autocheckpoint is disabled"
+        );
+
+        let passive = state.checkpoint_sqlite_wal(false).unwrap();
+        assert_eq!(passive.busy, 0);
+        assert!(passive.checkpointed_frames > 0);
+
+        let trunc = state.checkpoint_sqlite_wal(true).unwrap();
+        assert_eq!(trunc.busy, 0);
+        assert_eq!(
+            state.sqlite_wal_size_bytes().unwrap_or(0),
+            0,
+            "TRUNCATE checkpoint must shrink the WAL back to zero bytes"
+        );
+    }
+
+    #[test]
+    fn clear_detections_removes_detection_clips_but_keeps_quarantine_and_raw() {
+        let dir = tempfile::tempdir().unwrap();
+        let rec_dir = dir.path().join("recordings");
+        let raw_dir = rec_dir.join("raw");
+        std::fs::create_dir_all(&raw_dir).unwrap();
+        let det_clip = rec_dir.join("det_only.wav");
+        let shared_quarantine_clip = rec_dir.join("shared_q.wav");
+        let raw_clip = raw_dir.join("2026-05-01-birdnet-08:00:00.wav");
+        std::fs::write(&det_clip, b"det").unwrap();
+        std::fs::write(&shared_quarantine_clip, b"quar").unwrap();
+        std::fs::write(&raw_clip, b"raw").unwrap();
+
+        let state = AppState::new(dir.path().join("birds.db"))
+            .unwrap()
+            .with_recording_dir(rec_dir);
+        state
+            .with_db(|conn| {
+                conn.execute(
+                    "INSERT INTO detections (Date, Time, Sci_Name, Com_Name, Confidence, File_Name)
+                     VALUES ('2026-05-01', '08:00:00', 'Turdus merula', 'Common Blackbird', 0.9, 'det_only.wav'),
+                            ('2026-05-01', '08:00:03', 'Erithacus rubecula', 'European Robin', 0.9, 'shared_q.wav')",
+                    [],
+                )?;
+                conn.execute(
+                    "INSERT INTO quarantine (Date, Time, Sci_Name, Com_Name, Confidence, File_Name, reason)
+                     VALUES ('2026-05-01', '08:00:03', 'Erithacus rubecula', 'European Robin', 0.9, 'shared_q.wav', 'below_sf_thresh')",
+                    [],
+                )?;
+                Ok::<_, rusqlite::Error>(())
+            })
+            .unwrap();
+
+        let removed = state.clear_detections().unwrap();
+        assert_eq!(removed, 2);
+        assert!(
+            !det_clip.exists(),
+            "clear_detections must remove clips that belonged only to cleared detections"
+        );
+        assert!(
+            shared_quarantine_clip.exists(),
+            "clear_detections must preserve clips still referenced by quarantine"
+        );
+        assert!(
+            raw_clip.exists(),
+            "clear_detections must never touch files in raw/"
+        );
+    }
+
+    #[cfg(feature = "analytics")]
+    #[test]
+    fn mirror_recent_recording_effort_and_checkpoint_analytics_succeed() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("birds.db");
+        let analytics_path = dir.path().join("analytics.duckdb");
+        let state = AppState::new_with_analytics(db_path, &analytics_path).unwrap();
+        state
+            .with_db(|conn| {
+                conn.execute(
+                    "INSERT INTO recording_effort (date, source, seconds)
+                     VALUES (date('now', 'localtime'), 'local', 600.0)",
+                    [],
+                )
+            })
+            .unwrap();
+
+        let mirrored = state
+            .mirror_recent_recording_effort()
+            .expect("analytics enabled")
+            .expect("mirror succeeds without nested locks");
+        assert_eq!(mirrored, 1);
+
+        state
+            .checkpoint_analytics()
+            .expect("analytics enabled")
+            .expect("DuckDB CHECKPOINT succeeds");
+        state.checkpoint_for_shutdown();
     }
 }

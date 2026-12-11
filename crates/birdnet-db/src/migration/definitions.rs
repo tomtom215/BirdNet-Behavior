@@ -318,7 +318,7 @@ pub const MIGRATIONS: &[Migration] = &[
                           CHECK (sample_rate IN (8000, 16000, 22050, 32000, 44100, 48000)),
             channels      TEXT    NOT NULL DEFAULT 'mono'
                           CHECK (channels IN ('mono','left','right','stereo')),
-            bit_depth     INTEGER NOT NULL DEFAULT 24
+            bit_depth     INTEGER NOT NULL DEFAULT 16
                           CHECK (bit_depth IN (16, 24)),
             gain_db       REAL    NOT NULL DEFAULT 0.0
                           CHECK (gain_db BETWEEN -24.0 AND 36.0),
@@ -3046,5 +3046,14 @@ pub const MIGRATIONS: &[Migration] = &[
             created_at       TEXT    NOT NULL DEFAULT (datetime('now')),
             updated_at       TEXT    NOT NULL DEFAULT (datetime('now'))
         );",
+    },
+    Migration {
+        version: 70,
+        description: "Align audio_sources.bit_depth default and legacy rows with 16-bit PCM capture",
+        // Capture has always recorded 16-bit signed PCM (`RECORDED_BIT_DEPTH = 16`,
+        // MSC-11), while migration 15 seeded `bit_depth = 24`. Align existing rows
+        // with the actual captured format so diagnostics, exports, and DB inspection
+        // do not claim 24-bit audio.
+        up_sql: "UPDATE audio_sources SET bit_depth = 16 WHERE bit_depth = 24;",
     },
 ];

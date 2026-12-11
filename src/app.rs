@@ -196,11 +196,13 @@ async fn serve(
         .map(birdnet_core::detection::daemon::DaemonHandle::heartbeat);
     sd_notify::spawn_watchdog_pinger(Some(metrics_for_watchdog), detection_heartbeat);
 
+    let checkpoint_state = shutdown_state.clone();
     serve_until_shutdown(listeners, app, shutdown_state, &tls_plan, addr).await;
     stop_detector(daemon_handle.as_ref()).await;
     if let Some(effort) = effort_handle {
         let _ = tokio::task::spawn_blocking(move || effort.flush_remaining()).await;
     }
+    let _ = tokio::task::spawn_blocking(move || checkpoint_state.checkpoint_for_shutdown()).await;
 
     sd_notify::stopping();
     tracing::info!("BirdNet-Behavior stopped");
@@ -1128,6 +1130,72 @@ fn spawn_periodic(
     // station into `AppState`, where the suspect-species report and the
     // detection detail page consult it.
     let _ebird_poll_handle = integrations::spawn_ebird_poll(config, state.clone());
+
+    // Move SQLite WAL checkpointing off the per-detection writer mutex and
+    // run bounded background checkpoints for both SQLite (PASSIVE every 5 min,
+    // TRUNCATE only if WAL grows past 8 MiB) and DuckDB (every 15 min).
+    if let Err(e) = state.configure_background_wal_checkpointing() {
+        tracing::warn!(
+            error = %e,
+            "could not disable SQLite wal_autocheckpoint; keeping SQLite default"
+        );
+    } else {
+        let wal_state = state.clone();
+        tokio::spawn(async move {
+            const WAL_TICK: std::time::Duration = std::time::Duration::from_secs(300);
+            const WAL_TRUNCATE_HIGH_WATER: u64 = 8 * 1024 * 1024;
+            let mut tick =
+                tokio::time::interval_at(tokio::time::Instant::now() + WAL_TICK, WAL_TICK);
+            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            let mut cycle: u64 = 0;
+            loop {
+                tick.tick().await;
+                cycle = cycle.wrapping_add(1);
+                let s = wal_state.clone();
+                let run_duckdb = cycle.is_multiple_of(3);
+                let _ = tokio::task::spawn_blocking(move || {
+                    match s.checkpoint_sqlite_wal(false) {
+                        Ok(report) => tracing::debug!(
+                            busy = report.busy,
+                            log_frames = report.log_frames,
+                            checkpointed_frames = report.checkpointed_frames,
+                            "periodic SQLite WAL PASSIVE checkpoint complete"
+                        ),
+                        Err(e) => {
+                            tracing::debug!(error = %e, "periodic SQLite WAL PASSIVE checkpoint skipped");
+                        }
+                    }
+                    if s.sqlite_wal_size_bytes()
+                        .is_some_and(|bytes| bytes > WAL_TRUNCATE_HIGH_WATER)
+                    {
+                        match s.checkpoint_sqlite_wal(true) {
+                            Ok(report) => tracing::info!(
+                                busy = report.busy,
+                                log_frames = report.log_frames,
+                                checkpointed_frames = report.checkpointed_frames,
+                                "SQLite WAL exceeded high-water mark; TRUNCATE checkpoint ran"
+                            ),
+                            Err(e) => {
+                                tracing::warn!(error = %e, "SQLite WAL high-water TRUNCATE checkpoint failed");
+                            }
+                        }
+                    }
+                    #[cfg(feature = "analytics")]
+                    if run_duckdb && let Some(res) = s.checkpoint_analytics() {
+                        match res {
+                            Ok(()) => tracing::debug!("periodic DuckDB WAL checkpoint complete"),
+                            Err(e) => {
+                                tracing::debug!(error = %e, "periodic DuckDB WAL checkpoint skipped");
+                            }
+                        }
+                    }
+                    #[cfg(not(feature = "analytics"))]
+                    let _ = run_duckdb;
+                })
+                .await;
+            }
+        });
+    }
 
     // Pre-warm the heavy-analytics fragment cache so the first visit to the
     // Heatmap / phenology / co-occurrence / time-series pages is instant, then

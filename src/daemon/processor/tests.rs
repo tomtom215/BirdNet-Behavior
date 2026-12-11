@@ -2539,6 +2539,52 @@ mod unit_tests {
         );
     }
 
+    #[tokio::test]
+    async fn a_halted_station_writes_no_orphaned_clips() {
+        use birdnet_core::audio::extraction::ExtractionConfig;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let source = tmp.path().join("2026-05-19-birdnet-09:00:00.wav");
+        silent_wav(&source, 15);
+        let clips = tmp.path().join("clips");
+        std::fs::create_dir_all(&clips).unwrap();
+        let extractor = Extractor::new(ExtractionConfig {
+            output_dir: clips.clone(),
+            ..ExtractionConfig::default()
+        });
+        let state = birdnet_web::state::AppState::new(tmp.path().join("birds.db")).unwrap();
+        state
+            .ingest_halt_flag()
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        let ev = make_event("Pica pica", "Eurasian Magpie", 0.95, source, "halt-clip");
+
+        run_processor_integrated(
+            &state,
+            vec![ev],
+            HashMap::new(),
+            0.25,
+            0,
+            crate::daemon::daylight::DaylightFilter::new(None, 60, 0, Vec::new()),
+            birdnet_core::detection::dynamic_threshold::DynamicThresholds::new(
+                birdnet_core::detection::dynamic_threshold::DynamicThresholdConfig::default(),
+            ),
+            test_provenance(&state),
+            None,
+            extractor,
+        )
+        .await;
+
+        let leaked: Vec<_> = std::fs::read_dir(&clips)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name())
+            .collect();
+        assert!(
+            leaked.is_empty(),
+            "ingest-halted station must not extract orphaned clips onto disk: {leaked:?}"
+        );
+    }
+
     /// A detection recorded before the clock was set must never reach the
     /// history.
     ///

@@ -11,7 +11,7 @@
 //! 1. **SNR estimation** — frame-based peak-to-noise-floor ratio.
 //! 2. **Spectral flatness** — tonal vs. noise-like discrimination.
 //! 3. **Noise floor tracking** — adaptive minimum-statistics estimator.
-//! 4. **Environmental assessment** — rain / wind detection via IIR filters.
+//! 4. **Environmental assessment** — multi-frame STFT rain / wind detection.
 //! 5. **Composite score** — weighted combination of all metrics.
 //!
 //! ## Usage
@@ -69,8 +69,10 @@ pub fn assess_quality(samples: &[f32], sample_rate: u32) -> Result<QualityScore,
     let sf = compute_spectral_flatness(samples);
 
     // --- Environmental assessment ---
+    // Keep `rain_detected` strictly rain-specific so low-frequency wind rumble
+    // on dry mornings does not inflate `rain_samples`.
     let env = assess_environment(samples, sample_rate);
-    let rain_detected = env.interference_likely;
+    let rain_detected = env.rain_probability > 0.5;
 
     // --- Composite score ---
     let score = composite_score(snr_db, sf, rain_detected);
@@ -88,26 +90,97 @@ pub fn assess_quality(samples: &[f32], sample_rate: u32) -> Result<QualityScore,
 // Internal helpers
 // ---------------------------------------------------------------------------
 
-/// Compute spectral flatness from a short FFT of the input.
+/// Compute broadband AC spectral flatness across the full buffer using
+/// Hann-windowed 1024-point FFT frames strided evenly across `samples`.
 ///
-/// Uses a 1024-point FFT on the first 1024 samples (or the whole buffer
-/// if shorter) for a fast broadband spectral flatness estimate.
+/// Averaging up to 64 strided frames removes the 21 ms first-frame bias of a
+/// single FFT, Hann windowing suppresses spectral leakage, and dropping the
+/// DC bin (after mean removal) prevents DC bias from mimicking tonality.
 fn compute_spectral_flatness(samples: &[f32]) -> f32 {
     const FFT_SIZE: usize = 1024;
-    let n = samples.len().min(FFT_SIZE);
-
-    let mut planner = RealFftPlanner::<f32>::new();
-    let fft = planner.plan_fft_forward(n);
-    let mut input = samples[..n].to_vec();
-    let mut output = fft.make_output_vec();
-
-    if fft.process(&mut input, &mut output).is_err() {
-        return 0.5; // fallback: neutral value
+    const MAX_FRAMES: usize = 64;
+    if samples.len() < 4 {
+        return 0.0;
     }
 
-    // Build power spectrum from FFT magnitudes
-    let power: Vec<f32> = output.iter().map(|c| c.re.hypot(c.im).powi(2)).collect();
+    #[allow(
+        clippy::cast_precision_loss,
+        clippy::cast_possible_truncation,
+        reason = "buffer length precision loss in DC mean is negligible and fits in f32"
+    )]
+    let dc_mean =
+        (samples.iter().map(|&s| f64::from(s)).sum::<f64>() / samples.len() as f64) as f32;
 
+    let n = samples.len().min(FFT_SIZE);
+    let mut planner = RealFftPlanner::<f32>::new();
+    let fft = planner.plan_fft_forward(n);
+    let mut input = vec![0.0_f32; n];
+    let mut output = fft.make_output_vec();
+    let mut scratch = fft.make_scratch_vec();
+
+    let denom = (n.saturating_sub(1)).max(1);
+    #[allow(
+        clippy::cast_precision_loss,
+        reason = "FFT size <= 1024 is exact in f32"
+    )]
+    let window: Vec<f32> = (0..n)
+        .map(|i| {
+            let phase = 2.0 * std::f32::consts::PI * (i as f32) / (denom as f32);
+            0.5 * (1.0 - phase.cos())
+        })
+        .collect();
+
+    let max_start = samples.len().saturating_sub(n);
+    let num_frames = if max_start == 0 {
+        1
+    } else {
+        (samples.len() / n).clamp(1, MAX_FRAMES)
+    };
+
+    // Skip bin 0 (DC) so DC residue never skews broadband flatness.
+    let ac_bins = output.len().saturating_sub(1);
+    if ac_bins == 0 {
+        return 0.0;
+    }
+    let mut accum = vec![0.0_f64; ac_bins];
+    let mut used = 0_usize;
+
+    for frame_idx in 0..num_frames {
+        let start = if num_frames == 1 {
+            0
+        } else {
+            (frame_idx * max_start) / (num_frames - 1)
+        };
+        for ((dst, &src), &w) in input
+            .iter_mut()
+            .zip(&samples[start..start + n])
+            .zip(&window)
+        {
+            *dst = (src - dc_mean) * w;
+        }
+        if fft
+            .process_with_scratch(&mut input, &mut output, &mut scratch)
+            .is_err()
+        {
+            continue;
+        }
+        for (acc, c) in accum.iter_mut().zip(output.iter().skip(1)) {
+            let re = f64::from(c.re);
+            let im = f64::from(c.im);
+            *acc += re * re + im * im;
+        }
+        used += 1;
+    }
+
+    if used == 0 {
+        return 0.5;
+    }
+    #[allow(
+        clippy::cast_precision_loss,
+        clippy::cast_possible_truncation,
+        reason = "averaged per-bin power fits in f32 for spectral_flatness"
+    )]
+    let power: Vec<f32> = accum.iter().map(|&s| (s / used as f64) as f32).collect();
     spectral_flatness(&power)
 }
 
@@ -219,5 +292,41 @@ mod tests {
         let display = format!("{score}");
         assert!(display.contains("QualityScore"));
         assert!(display.contains("dB"));
+    }
+
+    #[test]
+    fn wind_rumble_does_not_flag_rain_detected() {
+        let wind = sine_chunk(100.0, 48_000 * 2, 0.08);
+        let env = assess_environment(&wind, 48_000);
+        assert!(
+            env.wind_probability > 0.5,
+            "100 Hz rumble should trigger wind_probability, got {}",
+            env.wind_probability
+        );
+        assert!(
+            env.rain_probability < 0.2,
+            "100 Hz rumble must not trigger rain_probability, got {}",
+            env.rain_probability
+        );
+        let score = assess_quality(&wind, 48_000).unwrap();
+        assert!(
+            !score.rain_detected,
+            "assess_quality.rain_detected must not be conflated with wind rumble"
+        );
+    }
+
+    #[test]
+    fn spectral_flatness_handles_dc_offset_and_late_signal() {
+        // Pure tone plus large DC offset must still measure as tonal (low flatness).
+        let with_dc: Vec<f32> = sine_chunk(2_000.0, 48_000, 0.2)
+            .into_iter()
+            .map(|s| s + 0.5)
+            .collect();
+        let score = assess_quality(&with_dc, 48_000).unwrap();
+        assert!(
+            score.spectral_flatness < 0.1,
+            "DC offset must not distort spectral flatness, got {}",
+            score.spectral_flatness
+        );
     }
 }

@@ -714,7 +714,8 @@ fn daemon_config(
         std::sync::Arc::new(birdnet_core::detection::daemon::ThresholdFloor::new(
             processor::lowest_threshold(settings.model_confidence, &settings.species_thresholds),
         ));
-    publish_occurrence_source(state, settings, &paths.labels_path, &planned);
+    let occurrence_probs_cache =
+        publish_occurrence_source(state, settings, &paths.labels_path, &planned);
     let Paths {
         watch_dir,
         model_path,
@@ -775,6 +776,7 @@ fn daemon_config(
             settings.species_lists.clone(),
         ),
         species_lists_provider: Some(settings.species_lists_provider.clone()),
+        occurrence_probs_cache: Some(occurrence_probs_cache),
         privacy_threshold: settings.privacy_threshold,
         privacy_rank: settings.privacy_rank,
         privacy_clip_reach,
@@ -820,7 +822,8 @@ fn publish_occurrence_source(
     settings: &Settings,
     labels_path: &std::path::Path,
     planned: &Planned,
-) {
+) -> birdnet_core::inference::species_filter::OccurrenceProbsCache {
+    let shared_cache = birdnet_core::inference::species_filter::OccurrenceProbsCache::new();
     state.set_occurrence_source(std::sync::Arc::new(
         occurrence::DaemonOccurrence::new(
             settings.latitude.zip(settings.longitude),
@@ -844,8 +847,10 @@ fn publish_occurrence_source(
                 .iter()
                 .map(|m| (m.id.clone(), m.labels_path.clone()))
                 .collect(),
-        ),
+        )
+        .with_shared_cache(shared_cache.clone()),
     ));
+    shared_cache
 }
 
 /// Start the daemon on `daemon_config` and, once it runs, the event processor
@@ -862,6 +867,14 @@ fn run_and_process(
         Ok(handle) => {
             tracing::info!("detection daemon started");
             state.metrics().set_detector_state(DetectorState::Running);
+            if state.models_state().occurrence_filter.is_active()
+                && let Some(geo) = daemon_config.metadata_model_path.as_ref()
+                && let Ok(digest) = birdnet_core::inference::identity::file_digest(geo)
+            {
+                state
+                    .metrics()
+                    .set_live_geomodel(Some((geo.clone(), digest.sha256)));
+            }
             let manifest = run_manifest(
                 &state,
                 &daemon_config,
