@@ -164,7 +164,10 @@ async fn detection_reviews_queue_partial(
             let matching = birdnet_db::sqlite::detection_review_total(conn, status)?;
             let counts = birdnet_db::sqlite::detection_review_counts(conn)?;
             let detached = birdnet_db::sqlite::detached_review_count(conn)?;
-            let floor = super::confidence::station_floor(conn);
+            let floor = super::confidence::station_floor_for(
+                conn,
+                state.classifier_setup().model_defaults().is_v301,
+            );
             Ok::<_, birdnet_db::sqlite::DbError>((
                 pending, recent, matching, counts, detached, floor,
             ))

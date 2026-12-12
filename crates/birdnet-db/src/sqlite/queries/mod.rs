@@ -17,6 +17,7 @@ pub mod model_scores;
 pub mod overview;
 pub mod quarantine;
 pub mod species;
+pub mod wildlife;
 
 pub use analysis_runs::{
     AnalysisRun, NewAnalysisRun, NewAnalysisRunModel, RunModel, analysis_run,
@@ -97,4 +98,10 @@ pub use species::{
     species_clip_files, species_count, species_daily_counts, species_disk_usage,
     species_first_detection, species_first_seen, species_hourly_activity,
     species_hourly_activity_batch, species_sparklines, species_summary, top_species,
+};
+pub use wildlife::{
+    WildlifeFilter, WildlifeRecord, WildlifeRow, WildlifeSpeciesSummary, WildlifeTaxonBackfill,
+    WildlifeTaxonCount, backfill_non_avian_from_detections, count_wildlife_detections,
+    insert_wildlife_detection, list_wildlife_detections, wildlife_referenced_clips,
+    wildlife_sparklines, wildlife_species_summary, wildlife_taxon_counts,
 };

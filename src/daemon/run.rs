@@ -55,6 +55,9 @@ pub(super) struct RunManifest {
     /// Each classifier's own confidence threshold, by id, for the ones that
     /// set one (`MODEL_THRESHOLD`, `MODEL_2_THRESHOLD`, …).
     pub model_thresholds: std::collections::HashMap<String, f32>,
+    /// Operator policy for non-avian wildlife classes (`NON_AVIAN_POLICY` /
+    /// `NON_AVIAN_TAXA`).
+    pub non_avian: birdnet_core::config::NonAvianConfig,
 }
 
 /// A run that exists in the database.
@@ -250,6 +253,7 @@ pub(super) fn provenance_for(
                 sensitivity: manifest.sensitivity,
                 overlap: manifest.overlap,
                 model_thresholds: manifest.model_thresholds.clone(),
+                non_avian: manifest.non_avian.clone(),
             })
         }
         Err(e) => {
@@ -286,6 +290,7 @@ mod tests {
             lat: Some(51.48),
             lon: Some(-0.13),
             model_thresholds: std::collections::HashMap::new(),
+            non_avian: birdnet_core::config::NonAvianConfig::default(),
         }
     }
 

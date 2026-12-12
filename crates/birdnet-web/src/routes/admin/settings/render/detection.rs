@@ -18,6 +18,7 @@ pub(super) fn render(out: &mut String, s: &HashMap<String, String>, defaults: Mo
     let sf_default = super::form_default_for(defaults, "sf_thresh");
     let priv_t = get_setting_with(s, defaults, "privacy_threshold");
     let priv_t_default = super::form_default_for(defaults, "privacy_threshold");
+    let v3_priv_default = format!("{:.2}", birdnet_core::config::DEFAULT_V3_PRIVACY_THRESHOLD);
     let priv_rank = get_setting_with(s, defaults, "privacy_rank");
     let priv_rank_default = super::form_default_for(defaults, "privacy_rank");
     // Read from the validator's own constants, so the label and the hint state
@@ -108,7 +109,7 @@ pub(super) fn render(out: &mut String, s: &HashMap<String, String>, defaults: Mo
         <input id="privacy_threshold" name="privacy_threshold" type="text"
                inputmode="decimal" pattern="[0-9]*[.,]?[0-9]*"
                value="{priv_t}" placeholder="{priv_t_default}" class="bnb-w-num">
-        <p class="hint">Suppress an analysis window, and its neighbours, when the model's confidence for a human class reaches this value. Lower = suppresses more. Independent of the confidence threshold above. Defaults when unset: 0.25 for BirdNET+ V3.0.1 (calibrated probability), 0.0 (off; uses Privacy Rank) for BirdNET V2.4. 0 = disabled. Same key as BirdNET-Pi's PRIVACY_THRESHOLD but a different scale (there it is a percentage of the species list), so a BirdNET-Pi value does not carry across.</p>
+        <p class="hint">Suppress an analysis window, and its neighbours, when the model's confidence for a human class reaches this value. Lower = suppresses more. Independent of the confidence threshold above. Defaults when unset: {v3_priv_default} for BirdNET+ V3.0.1 (empirically calibrated probability), 0.0 (off; uses Privacy Rank) for BirdNET V2.4. 0 = disabled. Same key as BirdNET-Pi's PRIVACY_THRESHOLD but a different scale (there it is a percentage of the species list), so a BirdNET-Pi value does not carry across.</p>
       </div>
       <div>
         <label for="privacy_rank">Privacy Rank ({rank_min} = disabled, up to {rank_max})</label>
@@ -252,7 +253,7 @@ mod tests {
         assert!(out.contains(r#"value="0.50" placeholder="0.50""#), "{out}");
         assert!(out.contains(r#"value="1.00" placeholder="1.00""#), "{out}");
         assert!(out.contains(r#"value="0.10" placeholder="0.10""#), "{out}");
-        assert!(out.contains(r#"value="0.25" placeholder="0.25""#), "{out}");
+        assert!(out.contains(r#"value="0.04" placeholder="0.04""#), "{out}");
         assert!(out.contains(r#"value="0" placeholder="0""#), "{out}");
     }
 }

@@ -34,6 +34,7 @@ pub mod system;
 pub mod timeseries;
 pub mod weather;
 pub mod websocket;
+pub mod wildlife;
 
 use axum::Router;
 
@@ -77,6 +78,7 @@ pub(crate) fn log_internal<E: std::fmt::Display>(context: &str, err: &E) -> &'st
 pub fn public_routes() -> Router<AppState> {
     Router::new()
         .nest("/api/v2", detections::router())
+        .nest("/api/v2", wildlife::router())
         .nest("/api/v2", analysis_runs::router())
         .nest("/api/v2", species::router())
         .nest("/api/v2", dynamic_thresholds::router())

@@ -145,20 +145,35 @@ pub fn tier_of_percent(percent: f64, floor: f64) -> Tier {
 }
 
 /// The station's confidence cut-off as a fraction, from its settings; the
-/// shipped default when none is stored or the stored value is not a number in
+/// active classifier's shipped default (`0.50` on BirdNET+ V3.0.1, `0.70` on
+/// BirdNET V2.4) when none is stored or the stored value is not a number in
 /// `0..=1`.
 ///
 /// One indexed read of a small table; callers that render a list read it once
 /// per request, not per row.
 #[must_use]
-pub fn station_floor(conn: &rusqlite::Connection) -> f64 {
+pub fn station_floor_for(conn: &rusqlite::Connection, is_v301: bool) -> f64 {
     birdnet_db::settings::get_or(conn, SETTING_KEY, "")
         .ok()
         .and_then(|v| parse_floor(&v))
-        .unwrap_or_else(default_floor)
+        .unwrap_or_else(|| default_floor_for(is_v301))
 }
 
-/// The shipped default cut-off, as a fraction.
+/// Legacy single-argument wrapper over [`station_floor_for`] using the V2.4
+/// default (`0.70`), kept for unit tests.
+#[cfg(test)]
+#[must_use]
+pub fn station_floor(conn: &rusqlite::Connection) -> f64 {
+    station_floor_for(conn, false)
+}
+
+/// The shipped default cut-off for the active classifier, as a fraction.
+#[must_use]
+pub fn default_floor_for(is_v301: bool) -> f64 {
+    f64::from(birdnet_core::config::default_confidence_for_v301(is_v301))
+}
+
+/// The shipped default cut-off, as a fraction (V2.4 compatibility default).
 #[must_use]
 pub fn default_floor() -> f64 {
     f64::from(DEFAULT_CONFIDENCE_THRESHOLD)
@@ -310,6 +325,33 @@ mod tests {
             (station_floor(&conn) - default_floor()).abs() < 1e-9,
             "a value outside 0..=1 must not move every colour on every page"
         );
+    }
+
+    #[test]
+    fn station_floor_for_uses_v301_default_when_setting_unset() {
+        let conn = rusqlite::Connection::open_in_memory().expect("open");
+        birdnet_db::migration::migrate(&conn).expect("migrate");
+
+        // Unset DB setting: V3.0.1 defaults to 0.50 (borderline edge 60%),
+        // V2.4 defaults to 0.70 (borderline edge 80%).
+        let v3_floor = station_floor_for(&conn, true);
+        let v2_floor = station_floor_for(&conn, false);
+        assert!((v3_floor - 0.50).abs() < 1e-6, "got {v3_floor}");
+        assert!((v2_floor - 0.70).abs() < 1e-6, "got {v2_floor}");
+        assert_eq!(borderline_edge(v3_floor), 60);
+        assert_eq!(borderline_edge(v2_floor), 80);
+        assert!(legend(v3_floor).contains("50%"));
+
+        // Explicit setting overrides both model defaults.
+        birdnet_db::settings::set(
+            &conn,
+            SETTING_KEY,
+            "0.62",
+            birdnet_db::settings::SettingsCategory::Detection,
+        )
+        .expect("set");
+        assert!((station_floor_for(&conn, true) - 0.62).abs() < 1e-9);
+        assert!((station_floor_for(&conn, false) - 0.62).abs() < 1e-9);
     }
 
     #[test]

@@ -412,7 +412,10 @@ async fn day_page(
             let total = birdnet_db::sqlite::detection_count_for_date(conn, &date)?;
             let species = birdnet_db::sqlite::species_for_date(conn, &date)?;
             let rows = birdnet_db::sqlite::detections_by_date(conn, &date)?;
-            let floor = super::confidence::station_floor(conn);
+            let floor = super::confidence::station_floor_for(
+                conn,
+                state.classifier_setup().model_defaults().is_v301,
+            );
             Ok::<_, birdnet_db::sqlite::DbError>((hours, total, species, rows, floor))
         })
     })

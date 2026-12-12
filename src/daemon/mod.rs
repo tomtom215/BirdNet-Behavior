@@ -417,6 +417,12 @@ struct Settings {
     sensitivity: f32,
     sensitivity_explicit: bool,
     capture_embeddings: bool,
+    /// ONNX Runtime intra-op threads per classifier session (`INFERENCE_THREADS`).
+    inference_threads: usize,
+    /// Max chunks per batched ONNX forward pass (`INFERENCE_BATCH_SIZE`).
+    inference_batch_size: usize,
+    /// Non-avian wildlife storage policy (`NON_AVIAN_POLICY` / `NON_AVIAN_TAXA`).
+    non_avian: birdnet_core::config::NonAvianConfig,
     /// The station's confidence threshold.
     confidence: f32,
     dynamic: birdnet_core::detection::dynamic_threshold::DynamicThresholdConfig,
@@ -489,9 +495,21 @@ impl Settings {
         }
         let (species_thresholds, species_lists, species_lists_provider) = species_settings(state);
         let (latitude, longitude) = resolve_station_coords(cli, config);
+        let (non_avian, non_avian_warnings) = birdnet_core::config::NonAvianConfig::from_raw(
+            config.and_then(|c| c.get("NON_AVIAN_POLICY")),
+            config.and_then(|c| c.get("NON_AVIAN_TAXA")),
+        );
+        for warning in non_avian_warnings {
+            tracing::warn!("{warning}");
+        }
+        let inference_threads = resolve_inference_threads(config);
+        let inference_batch_size = resolve_inference_batch_size(config);
         Self {
             sensitivity,
             sensitivity_explicit,
+            inference_threads,
+            inference_batch_size,
+            non_avian,
             confidence,
             dynamic,
             load_confidence,
@@ -584,8 +602,9 @@ fn privacy_rank_for_model(
 }
 
 /// `PRIVACY_THRESHOLD`: explicit flag wins, then `PRIVACY_THRESHOLD` in config
-/// (or the admin UI overlay), else `0.25` on BirdNET+ V3.0.1 (calibrated
-/// probability rule replacing V2.4's top-10 rank rule) or `0.0` on V2.4.
+/// (or the admin UI overlay), else `0.04` on BirdNET+ V3.0.1 (empirically
+/// calibrated probability rule replacing V2.4's top-10 rank rule) or `0.0` on
+/// V2.4.
 fn privacy_threshold_for_model(
     cli: &Cli,
     config: Option<&birdnet_core::config::Config>,
@@ -598,6 +617,78 @@ fn privacy_threshold_for_model(
         return cfg_val;
     }
     birdnet_core::config::default_privacy_threshold_for_v301(is_v301)
+}
+
+/// Parse a positive integer setting clamped to `1..=max`, returning the
+/// resolved value and an optional reason string whenever the input was invalid
+/// or had to be clamped.
+fn parse_clamped_positive(
+    raw: Option<&str>,
+    default: usize,
+    max: usize,
+) -> (usize, Option<&'static str>) {
+    let fallback = default.clamp(1, max);
+    let Some(raw) = raw else {
+        return (fallback, None);
+    };
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return (fallback, None);
+    }
+    match trimmed.parse::<usize>() {
+        Ok(0) => (fallback, Some("zero_is_invalid")),
+        Ok(n) if n > max => (max, Some("exceeds_limit")),
+        Ok(n) => (n, None),
+        Err(_) => (fallback, Some("not_a_positive_integer")),
+    }
+}
+
+/// Resolve `INFERENCE_THREADS` from `birdnet.conf` (default `2`, clamped to
+/// `1..=available_cores`). Logs a warning and falls back to the default on
+/// unparseable values.
+fn resolve_inference_threads(config: Option<&birdnet_core::config::Config>) -> usize {
+    let max_cores = std::thread::available_parallelism().map_or(4, std::num::NonZeroUsize::get);
+    let raw = config.and_then(|c| c.get("INFERENCE_THREADS"));
+    let (val, warning) = parse_clamped_positive(
+        raw,
+        birdnet_core::config::DEFAULT_INFERENCE_THREADS,
+        max_cores,
+    );
+    if let Some(reason) = warning {
+        tracing::warn!(
+            key = "INFERENCE_THREADS",
+            raw = raw.unwrap_or_default().trim(),
+            resolved = val,
+            max = max_cores,
+            reason,
+            "adjusted INFERENCE_THREADS"
+        );
+    }
+    val
+}
+
+/// Resolve `INFERENCE_BATCH_SIZE` from `birdnet.conf` (default `2`, clamped to
+/// `1..=MAX_INFERENCE_BATCH_SIZE`). Logs a warning on unparseable or out-of-range
+/// values.
+fn resolve_inference_batch_size(config: Option<&birdnet_core::config::Config>) -> usize {
+    let max_batch = birdnet_core::inference::model::MAX_INFERENCE_BATCH_SIZE;
+    let raw = config.and_then(|c| c.get("INFERENCE_BATCH_SIZE"));
+    let (val, warning) = parse_clamped_positive(
+        raw,
+        birdnet_core::config::DEFAULT_INFERENCE_BATCH_SIZE,
+        max_batch,
+    );
+    if let Some(reason) = warning {
+        tracing::warn!(
+            key = "INFERENCE_BATCH_SIZE",
+            raw = raw.unwrap_or_default().trim(),
+            resolved = val,
+            max = max_batch,
+            reason,
+            "adjusted INFERENCE_BATCH_SIZE"
+        );
+    }
+    val
 }
 
 #[cfg(test)]
@@ -748,6 +839,8 @@ fn daemon_config(
                 settings.load_confidence,
             );
             m.capture_embeddings = settings.capture_embeddings;
+            m.num_threads = settings.inference_threads;
+            m.max_batch_size = settings.inference_batch_size;
             m
         },
         process_existing: cli.process_existing,
@@ -984,6 +1077,7 @@ fn run_manifest(
         lat: settings.latitude,
         lon: settings.longitude,
         model_thresholds,
+        non_avian: settings.non_avian.clone(),
     }
 }
 
@@ -1211,6 +1305,77 @@ mod settings_tests {
                 - birdnet_core::config::DEFAULT_V3_PRIVACY_THRESHOLD)
                 .abs()
                 < f32::EPSILON
+        );
+    }
+
+    #[test]
+    fn inference_threads_and_batch_size_resolve_and_clamp() {
+        // Direct boundary checks on the shared parser (including exact `n == max`
+        // vs `n > max` warning distinctions).
+        assert_eq!(parse_clamped_positive(None, 2, 4), (2, None));
+        assert_eq!(parse_clamped_positive(Some("   "), 2, 4), (2, None));
+        assert_eq!(parse_clamped_positive(Some("1"), 2, 4), (1, None));
+        assert_eq!(parse_clamped_positive(Some("4"), 2, 4), (4, None));
+        assert_eq!(
+            parse_clamped_positive(Some("5"), 2, 4),
+            (4, Some("exceeds_limit"))
+        );
+        assert_eq!(
+            parse_clamped_positive(Some("0"), 2, 4),
+            (2, Some("zero_is_invalid"))
+        );
+        assert_eq!(
+            parse_clamped_positive(Some("bogus"), 2, 4),
+            (2, Some("not_a_positive_integer"))
+        );
+
+        assert_eq!(
+            resolve_inference_batch_size(None),
+            birdnet_core::config::DEFAULT_INFERENCE_BATCH_SIZE
+        );
+        assert_eq!(
+            resolve_inference_batch_size(Some(&config("INFERENCE_BATCH_SIZE=1\n"))),
+            1
+        );
+        assert_eq!(
+            resolve_inference_batch_size(Some(&config("INFERENCE_BATCH_SIZE=4\n"))),
+            4
+        );
+        assert_eq!(
+            resolve_inference_batch_size(Some(&config("INFERENCE_BATCH_SIZE=99\n"))),
+            birdnet_core::inference::model::MAX_INFERENCE_BATCH_SIZE
+        );
+        assert_eq!(
+            resolve_inference_batch_size(Some(&config("INFERENCE_BATCH_SIZE=0\n"))),
+            birdnet_core::config::DEFAULT_INFERENCE_BATCH_SIZE
+        );
+        assert_eq!(
+            resolve_inference_batch_size(Some(&config("INFERENCE_BATCH_SIZE=bogus\n"))),
+            birdnet_core::config::DEFAULT_INFERENCE_BATCH_SIZE
+        );
+
+        let max_cores = std::thread::available_parallelism().map_or(4, std::num::NonZeroUsize::get);
+        let expected_default = birdnet_core::config::DEFAULT_INFERENCE_THREADS.clamp(1, max_cores);
+        assert_eq!(resolve_inference_threads(None), expected_default);
+        assert_eq!(
+            resolve_inference_threads(Some(&config("INFERENCE_THREADS=1\n"))),
+            1
+        );
+        assert_eq!(
+            resolve_inference_threads(Some(&config(&format!("INFERENCE_THREADS={max_cores}\n")))),
+            max_cores
+        );
+        assert_eq!(
+            resolve_inference_threads(Some(&config("INFERENCE_THREADS=999\n"))),
+            max_cores
+        );
+        assert_eq!(
+            resolve_inference_threads(Some(&config("INFERENCE_THREADS=0\n"))),
+            expected_default
+        );
+        assert_eq!(
+            resolve_inference_threads(Some(&config("INFERENCE_THREADS=bogus\n"))),
+            expected_default
         );
     }
 

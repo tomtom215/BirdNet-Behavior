@@ -2871,6 +2871,7 @@ mod unit_tests {
             sensitivity: 1.25,
             overlap: 1.5,
             model_thresholds: HashMap::new(),
+            non_avian: birdnet_core::config::NonAvianConfig::default(),
         }
     }
 
@@ -5119,6 +5120,7 @@ mod unit_tests {
             sensitivity: 1.0,
             overlap: 0.0,
             model_thresholds: HashMap::new(),
+            non_avian: birdnet_core::config::NonAvianConfig::default(),
         };
 
         assert_eq!(provenance.sha256_for(Some("perch-v2")), Some("sha-perch"));
@@ -5530,5 +5532,211 @@ mod unit_tests {
         );
         assert!(rows.iter().any(|(c, s)| c == "email" && s == "failed"));
         assert!(rows.iter().any(|(c, s)| c == "mqtt" && s == "failed"));
+    }
+
+    #[tokio::test]
+    async fn non_avian_detections_route_to_wildlife_table_and_respect_drop_policy() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("birds.db");
+        let rec_dir = dir.path().join("recordings");
+        std::fs::create_dir_all(&rec_dir).unwrap();
+        let state = birdnet_web::state::AppState::new(db_path)
+            .unwrap()
+            .with_recording_dir(rec_dir.clone())
+            .with_taxonomy([
+                (
+                    "Turdus merula",
+                    birdnet_web::state::Taxon {
+                        class: Some("Aves".to_owned()),
+                        order: Some("Passeriformes".to_owned()),
+                        genus: Some("Turdus".to_owned()),
+                        inat_id: Some("12716".to_owned()),
+                        birdnet_id: Some("BN00001".to_owned()),
+                    },
+                ),
+                (
+                    "Vulpes vulpes",
+                    birdnet_web::state::Taxon {
+                        class: Some("Mammalia".to_owned()),
+                        order: Some("Carnivora".to_owned()),
+                        genus: Some("Vulpes".to_owned()),
+                        inat_id: Some("42069".to_owned()),
+                        birdnet_id: Some("BN09999".to_owned()),
+                    },
+                ),
+            ]);
+
+        let src_wav = dir.path().join("2026-12-11-birdnet-08:00:00.wav");
+        silent_wav(&src_wav, 15);
+
+        let mk_ev =
+            |sci: &str, com: &str, time: &str| birdnet_core::detection::daemon::DetectionEvent {
+                detection: birdnet_core::detection::types::Detection {
+                    date: "2026-12-11".into(),
+                    time: time.into(),
+                    scientific_name: sci.into(),
+                    common_name: com.into(),
+                    confidence: 0.90,
+                    start: 0.0,
+                    stop: 3.0,
+                    week: 46,
+                    file_name_extr: None,
+                    model_id: Some("birdnet".into()),
+                    agreeing_models: Some(1),
+                    model_scores: Vec::new(),
+                },
+                source_file: src_wav.clone(),
+                latency_ms: 25,
+                correlation_id: "wl-test".into(),
+                lease: None,
+                out_of_range: None,
+                embedding: Some(birdnet_core::detection::types::CapturedEmbedding {
+                    model_id: Some("birdnet".into()),
+                    vector: vec![1.0, 0.0, 0.0, 0.0],
+                }),
+            };
+
+        let mk_filter = || NotificationFilter {
+            trigger: birdnet_integrations::notification::TriggerMode::EachDetection,
+            species_filter: birdnet_integrations::notification::SpeciesFilter::new(None, None),
+        };
+        let mk_daylight = || crate::daemon::daylight::DaylightFilter::new(None, 60, 0, Vec::new());
+        let mk_dyn = || {
+            birdnet_core::detection::dynamic_threshold::DynamicThresholds::new(
+                birdnet_core::detection::dynamic_threshold::DynamicThresholdConfig::default(),
+            )
+        };
+
+        // 1) Separate policy (default): bird -> detections, fox -> wildlife_detections.
+        let provenance = test_provenance(&state);
+        let (tx, rx) = mpsc::channel();
+        tx.send(mk_ev("Turdus merula", "Common Blackbird", "08:00:00"))
+            .unwrap();
+        tx.send(mk_ev("Vulpes vulpes", "Red Fox", "08:00:03"))
+            .unwrap();
+        drop(tx);
+        let st_run = state.clone();
+        let rt = tokio::runtime::Handle::current();
+        let ext_dir = rec_dir.clone();
+        let filter1 = mk_filter();
+        let daylight1 = mk_daylight();
+        let dyn1 = mk_dyn();
+        tokio::task::spawn_blocking(move || {
+            event_processor(
+                rx,
+                st_run,
+                birdnet_web::routes::websocket::DetectionBroadcast::new(16),
+                None,
+                None,
+                None,
+                None,
+                filter1,
+                NotificationTemplate::default(),
+                rt,
+                HashMap::new(),
+                0.50,
+                Extractor::new(birdnet_core::audio::extraction::ExtractionConfig {
+                    output_dir: ext_dir,
+                    ..Default::default()
+                }),
+                0,
+                daylight1,
+                dyn1,
+                provenance,
+                None,
+            );
+        })
+        .await
+        .unwrap();
+
+        let (avian_cnt, wl_cnt, emb_cnt) = state.with_db(|conn| {
+            let a = birdnet_db::sqlite::detection_count(conn).unwrap();
+            let w = birdnet_db::sqlite::count_wildlife_detections(
+                conn,
+                &birdnet_db::sqlite::WildlifeFilter::default(),
+            )
+            .unwrap();
+            let e: i64 = conn
+                .query_row("SELECT COUNT(*) FROM detection_embeddings", [], |r| {
+                    r.get(0)
+                })
+                .unwrap();
+            (a, w, e)
+        });
+        assert_eq!(avian_cnt, 1, "detections table must stay pure Aves");
+        assert_eq!(wl_cnt, 1, "fox must land in wildlife_detections");
+        assert_eq!(
+            emb_cnt, 2,
+            "both avian and wildlife embeddings must be stored"
+        );
+
+        let snap = state.metrics().snapshot();
+        assert_eq!(snap.detections.len(), 1);
+        assert_eq!(snap.detections[0].0.0, "Turdus merula");
+        assert_eq!(snap.wildlife_detections.len(), 1);
+        assert_eq!(
+            snap.wildlife_detections[0].0,
+            ("Mammalia".to_owned(), "Vulpes vulpes".to_owned())
+        );
+
+        // 2) Drop policy: second fox is dropped before DB write and counted.
+        let mut drop_prov = test_provenance(&state);
+        drop_prov.non_avian.policy = birdnet_core::config::NonAvianPolicy::Drop;
+        let (tx2, rx2) = mpsc::channel();
+        tx2.send(mk_ev("Vulpes vulpes", "Red Fox", "08:01:00"))
+            .unwrap();
+        drop(tx2);
+        let st_run2 = state.clone();
+        let rt2 = tokio::runtime::Handle::current();
+        let filter2 = mk_filter();
+        let daylight2 = mk_daylight();
+        let dyn2 = mk_dyn();
+        tokio::task::spawn_blocking(move || {
+            event_processor(
+                rx2,
+                st_run2,
+                birdnet_web::routes::websocket::DetectionBroadcast::new(16),
+                None,
+                None,
+                None,
+                None,
+                filter2,
+                NotificationTemplate::default(),
+                rt2,
+                HashMap::new(),
+                0.50,
+                Extractor::new(birdnet_core::audio::extraction::ExtractionConfig {
+                    output_dir: rec_dir,
+                    ..Default::default()
+                }),
+                0,
+                daylight2,
+                dyn2,
+                drop_prov,
+                None,
+            );
+        })
+        .await
+        .unwrap();
+
+        let wl_cnt_after = state.with_db(|conn| {
+            birdnet_db::sqlite::count_wildlife_detections(
+                conn,
+                &birdnet_db::sqlite::WildlifeFilter::default(),
+            )
+            .unwrap()
+        });
+        assert_eq!(
+            wl_cnt_after, 1,
+            "drop policy must not insert new wildlife rows"
+        );
+        let dropped_non_avian = state
+            .metrics()
+            .snapshot()
+            .detections_dropped
+            .into_iter()
+            .find(|(k, _)| k == "non_avian")
+            .map_or(0, |(_, v)| v);
+        assert_eq!(dropped_non_avian, 1);
     }
 }

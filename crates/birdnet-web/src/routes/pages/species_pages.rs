@@ -498,7 +498,10 @@ fn list_view(
             |q| super::name_search::search_species(conn, state.names(), q, 500),
         )?;
         let sparks = birdnet_db::sqlite::species_sparklines(conn, 14).unwrap_or_default();
-        let floor = super::confidence::station_floor(conn);
+        let floor = super::confidence::station_floor_for(
+            conn,
+            state.classifier_setup().model_defaults().is_v301,
+        );
         Ok::<_, birdnet_db::sqlite::DbError>((species, sparks, floor))
     });
     let (mut species, sparks, floor) = match loaded {
@@ -805,12 +808,25 @@ fn lifelist_view(state: &AppState) -> String {
 /// detections, never pre-populating undetected categories).
 fn wildlife_view(state: &AppState) -> String {
     let loaded = state.with_read_db(|conn| {
-        let species = birdnet_db::sqlite::top_species(conn, 10_000)?;
-        let sparks = birdnet_db::sqlite::species_sparklines(conn, 14).unwrap_or_default();
-        let floor = super::confidence::station_floor(conn);
-        Ok::<_, birdnet_db::sqlite::DbError>((species, sparks, floor))
+        let wl_species = birdnet_db::sqlite::wildlife_species_summary(conn, None, 10_000)?;
+        let wl_sparks = birdnet_db::sqlite::wildlife_sparklines(conn, 14).unwrap_or_default();
+        // Also merge any un-migrated non-avian rows still in `detections`
+        // (e.g. stations/fixtures that have not run startup taxonomy backfill).
+        let legacy_species = birdnet_db::sqlite::top_species(conn, 10_000)?;
+        let legacy_sparks = birdnet_db::sqlite::species_sparklines(conn, 14).unwrap_or_default();
+        let floor = super::confidence::station_floor_for(
+            conn,
+            state.classifier_setup().model_defaults().is_v301,
+        );
+        Ok::<_, birdnet_db::sqlite::DbError>((
+            wl_species,
+            wl_sparks,
+            legacy_species,
+            legacy_sparks,
+            floor,
+        ))
     });
-    let (species, sparks, floor) = match loaded {
+    let (wl_species, wl_sparks, legacy_species, legacy_sparks, floor) = match loaded {
         Ok(v) => v,
         Err(e) => {
             tracing::warn!(error = %e, "wildlife view: query failed");
@@ -818,15 +834,40 @@ fn wildlife_view(state: &AppState) -> String {
         }
     };
 
+    let mut sparks = legacy_sparks;
+    for (k, v) in wl_sparks {
+        sparks.insert(k, v);
+    }
+
+    let mut seen_sci: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut owned_species: Vec<(String, birdnet_db::sqlite::SpeciesCount)> = Vec::new();
+    for s in wl_species {
+        seen_sci.insert(s.sci_name.to_lowercase());
+        owned_species.push((
+            s.taxon_group,
+            birdnet_db::sqlite::SpeciesCount {
+                com_name: s.com_name,
+                sci_name: s.sci_name,
+                count: s.count,
+                avg_confidence: s.avg_confidence,
+            },
+        ));
+    }
+    for s in legacy_species {
+        if !seen_sci.contains(&s.sci_name.to_lowercase())
+            && let Some(cls) = non_bird_class(state, &s.sci_name)
+        {
+            owned_species.push((cls.to_owned(), s));
+        }
+    }
+
     let mut by_class: BTreeMap<&str, Vec<&birdnet_db::sqlite::SpeciesCount>> = BTreeMap::new();
     let mut total_species = 0usize;
     let mut total_detections = 0_i64;
-    for s in &species {
-        if let Some(cls) = non_bird_class(state, &s.sci_name) {
-            by_class.entry(cls).or_default().push(s);
-            total_species += 1;
-            total_detections += s.count;
-        }
+    for (cls, s) in &owned_species {
+        by_class.entry(cls.as_str()).or_default().push(s);
+        total_species += 1;
+        total_detections += s.count;
     }
 
     if total_species == 0 {
@@ -1296,7 +1337,10 @@ async fn species_detections_partial(
     };
     let result = tokio::task::spawn_blocking(move || {
         state.with_read_db(|conn| {
-            let floor = super::confidence::station_floor(conn);
+            let floor = super::confidence::station_floor_for(
+                conn,
+                state.classifier_setup().model_defaults().is_v301,
+            );
             birdnet_db::sqlite::detections_by_species(conn, &name, 20).map(|d| (d, floor))
         })
     })
@@ -1832,6 +1876,7 @@ mod taxonomy_browsing_tests {
             order: Some(order.to_owned()),
             genus: Some(genus.to_owned()),
             inat_id: None,
+            birdnet_id: None,
         }
     }
 
@@ -2119,6 +2164,7 @@ mod taxonomy_browsing_tests {
                     order: None,
                     genus: Some("Hyla".to_owned()),
                     inat_id: Some("23861".to_owned()),
+                    birdnet_id: None,
                 },
             )]);
         for site in ["ebird", "allaboutbirds"] {
@@ -2160,6 +2206,7 @@ mod taxonomy_browsing_tests {
                         order: None,
                         genus: None,
                         inat_id: None,
+                        birdnet_id: None,
                     },
                 ),
                 (
@@ -2169,6 +2216,7 @@ mod taxonomy_browsing_tests {
                         order: None,
                         genus: Some("Hyla".to_owned()),
                         inat_id: Some("23861".to_owned()),
+                        birdnet_id: None,
                     },
                 ),
             ]);
@@ -2211,6 +2259,7 @@ mod taxonomy_browsing_tests {
                     order: None,
                     genus: Some("Erithacus".to_owned()),
                     inat_id: Some("12863".to_owned()),
+                    birdnet_id: None,
                 },
             ),
             (
@@ -2220,6 +2269,7 @@ mod taxonomy_browsing_tests {
                     order: None,
                     genus: Some("Hyla".to_owned()),
                     inat_id: Some("23861".to_owned()),
+                    birdnet_id: None,
                 },
             ),
             (
@@ -2229,6 +2279,7 @@ mod taxonomy_browsing_tests {
                     order: None,
                     genus: Some("Tettigonia".to_owned()),
                     inat_id: Some("132606".to_owned()),
+                    birdnet_id: None,
                 },
             ),
             (
@@ -2238,6 +2289,7 @@ mod taxonomy_browsing_tests {
                     order: None,
                     genus: None,
                     inat_id: None,
+                    birdnet_id: None,
                 },
             ),
         ];

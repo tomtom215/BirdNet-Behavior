@@ -230,7 +230,10 @@ async fn quarantine_list_partial(
         state.with_read_db(|conn| {
             let rows = birdnet_db::sqlite::list_quarantine(conn, filter, limit, offset)?;
             let total = birdnet_db::sqlite::count_quarantine(conn, filter)?;
-            let floor = super::confidence::station_floor(conn);
+            let floor = super::confidence::station_floor_for(
+                conn,
+                state.classifier_setup().model_defaults().is_v301,
+            );
             Ok::<_, birdnet_db::sqlite::DbError>((rows, total, floor))
         })
     })

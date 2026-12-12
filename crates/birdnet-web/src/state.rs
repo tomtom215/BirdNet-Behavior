@@ -80,6 +80,9 @@ pub struct Taxon {
     /// Canonical numeric iNaturalist taxon ID (e.g. `"6028"`), carried by
     /// BirdNET+ V3.0.1's `inat_id` CSV column.
     pub inat_id: Option<String>,
+    /// Stable cross-version BirdNET taxon identifier (e.g. `"BN12345"`),
+    /// carried by BirdNET+ V3.0.1's `birdnet_id` CSV column.
+    pub birdnet_id: Option<String>,
 }
 
 impl Taxon {
@@ -90,6 +93,7 @@ impl Taxon {
             && self.order.is_none()
             && self.genus.is_none()
             && self.inat_id.is_none()
+            && self.birdnet_id.is_none()
     }
 }
 
@@ -505,6 +509,7 @@ impl AppState {
                         tracing::warn!(error = %e, "initial DuckDB sync failed (non-fatal)");
                     }
                 }
+                sync_initial_wildlife(&adb, &conn);
 
                 // Drift repair. The sync above is incremental, so it can only
                 // add rows newer than the ones already held — it cannot notice
@@ -1448,7 +1453,14 @@ impl AppState {
         let adb = analytics
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        Some(adb.full_resync_from_sqlite(&conn))
+        let res = adb.full_resync_from_sqlite(&conn);
+        let wl_res = adb.sync_wildlife_from_sqlite(&conn);
+        drop(adb);
+        drop(conn);
+        if let Err(e) = wl_res {
+            tracing::warn!(error = %e, "DuckDB wildlife resync failed (non-fatal)");
+        }
+        Some(res)
     }
 
     // -----------------------------------------------------------------------
@@ -2354,6 +2366,7 @@ impl AppState {
     /// is the point of noticing the corruption at all:
     ///
     /// * `sqlite::insert_detection`
+    /// * `sqlite::insert_wildlife_detection`
     /// * `sqlite::insert_quarantine`
     /// * `outbound_queue::enqueue`
     ///
@@ -2476,6 +2489,12 @@ impl AppState {
         self.inner.taxonomy.get(&scientific_name.to_lowercase())
     }
 
+    /// Iterate over every `(lowercased_sci_name, Taxon)` loaded from the
+    /// station's classifier label file.
+    pub fn taxonomy_entries(&self) -> impl Iterator<Item = (&str, &Taxon)> {
+        self.inner.taxonomy.iter().map(|(k, v)| (k.as_str(), v))
+    }
+
     /// Shared handle to the detection-daemon-running flag, for the orchestrator
     /// to set once it knows whether the daemon started (after the state has been
     /// cloned and shared).
@@ -2520,6 +2539,29 @@ impl AppState {
             .read()
             .ok()
             .and_then(|slot| slot.clone())
+    }
+}
+
+/// Mirror `SQLite`'s `wildlife_detections` table into `DuckDB` during startup.
+#[cfg(feature = "analytics")]
+fn sync_initial_wildlife(
+    adb: &birdnet_behavioral::connection::AnalyticsDb,
+    conn: &rusqlite::Connection,
+) {
+    match adb.sync_wildlife_from_sqlite(conn) {
+        Ok(count) if count > 0 => {
+            tracing::info!(
+                rows = count,
+                "initial SQLite → DuckDB wildlife sync complete"
+            );
+        }
+        Ok(_) => {}
+        Err(e) => {
+            tracing::warn!(
+                error = %e,
+                "initial DuckDB wildlife sync failed (non-fatal)"
+            );
+        }
     }
 }
 

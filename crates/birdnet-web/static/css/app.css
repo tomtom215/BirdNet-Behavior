@@ -7276,3 +7276,39 @@ input[type="range"]:disabled { cursor: not-allowed; opacity: .5; }
 @media (prefers-reduced-motion: reduce) { .cp-btn { transition: none; } }
 :root[data-motion="reduced"] .cp-btn { transition: none; }
 /* /clip-player-dock */
+
+/* Collapsible same-species bursts on /today feeds */
+.bnb-burst {
+  margin-bottom: var(--space-4);
+}
+.bnb-burst-toggle {
+  list-style: none;
+  cursor: pointer;
+  display: flex;
+  align-items: center;
+  gap: var(--space-8);
+  min-height: 32px;
+  padding: var(--space-4) var(--space-12);
+  font-size: var(--fs-sm);
+  color: var(--fg-2);
+  border-radius: var(--r-sm);
+}
+.bnb-burst-toggle::-webkit-details-marker { display: none; }
+.bnb-burst-toggle::before {
+  content: "▸";
+  font-size: 0.85em;
+  transition: transform var(--dur-fast) ease;
+}
+.bnb-burst[open] > .bnb-burst-toggle::before {
+  transform: rotate(90deg);
+}
+.bnb-burst-toggle:hover {
+  background: var(--surface-2);
+}
+.bnb-burst-count { font-variant-numeric: tabular-nums; }
+.bnb-burst-items {
+  margin-top: var(--space-4);
+  margin-left: var(--space-12);
+  padding-left: var(--space-12);
+  border-left: var(--bw-strong) solid var(--border);
+}

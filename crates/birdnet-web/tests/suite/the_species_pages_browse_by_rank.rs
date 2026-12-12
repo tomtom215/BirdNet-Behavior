@@ -47,6 +47,7 @@ fn state() -> (tempfile::TempDir, AppState) {
                     order: Some(order.to_owned()),
                     genus: Some(genus.to_owned()),
                     inat_id: None,
+                    birdnet_id: None,
                 },
             )
         }));
@@ -183,6 +184,7 @@ async fn multi_taxon_wildlife_views_class_filter_redirect_and_info_links_work_en
                     order: Some("Piciformes".to_owned()),
                     genus: Some("Dryobates".to_owned()),
                     inat_id: Some("558447".to_owned()),
+                    birdnet_id: None,
                 },
             ),
             (
@@ -192,6 +194,7 @@ async fn multi_taxon_wildlife_views_class_filter_redirect_and_info_links_work_en
                     order: None,
                     genus: Some("Hyla".to_owned()),
                     inat_id: Some("23861".to_owned()),
+                    birdnet_id: None,
                 },
             ),
             (
@@ -201,6 +204,7 @@ async fn multi_taxon_wildlife_views_class_filter_redirect_and_info_links_work_en
                     order: None,
                     genus: None,
                     inat_id: None,
+                    birdnet_id: None,
                 },
             ),
         ]);

@@ -86,11 +86,13 @@ use crate::detection::types::Detection;
 
 /// Noise classes watched unless the operator names their own.
 ///
-/// Only the dog. The other non-bird classes are deliberately not here:
-/// `Noise` and `Environmental` score highly on ordinary quiet recordings, so
-/// watching them by default would suppress most of the night; `Siren` and
-/// `Engine` matter only near a road, and an operator there can say so.
-pub const DEFAULT_NOISE_CLASSES: &[&str] = &["Dog"];
+/// Only the domestic dog — both BirdNET V2.4's `"Dog"` `AudioSet` label and
+/// BirdNET+ V3.0.1's `"Canis familiaris"` binomial. The other non-bird classes
+/// are deliberately not here: `Noise` and `Environmental` score highly on
+/// ordinary quiet recordings, so watching them by default would suppress most
+/// of the night; `Siren` and `Engine` matter only near a road, and an operator
+/// there can say so.
+pub const DEFAULT_NOISE_CLASSES: &[&str] = &["Dog", "Canis familiaris"];
 
 /// Suppresses whole chunks in which a non-bird noise class was heard.
 #[derive(Debug, Clone)]
@@ -545,7 +547,8 @@ mod tests {
     fn the_default_watch_list_is_the_dog_alone() {
         // `Noise` and `Environmental` score highly on ordinary quiet
         // recordings; defaulting to them would suppress most of the night.
-        assert_eq!(DEFAULT_NOISE_CLASSES, ["Dog"]);
+        // Covers both V2.4 ("Dog") and V3.0.1 ("Canis familiaris").
+        assert_eq!(DEFAULT_NOISE_CLASSES, ["Dog", "Canis familiaris"]);
     }
 }
 

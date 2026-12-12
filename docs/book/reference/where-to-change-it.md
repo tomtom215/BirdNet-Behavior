@@ -186,6 +186,8 @@ Every key `birdnet.conf` can carry (`KNOWN_CONFIG_KEYS`). A settings key bridged
 | `HEARTBEAT_URL` | Settings → Alerts → Notifications → Heartbeat URL (`heartbeat_url`) | |
 | `IMAGE_CACHE_DIR` | Settings → General → System & Display → Species Image Cache Directory (`image_cache_dir`) | |
 | `IMAGE_PROVIDER` | Settings → General → Online services → Where species photos come from (`image_provider`) | |
+| `INFERENCE_BATCH_SIZE` | — | Maximum audio windows combined in one ONNX Runtime forward pass (1–4, default 2). Low-level runtime tuning for operators running overlap or multi-model ensembles; raising to 4 increases steady activation memory on a Pi. |
+| `INFERENCE_THREADS` | — | ONNX Runtime intra-op threads per classifier session (default 2, clamped to available CPU cores). Hardware-level thread-pool tuning that interacts with thermal headroom and co-located services; configured in the file. |
 | `INFO_SITE` | Settings → General → System & Display → Species Info Links (`info_site`) | |
 | `LABELS_DIR` | — | A directory of species-name files that replace the built-in names. Needs files placed on the station's disk, which a browser cannot do; 35 languages are built in and chosen under Common-name language. |
 | `LABELS_PATH` | — | Set for you by the installer or by the Bird-identifying model panel. A different labels file than the model's own reports species under other species' names, so it is only ever set together with its model, in the file. |
@@ -236,6 +238,8 @@ Every key `birdnet.conf` can carry (`KNOWN_CONFIG_KEYS`). A settings key bridged
 | `NOISE_CLASSES` | Settings → Capture → Detection filters → Noises to watch for (`noise_classes`) | |
 | `NOISE_REMEMBER_SECS` | Settings → Capture → Detection filters → Keep dropping recordings for this long after a noise (seconds) (`noise_remember_secs`) | |
 | `NOISE_THRESHOLD` | Settings → Capture → Detection filters → Drop recordings with a barking dog above (0 to 1) (`noise_threshold`) | |
+| `NON_AVIAN_POLICY` | — | Controls whether non-avian biological detections (Mammalia, Amphibia, Insecta, Reptilia) are stored in the dedicated `wildlife_detections` table (`separate`, default) or discarded (`drop`). Keeps avian `detections` pure `Aves` by construction. |
+| `NON_AVIAN_TAXA` | — | Optional comma-separated allowlist of non-avian biological classes to store when `NON_AVIAN_POLICY=separate` (default `all`, or e.g. `Amphibia,Insecta`). Taxon-level ingestion filter set alongside `NON_AVIAN_POLICY` in the file. |
 | `NOTIFY_RATE_PER_MINUTE` | Settings → Alerts → Alert limits → At most this many alerts per minute (`notify_rate_per_minute`) | |
 | `NOTIFY_URLS` | Settings → Alerts → Notifications → Where to send alerts (`notify_urls`) | |
 | `OFFSITE_BACKUP` | — | Offsite backups are encrypted with a passphrase and need credentials. The settings table is inside every backup, so a passphrase or secret key saved there would sit inside the archive it protects; they are read from the environment or the config file only, on purpose (src/helpers/offsite.rs). |
