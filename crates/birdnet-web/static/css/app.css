@@ -7286,18 +7286,18 @@ input[type="range"]:disabled { cursor: not-allowed; opacity: .5; }
   cursor: pointer;
   display: flex;
   align-items: center;
-  gap: 0.45rem;
+  gap: var(--space-8);
   min-height: 32px;
-  padding: 4px 12px;
+  padding: var(--space-4) var(--space-12);
   font-size: var(--fs-sm);
   color: var(--fg-2);
-  border-radius: var(--radius-sm);
+  border-radius: var(--r-sm);
 }
 .bnb-burst-toggle::-webkit-details-marker { display: none; }
 .bnb-burst-toggle::before {
   content: "▸";
   font-size: 0.85em;
-  transition: transform 0.12s ease;
+  transition: transform var(--dur-fast) ease;
 }
 .bnb-burst[open] > .bnb-burst-toggle::before {
   transform: rotate(90deg);
@@ -7308,7 +7308,7 @@ input[type="range"]:disabled { cursor: not-allowed; opacity: .5; }
 .bnb-burst-count { font-variant-numeric: tabular-nums; }
 .bnb-burst-items {
   margin-top: var(--space-4);
-  margin-left: 0.75rem;
-  padding-left: 0.75rem;
-  border-left: 2px solid var(--border);
+  margin-left: var(--space-12);
+  padding-left: var(--space-12);
+  border-left: var(--bw-strong) solid var(--border);
 }

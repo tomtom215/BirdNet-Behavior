@@ -1587,16 +1587,6 @@ pub(crate) fn peak_index_in_burst(burst: &[birdnet_db::sqlite::DetectionRow]) ->
     best_idx
 }
 
-/// Return the highest-confidence detection inside a non-empty burst slice
-/// (breaking ties toward the newest row).
-#[cfg(test)]
-#[must_use]
-pub(crate) fn peak_in_burst(
-    burst: &[birdnet_db::sqlite::DetectionRow],
-) -> &birdnet_db::sqlite::DetectionRow {
-    &burst[peak_index_in_burst(burst)]
-}
-
 /// Render a burst of `>= 2` consecutive detections of the same species: the
 /// peak-confidence detection card stays at top level (so its play button,
 /// species link, and actions remain direct, non-nested interactive controls),
@@ -2727,7 +2717,7 @@ mod tests {
         let groups = group_consecutive_bursts(&rows, BURST_GAP_SECS);
         assert_eq!(groups.len(), 3);
         assert_eq!(groups[0].len(), 3);
-        assert!((peak_in_burst(groups[0]).confidence - 0.91).abs() < 1e-9);
+        assert!((groups[0][peak_index_in_burst(groups[0])].confidence - 0.91).abs() < 1e-9);
         assert_eq!(groups[1].len(), 1);
         assert_eq!(groups[2].len(), 1);
     }
