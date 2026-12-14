@@ -52,6 +52,10 @@ main() {
         fi
     fi
 
+    # Before anything is downloaded or written: never install over BirdNET-Pi's
+    # files (OOB-03). Uninstall passes.
+    refuse_birdnet_pi_host
+
     MODE="${SUBCOMMAND}"
     case "${SUBCOMMAND}" in
         install | update | reinstall) do_install ;;

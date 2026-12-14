@@ -29,6 +29,7 @@ CI_TESTS=(
     alsa-device-detect.sh
     alsa-mixer-check.sh
     binary-swap-atomicity.sh
+    birdnet-pi-host.sh
     blank-env-opt-outs.sh
     checksum-refusals.sh
     classifier-default.sh
