@@ -44,7 +44,7 @@ jobs:
     # more states than it did: this job took 42m52s on #265 (2026-10-22) against the 45
     # minutes it had, and 37m on main before that. 90 keeps a cold-cache run under the 75%
     # line scripts/check-ci-config.py holds every job to.
-    timeout-minutes: 90  # observed 37m21s
+    timeout-minutes: 90  # observed 24m46s
     env:
       CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: -C link-arg=-fuse-ld=mold
       QA_CONCURRENCY: "4"

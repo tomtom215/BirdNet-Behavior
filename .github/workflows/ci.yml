@@ -111,7 +111,7 @@ jobs:
     # (73% of 60) and a slower runner then hit the 60-minute cancel while still
     # passing tests (2026-10-22, in the root crate's first test files). 44m is
     # 49% of 90.
-    timeout-minutes: 90  # observed 56m13s
+    timeout-minutes: 90  # observed 12m07s
     env:
       # Whether the extension-gated tests are allowed to skip.
       #
@@ -253,7 +253,7 @@ jobs:
   inference:
     name: Inference against the real model
     runs-on: ubuntu-24.04
-    timeout-minutes: 30  # observed 12m26s
+    timeout-minutes: 30  # observed 2m28s
     env:
       BNB_SKIP_DOCS: "1"
       CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: -C link-arg=-fuse-ld=mold
@@ -423,7 +423,7 @@ jobs:
   doc:
     name: Rustdoc (no broken links)
     runs-on: ubuntu-24.04
-    timeout-minutes: 30  # observed 8m18s
+    timeout-minutes: 30  # observed 1m18s
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Install Rust toolchain
@@ -449,7 +449,7 @@ jobs:
   build:
     name: Build (debug, all features)
     runs-on: ubuntu-24.04
-    timeout-minutes: 30  # observed 10m35s
+    timeout-minutes: 30  # observed 4m34s
     env:
       CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: -C link-arg=-fuse-ld=mold
     steps:
@@ -514,7 +514,7 @@ jobs:
   msrv:
     name: MSRV (Rust 1.99)
     runs-on: ubuntu-24.04
-    timeout-minutes: 30  # observed 8m33s
+    timeout-minutes: 30  # observed 1m30s
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
@@ -608,7 +608,7 @@ jobs:
   cross-aarch64:
     name: Cross-check (aarch64 / Raspberry Pi)
     runs-on: ubuntu-24.04
-    timeout-minutes: 40  # observed 10m28s
+    timeout-minutes: 40  # observed 2m20s
     # Catch Pi-breaking changes (target-specific cfg, libduckdb cross-compile,
     # pointer-width assumptions) at PR time instead of only at release tagging,
     # which is the sole place aarch64 was built before. `check` keeps it cheap
@@ -646,7 +646,7 @@ jobs:
   test-aarch64:
     name: Tests (aarch64, native)
     runs-on: ubuntu-24.04-arm
-    timeout-minutes: 60  # observed 6m35s
+    timeout-minutes: 60  # observed 1m39s
     env:
       CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUSTFLAGS: -C link-arg=-fuse-ld=mold
     # The first `cargo test` this repository has ever run on the architecture
