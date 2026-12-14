@@ -9,6 +9,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Security
 
+- **HLS control and alert-rule import deserialization limits (`#322`).** Enforced explicit 4 KiB body and
+  payload limits on HLS start/stop/heartbeat control endpoints (`routes/hls.rs`) and a 512 KiB JSON byte limit
+  plus 500-rule cap on admin alert-rule imports (`routes/admin/rules.rs`), and removed cleartext error
+  interpolation from the MQTT client-certificate test assertion (CodeQL #188–#191).
+- **HTTPS-only and TLS 1.2+ enforced for DuckDB extension fetches.** `tools/ci/fetch-duckdb-extension.sh`
+  passes `--proto =https --proto-redir =https --tlsv1.2` to `curl` whenever `DUCKDB_EXTENSION_MIRROR` uses
+  HTTPS, blocking downgrade redirects while keeping `file://` mirrors working for hermetic tests.
+- **Advisory updates (`lettre` 0.11.26, `serde_json` 1.0.157).** Cleared RUSTSEC-2026-0665..0669 (`lettre`) and
+  RUSTSEC-2026-0649 (`serde_json`).
 - **`lettre` 0.11.24, for six advisories published 2026-11-17**: RUSTSEC-2026-0560 (STARTTLS response
   injection lets a man-in-the-middle forge SMTP replies), RUSTSEC-2026-0561 (missing dot-stuffing after a bare
   LF or CR allows SMTP command injection), RUSTSEC-2026-0562 and RUSTSEC-2026-0564 (panics on an `EHLO` reply of
@@ -26,6 +35,45 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **BirdNET+ V3.0.1 Global 12K + Geomodel V4.0 Global 17K as the default classifier and occurrence filter
+  (`#318`).** Fresh installs and default catalogues now run BirdNET+ V3.0.1 Global 12K FP16 (~174 MB, 11 725
+  classes, 3.0 s @ 32 kHz windows) paired with BirdNET+ Geomodel V4.0 Global 17K FP16 (~19 MB, deterministic
+  `birdnet_id` join over 11 655 classes). Low-RAM `birdnet-v3-pruned` (~72 MB, ~324 MiB peak RSS) and
+  `birdnet-v3-geomodel-int8` (~9.9 MB) entries are available in the catalogue for 1 GB boards. Model-family-aware
+  defaults apply when unset (`CONFIDENCE=0.50`, `SENSITIVITY=1.0`, `SF_THRESH=0.10` on V3.0.1; V2.4 keeps
+  `0.70 / 1.25 / 0.03`), with upstream BirdNET sensitivity parity on probability outputs.
+- **Non-avian wildlife separation and multi-taxon view (`#318`, `#323`).** Non-avian wildlife detections
+  (mammals, amphibians, insects) are stored in a dedicated SQLite `wildlife_detections` table (migration 71,
+  carrying Darwin Core `taxon_group`/`taxon_order`, `birdnet_id`, and `inat_id`) mirrored to DuckDB, with an
+  idempotent startup backfill so `detections`, avian counters, and avian analytics remain pure `Aves`. Controlled
+  by `NON_AVIAN_POLICY=separate|drop` and `NON_AVIAN_TAXA`, surfaced at `GET /api/v2/wildlife`,
+  `birdnet_wildlife_detections_total`, and `/species?view=wildlife` (`/wildlife` redirect) with class filter
+  chips and CC-licensed iNaturalist taxon photo fallback (`IMAGE_PROVIDER=inaturalist`).
+- **Zero-download multilingual V3.0.1 species names (`#318`).** Reads all 36 `common_name_<lang>` columns
+  directly from the V3.0.1 labels CSV with regional fallback (`es_*`, `pt_*`, `zh_CN` while guarding `zh_TW`)
+  and preserves canonical `Sci_Name` continuity across language switches.
+- **Controlled classifier-switch CLI (`--switch-classifier <ID>`) (`#318`).** SHA-256-verifies installed
+  catalogue models and paired occurrence filters on disk, backs up `birdnet.conf` (`.pre-switch-<id>.bak`), and
+  atomically updates `MODEL_PATH`, `LABELS_PATH`, and `METADATA_*` while keeping existing thresholds and
+  `analysis_runs` provenance boundaries intact.
+- **Opt-in f16 embeddings, DuckDB SIMD similarity search, and bioacoustic discovery (`#318`).** Setting
+  `BIRDNET_CAPTURE_EMBEDDINGS=true` captures 1,280-dim embeddings in the same ONNX forward pass with zero extra
+  inference pass, stored as IEEE-754 f16 (migration 69) and synced to DuckDB `FLOAT[1280]` for SIMD
+  `array_cosine_similarity` search. Exposed at `GET /api/v2/embeddings/{similar,clusters,probes}`, on Detection
+  Detail (*Acoustically similar clips*, calibrated within-species percentiles), and on Species Detail (pure-Rust
+  UPGMA *Acoustic clusters*), accompanied by an empirically gated individual re-ID benchmark
+  (`docs/book/reference/individual-reid-benchmark.md`).
+- **Ecological diversity and Trends P10–P90 usual-range band (`#318`).** Patterns → Trends gains Hill effective
+  species (`^1D = exp(H')`), mean Shannon `H'`, Pielou's evenness `J'`, and a non-parametric P10–P90 usual-range
+  band with `Above P90` markers gated strictly on listened days.
+- **ORT thread/batch configuration, per-classifier scale isolation, and burst UX (`#318`, `#323`).** Exposes
+  `INFERENCE_THREADS` (default 2, clamped to available cores) and `INFERENCE_BATCH_SIZE` (default 2, clamped to
+  `1..=4`) for batched ONNX inference, isolates manual and dynamic per-species thresholds by `model_id`
+  (migration 68) with route-scoped resampling, and collapses consecutive same-species detections within 60 s into
+  accessible `<details>` burst groups on `/pages/today-list` and `/pages/detections`.
+- **Raspberry Pi 4B USB onboarding improvements (`#318`).** USB-first ALSA device ordering (preserving
+  reboot-stable `plughw:CARD=<id>,DEV=<n>`), automatic unmuting of muted or 0% USB capture controls to a 70% cap
+  with `alsactl store`, HTTPS-only approximate IP location prefill, and unexpanded rootfs/tmpfs checks.
 - **The station repairs its own model files (MDL-10).** A model file the configuration names that is missing or
   damaged is fetched again in the background, with the catalogue's retries and then once an hour
   (`BIRDNET_MODEL_REPAIR_INTERVAL`, seconds), and the station restarts once to load a file it started without.
@@ -216,6 +264,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **Calibrated V3.0.1 privacy defaults and model-aware confidence floors (`#318`, `#323`).** BirdNET+ V3.0.1
+  stations default to `PRIVACY_THRESHOLD=0.04` with `PRIVACY_RANK=0` (calibrated on live Pi recordings with FP16
+  zero-tie guarding; V2.4 keeps `0.0` / `10`), `NoiseFilter` defaults include `Canis familiaris` alongside `Dog`,
+  and UI confidence floors follow the station's active model family (`50%` on V3.0.1, `70%` on V2.4).
+- **Full backups include the active `birdnet.conf` and restores place it safely (N26-01).**
+  `GET /admin/system/backup/full` now stages the configuration file passed to `--config` (falling back to a
+  `birdnet.conf` beside `birds.db`) inside a `0700` staging directory with mode `0600`. Restoring puts
+  `birdnet.conf` back atomically at `config_path` (creating staging copies at mode `0600`, keeping
+  `<config>.before-restore` at mode `0600`, and preserving active config permissions) when writable, tightens
+  restored `birdnet.conf` to mode `0600` when `config_path` is unset, or saves it beside `birds.db` (mode
+  `0600`) with `sudo birdnet-behavior --apply-config` guidance when `config_path` is root-owned or read-only
+  (such as `/etc/birdnet/birdnet.conf` under systemd).
+- **DuckDB v2.0.1, lockfile, and CI Actions refresh (`#322`, `#316`, pre-release).** Upgraded `duckdb` /
+  `libduckdb-sys` to `1.20001.0` (DuckDB v2.0.1), updated 12 locked crates (`aws-lc-rs 1.20.0`, `rustls 0.23.49`,
+  `tokio 1.54.2`, `tracing 0.1.45`, `tar 0.4.47`, dropping unused `fs_extra 1.3.0`) with
+  `THIRD_PARTY_LICENSES.txt` verified up to date, and refreshed GitHub Actions pins (`taiki-e/install-action`
+  2.90.19, `github/codeql-action` 4.39.6, `marocchino/sticky-pull-request-comment` 4.0.0).
 - **DuckDB's `icu` extension is no longer embedded, loaded, or required.** Time-series look-back queries
   previously emitted `CURRENT_DATE` and `CURRENT_TIMESTAMP` in SQL, which was the only reason builds embedded
   a ~17–20 MB C++ ABI-locked `icu` extension per platform. Those queries now anchor on station-local
@@ -373,6 +438,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **SQLite WAL POSIX lock preservation, single-tx WAL checkpointing, and live `/admin/doctor` OOM fix (`#318`,
+  `#321`).** Replaced `File::open` in `has_sqlite_header` with `stat(2)` so scheduled integrity checks and
+  `--doctor` never cancel SQLite's process-wide POSIX `fcntl` advisory locks (SQLite §2.2.1), preventing external
+  readers from unlinking `-wal`/`-shm` out from under the running daemon. Consolidated WAL checkpointing into a
+  single transaction, shared and released geomodel sessions cleanly, and reused the running detector's loaded
+  ONNX metadata in `/admin/doctor` and support bundles (reducing Pi 4B peak RSS from 1,134 MiB to 664 MiB).
+- **Observability, routing clarity, occurrence UX, effort accounting, and acoustic hygiene (`#318`, `#320`,
+  `#321`, pre-release).** `birdnet_analysis_queue_depth` and shedding now count only settled segments;
+  `birdnet_capture_restarts_total` starts at 0 on clean boot; `/api/v2/health` adds an explicit
+  `ClassifierRouting` enum; `/species/occurrence` adds visible range counts, `?all=1`, and `?view=near`;
+  `recording_effort_hourly` splits elapsed time across local hour boundaries and flushes on graceful shutdown;
+  upgraded rain/flatness detection to STFT and tightened clip/bit-depth hygiene; `acoustic_health` skips active
+  mid-write WAVs (both `SegmentWriter` and `ffmpeg` `0`/`0xFFFFFFFF` placeholder headers) and intentional
+  `decode_file_capped` truncation logs at `debug`.
+- **Installer refuses to overwrite BirdNET-Pi's config or run alongside active BirdNET-Pi (OOB-03).**
+  `install.sh` now checks before any download or filesystem change whether `/etc/birdnet/birdnet.conf` is a
+  symlink or `birdnet_recording.service` / `birdnet_analysis.service` is enabled at boot, stopping with clear
+  migration steps while leaving BirdNET-Pi's files untouched (`uninstall` is never refused).
+- **Stray merge conflict markers in `Dockerfile`** left from rebasing the DuckDB extension mirror-fetch branch
+  onto ICU-free `main`.
 - **A build no longer depends on which DuckDB extension the registry serves today.** The community registry
   keeps only the newest `behavioral` build per DuckDB version, so when v0.12.0 replaced the pinned v0.11.0 on
   2026-12-14, `main` stopped building. CI, the release, the upgrade test and the `Dockerfile` now fetch the
@@ -407,9 +492,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **The doctor's overlap and repeat-confirmation checks use the installed classifier's window (N24-06)**: 5 s
   for Perch, 4.5 s for the V3.0 preview. They assumed 3 s.
 - **`--confirmation-level` help and the manual (ACC-10)** no longer say every level needs overlap.
-- **A station started with `--watch-dir` equal to the recordings directory is told what that does (N25-11).**
-  Every clip is deleted once older than `STREAM_RETENTION_SECS`, locked or not. It is logged as an error at
-  start. The behaviour is unchanged; neither installer sets the directories equal.
+- **A station started with `--watch-dir` equal to the recordings directory protects locked and reviewed clips
+  and warns about unlocked ones (N25-11).** The stream manager's protected set now includes the database's
+  locked clips (and reviewed clips unless `--retain-reviewed-audio false` is set) when `--watch-dir` resolves to
+  the recordings directory, and returns `None` on database read failure so nothing is deleted that cycle.
+  Unlocked, unreviewed clips are still drained after `STREAM_RETENTION_SECS`, logged as an error at start;
+  neither installer sets the directories equal.
 - **A PulseAudio source at "-inf dB" is graded silent (N24-05)**, as ALSA's minus infinity was.
 - **Resizing the window no longer replays chart entrances (UIR-33).**
 - **Numbers and labels that ran into each other or off their chart.** History's day cells read "2818 sp" for

@@ -307,43 +307,43 @@ What "a manual per release" does and does not promise today:
   and at the root with the next release; correcting `/vX.Y.Z/` itself means a new
   patch release.
 
-## The shared model release (`models-v3.0-preview3`)
+## The shared model release (`models-v3.0.1`)
 
-The ~541 MB BirdNET+ V3.0 model + labels are **not** attached to each app
-release. They live in one stable, arch-independent GitHub release —
-`models-v3.0-preview3` — that every station's binary fetches from first
+The BirdNET+ V3.0.1 Global 12K models (FP16 ~174 MB, pruned FP16 ~72 MB, labels
+CSV ~8 MB) and BirdNET+ Geomodel V4.0 Global 17K occurrence filters (FP16
+~19 MB, INT8 ~9.9 MB, labels ~852 KB) are **not** attached to each app release.
+They are mirrored into one stable, arch-independent GitHub release —
+`models-v3.0.1` — that stations fetch from first once mirrored
 (`birdnet-behavior --install-model birdnet-v3`, which `install.sh`, the macOS
 installer and the Docker entrypoint all run), falling back to Zenodo record
-18247420 (the upstream source) when that asset is absent or unreachable. The
-model is identical across app versions, so it is uploaded **once**, not
-re-pushed per patch (which also keeps each app release lean and provenance
-focused on the binaries).
+24362980 and [`birdnet-team/geomodel`](https://github.com/birdnet-team/geomodel)
+v4.0 when a mirror asset is absent or unreachable. The models are identical
+across app versions, so they are uploaded **once**, not re-pushed per patch
+(which also keeps each app release lean and provenance focused on the binaries).
+(The earlier `models-v3.0-preview3` release stays published for stations still
+pinned to V3.0 preview 3.)
 
-The same release also carries the **BirdNET geomodel** (~14 MB) and its label
-file — the species occurrence filter, mirrored from
-[`birdnet-team/geomodel`](https://github.com/birdnet-team/geomodel) v3.0.2
-(`--install-model birdnet-v3-geomodel`; it falls back to that upstream release).
-It pairs with this classifier, so it rides in the same release rather than
-making a station reach a second host. Both releases' assets were read on
-2026-11-25 and match the catalogue's sha256 and sizes.
+Publish or refresh `models-v3.0.1` with the **`publish-model.yml`** workflow
+(Actions → *Publish model release* → *Run workflow*, `classifier: birdnet-v3`).
+Its `birdnet-v3` job reads every URL, asset name, and SHA-256 directly from
+`crates/birdnet-integrations/src/model_catalog.rs` through
+`installer/catalogue-field.sh`, downloads all six model/label assets plus the
+upstream Apache-2.0 license and acceptable-use notices from Zenodo (`24362980`)
+and `birdnet-team/geomodel` (`v4.0`), verifies every SHA-256 against the
+catalogue, writes `SHA256SUMS`, attaches a SLSA build-provenance attestation,
+and creates or updates the release idempotently (marked non-latest so it never
+shadows the app release's *Latest* badge).
 
-Publish or refresh it with the **`publish-model.yml`** workflow (Actions →
-*Publish model release* → *Run workflow*). It mirrors the classifier from
-Zenodo and the geomodel from its upstream release, writes a `SHA256SUMS`,
-attaches a SLSA build-provenance attestation over all four files, and
-creates/updates the release idempotently (marked non-latest so it never shadows
-the app release's *Latest* badge).
+When onboarding a new model release tag (such as `models-v3.0.1`):
 
-> **The workflow's `birdnet-v3` job reads its pins from
-> `installer/lib/10-config.sh`, and they are no longer there.** Since every
-> model is installed by the binary (MDL-09), the installer holds no digest, URL
-> or release tag of any model; the one place they live is
-> `crates/birdnet-integrations/src/model_catalog.rs`. The `birdnet-v24` job
-> already reads the catalogue through `installer/catalogue-field.sh`; the
-> `birdnet-v3` job must be changed the same way (the sha256 and size of
-> `birdnet-v3` and `birdnet-v3-geomodel`, model and labels, and the asset names
-> from their `mirror_urls` / `labels_mirror_urls`) before it is next run. Until
-> then it stops at its first step with "Could not parse".
+1. Keep `mirror_urls: &[]` / `labels_mirror_urls: &[]` in `model_catalog.rs`
+   until the GitHub release exists (so installs never waste retries on 404s).
+2. Dispatch `publish-model.yml` (`classifier: birdnet-v3`, blank `tag` defaults
+   to `models-v3.0.1`) and verify the uploaded assets match the catalogue
+   digests and sizes.
+3. Populate `mirror_urls` and `labels_mirror_urls` for `birdnet-v3`,
+   `birdnet-v3-pruned`, `birdnet-v3-geomodel`, and `birdnet-v3-geomodel-int8`
+   in `model_catalog.rs` so stations try the GitHub mirror before Zenodo.
 
 Run it again only when a model file or its pinned checksums change: change the
 entry in the catalogue first (digest, size, URLs, and the test that pins them),
