@@ -86,9 +86,8 @@ impl WindowSpec for TumblingSpec {
 
         let mut where_clauses = Vec::new();
         if let Some(days) = self.trailing_days {
-            where_clauses.push(format!(
-                "detection_date >= CURRENT_DATE - INTERVAL {days} DAYS"
-            ));
+            let today = crate::queries::today_sql();
+            where_clauses.push(format!("detection_date >= {today} - INTERVAL {days} DAYS"));
         }
         // Quoted, as the fields' docs promise ISO-8601 dates. They were
         // spliced in raw, so `2026-01-01` reached DuckDB as the integer

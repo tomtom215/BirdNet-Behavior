@@ -216,6 +216,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **DuckDB's `icu` extension is no longer embedded, loaded, or required.** Time-series look-back queries
+  previously emitted `CURRENT_DATE` and `CURRENT_TIMESTAMP` in SQL, which was the only reason builds embedded
+  a ~17–20 MB C++ ABI-locked `icu` extension per platform. Those queries now anchor on station-local
+  `DATE 'YYYY-MM-DD'` / `TIMESTAMP 'YYYY-MM-DD HH:MM:SS'` literals from `birdnet-db::clock` (agreeing with
+  SQLite's `date('now','localtime')`), and `AnalyticsDb::open` disables DuckDB's implicit autoload/autoinstall
+  so no query can silently pull extensions or write to `$HOME/.duckdb`. Shrinks release binaries and container
+  images by ~18 MB uncompressed, removes `icu` / `jemalloc` license tracking from `THIRD_PARTY_LICENSES.txt`,
+  and leaves `behavioral` (`C_STRUCT v1.2.0` stable C API) as the sole embedded DuckDB extension.
 - **The bundled `behavioral` extension moves to v0.12.0, and a station now runs the build it was shipped.**
   The registry replaced v0.11.0 under the `v2.0.1` path on 2026-12-14, so every build that embeds refused the
   download until `extension_pins.rs` named the new one. The loader also tried the copy cached in

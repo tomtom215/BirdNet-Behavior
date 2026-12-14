@@ -102,10 +102,20 @@
 //!   pinned v0.11.0 and on v0.12.0, on both synthetic detections (20,000 to
 //!   500,000 rows, x86_64) and a live Raspberry Pi station's 4,448-row
 //!   `analytics.duckdb` (`aarch64`).
+//!
+//! # Removed `icu` extension pins (2026-12-14)
+//!
+//! DuckDB's `icu` extension (~17–20 MB uncompressed, C++ ABI-locked to every
+//! DuckDB patch release) was only loaded so `birdnet-timeseries` could write
+//! `CURRENT_DATE` / `CURRENT_TIMESTAMP` in SQL. Those queries now anchor on
+//! station-local `DATE` / `TIMESTAMP` literals from `birdnet-db::clock`
+//! (matching SQLite's `localtime`), and `AnalyticsDb::open` disables DuckDB's
+//! implicit `autoload_known_extensions` and `autoinstall_known_extensions`.
+//! Only `behavioral` (stable `C_STRUCT v1.2.0` ABI) remains pinned and embedded.
 
 /// One extension build the workspace may embed.
 pub struct Pin {
-    /// DuckDB's name for it: `behavioral` or `icu`.
+    /// DuckDB's name for it: `behavioral`.
     pub name: &'static str,
     /// The extension's own version from its footer, e.g. `v0.10.1`.
     pub extension_version: &'static str,
@@ -135,27 +145,6 @@ pub const PINS: &[Pin] = &[
         version_target: "v1.2.0",
         platform: "linux_arm64",
         sha256: "a8ae2f5a66da64fe7ec15f0355e3c4f75ad839d1a44d7bbb3e9958965359c87d",
-    },
-    Pin {
-        name: "icu",
-        extension_version: "v2.0.1",
-        version_target: "v2.0.1",
-        platform: "linux_amd64",
-        sha256: "8cbc52e96677837aa91d014e4a5dd8de216ca374a3ac41c88c044b800ee6adf3",
-    },
-    Pin {
-        name: "icu",
-        extension_version: "v2.0.1",
-        version_target: "v2.0.1",
-        platform: "linux_arm64",
-        sha256: "e5081f9d02e47ada7057ba6a27aeee761cbf63ded979cd4928edd9965655125d",
-    },
-    Pin {
-        name: "icu",
-        extension_version: "v2.0.1",
-        version_target: "v2.0.1",
-        platform: "osx_arm64",
-        sha256: "8a9db06064675612c1a40ee31921ea2051c8ebbfd3fc6b4b686e01ac7121e6c5",
     },
 ];
 

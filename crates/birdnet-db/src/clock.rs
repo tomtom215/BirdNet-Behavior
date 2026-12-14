@@ -113,6 +113,62 @@ fn query_local_utc_offset_secs() -> Option<i64> {
     .ok()
 }
 
+/// Civil `(year, month, day)` from days since 1970-01-01 (Howard Hinnant's
+/// `civil_from_days`). Clamps negative days to 1970-01-01.
+///
+/// Kept local so `birdnet-db` stays free of `birdnet-core` (ONNX Runtime and
+/// audio dependencies); verified against SQLite's `date('now','localtime')` in
+/// tests below.
+#[allow(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "days > 0 implies doe in 0..146_097 and year >= 1970, both fit in u32"
+)]
+const fn civil_from_days(days: i64) -> (u32, u32, u32) {
+    if days <= 0 {
+        return (1970, 1, 1);
+    }
+    let z = days + 719_468;
+    let era = z / 146_097;
+    let doe = (z - era * 146_097) as u32;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = (y + if m <= 2 { 1 } else { 0 }) as u32;
+    (year, m, d)
+}
+
+/// Station-local calendar date as `YYYY-MM-DD`.
+///
+/// Uses [`local_utc_offset_secs`] so every caller — including `DuckDB`
+/// time-series look-backs — agrees with SQLite's `date('now','localtime')`
+/// without loading `DuckDB`'s `icu` extension.
+#[must_use]
+pub fn local_today() -> String {
+    let secs = (unix_secs() + local_utc_offset_secs()).max(0);
+    let (y, m, d) = civil_from_days(secs / 86_400);
+    format!("{y:04}-{m:02}-{d:02}")
+}
+
+/// Station-local wall-clock timestamp as `YYYY-MM-DD HH:MM:SS`.
+///
+/// Uses [`local_utc_offset_secs`] so `DuckDB` window queries agree with
+/// station wall-clock `detection_timestamp` without loading `DuckDB`'s `icu`
+/// extension.
+#[must_use]
+pub fn local_now_timestamp() -> String {
+    let secs = (unix_secs() + local_utc_offset_secs()).max(0);
+    let (y, m, d) = civil_from_days(secs / 86_400);
+    let tod = secs % 86_400;
+    let hh = tod / 3_600;
+    let mm = (tod % 3_600) / 60;
+    let ss = tod % 60;
+    format!("{y:04}-{m:02}-{d:02} {hh:02}:{mm:02}:{ss:02}")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -143,5 +199,21 @@ mod tests {
     fn query_matches_the_cached_value() {
         let direct = query_local_utc_offset_secs().expect("SQLite answers");
         assert_eq!(direct, local_utc_offset_secs());
+    }
+
+    #[test]
+    fn local_today_and_now_agree_with_sqlite_localtime() {
+        let conn = rusqlite::Connection::open_in_memory().expect("open");
+        let sqlite_today: String = conn
+            .query_row("SELECT date('now','localtime')", [], |r| r.get(0))
+            .expect("sqlite today");
+        let today = local_today();
+        let now = local_now_timestamp();
+        assert_eq!(today, sqlite_today);
+        assert_eq!(now.len(), 19, "YYYY-MM-DD HH:MM:SS: {now}");
+        assert!(
+            now.starts_with(&today),
+            "now {now} must start with today {today}"
+        );
     }
 }

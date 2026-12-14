@@ -21,7 +21,7 @@ Linked into the binary
 * ONNX Runtime 1.31.0, MIT, Copyright (c) Microsoft Corporation, linked
   statically through the `ort` crate. Its own third-party notices are in
   THIRD_PARTY_LICENSES.txt.
-* DuckDB 2.0.0, MIT, Copyright Stichting DuckDB Foundation, linked statically
+* DuckDB 2.0.1, MIT, Copyright Stichting DuckDB Foundation, linked statically
   through `libduckdb-sys`, with the libraries it bundles (their licences are
   in THIRD_PARTY_LICENSES.txt).
 
@@ -40,8 +40,6 @@ Compiled into the binary as data
 Embedded in builds that have analytics
 --------------------------------------
 
-* The DuckDB `icu` extension, built by the DuckDB project from ICU (the ICU
-  licence, text in THIRD_PARTY_LICENSES.txt), pinned by sha256.
 * The DuckDB `behavioral` extension, from
   https://github.com/tomtom215/duckdb-behavioral (MIT, the same author as this
   project), pinned by sha256.

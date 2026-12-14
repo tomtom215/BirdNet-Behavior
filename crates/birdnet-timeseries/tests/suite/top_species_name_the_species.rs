@@ -13,21 +13,22 @@ use birdnet_timeseries::executor::TimeSeriesDb;
 fn top_species_name_the_species() {
     let dir = tempfile::tempdir().expect("tempdir");
     let db = AnalyticsDb::open(&dir.path().join("a.duckdb")).expect("open");
+    let today = birdnet_timeseries::queries::today_sql();
     db.conn()
-        .execute_batch(
+        .execute_batch(&format!(
             "INSERT INTO detections (Date, Time, Sci_Name, Com_Name, Confidence, detected_at_utc)
-             SELECT strftime(CURRENT_DATE - INTERVAL 1 DAY, '%Y-%m-%d'), t, 'Parus major',
+             SELECT strftime({today} - INTERVAL 1 DAY, '%Y-%m-%d'), t, 'Parus major',
                     'Great Tit', 0.9, 0
                FROM (VALUES ('06:00:00'), ('06:01:00'), ('06:02:00')) v(t);
              INSERT INTO detections (Date, Time, Sci_Name, Com_Name, Confidence, detected_at_utc)
-             SELECT strftime(CURRENT_DATE - INTERVAL 2 DAY, '%Y-%m-%d'), '07:00:00',
-                    'Erithacus rubecula', 'Robin', 0.8, 0;",
-        )
+             SELECT strftime({today} - INTERVAL 2 DAY, '%Y-%m-%d'), '07:00:00',
+                    'Erithacus rubecula', 'Robin', 0.8, 0;"
+        ))
         .expect("seed");
     let expected_first: String = db
         .conn()
         .query_row(
-            "SELECT strftime(CURRENT_DATE - INTERVAL 2 DAY, '%Y-%m-%d')",
+            &format!("SELECT strftime({today} - INTERVAL 2 DAY, '%Y-%m-%d')"),
             [],
             |r| r.get(0),
         )

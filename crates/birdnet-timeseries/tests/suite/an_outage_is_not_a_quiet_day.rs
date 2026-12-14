@@ -22,11 +22,14 @@ use tempfile::TempDir;
 
 const FULL_DAY: f64 = 86_400.0;
 
-/// Days since the epoch of `CURRENT_DATE`, as the engine under test sees it.
+/// Days since the epoch of today, as `birdnet-timeseries` sees it.
 fn today_days(db: &AnalyticsDb) -> i64 {
+    let today = birdnet_timeseries::queries::today_sql();
     let t: String = db
         .conn()
-        .query_row("SELECT CAST(CURRENT_DATE AS VARCHAR)", [], |r| r.get(0))
+        .query_row(&format!("SELECT CAST({today} AS VARCHAR)"), [], |r| {
+            r.get(0)
+        })
         .expect("current date");
     let p: Vec<u32> = t.split('-').map(|x| x.parse().unwrap()).collect();
     birdnet_core::civil::days_from_civil(p[0], p[1], p[2])
@@ -184,7 +187,10 @@ fn a_week_without_effort_has_no_average_and_no_low_anomaly() {
     let trend = ts(&db)
         .moving_average(&TrendParams {
             window_days: 7,
-            from_date: Some("CURRENT_DATE - INTERVAL 40 DAYS".into()),
+            from_date: Some(format!(
+                "{} - INTERVAL 40 DAYS",
+                birdnet_timeseries::queries::today_sql()
+            )),
             to_date: None,
             species: None,
         })
@@ -243,7 +249,10 @@ fn without_a_ledger_every_day_is_judged_as_before() {
         let trend = ts(&db)
             .moving_average(&TrendParams {
                 window_days: 7,
-                from_date: Some("CURRENT_DATE - INTERVAL 40 DAYS".into()),
+                from_date: Some(format!(
+                    "{} - INTERVAL 40 DAYS",
+                    birdnet_timeseries::queries::today_sql()
+                )),
                 to_date: None,
                 species: None,
             })
@@ -347,7 +356,10 @@ fn trend_rows_carry_effort() {
     let trend = ts(&db)
         .moving_average(&TrendParams {
             window_days: 7,
-            from_date: Some("CURRENT_DATE - INTERVAL 40 DAYS".into()),
+            from_date: Some(format!(
+                "{} - INTERVAL 40 DAYS",
+                birdnet_timeseries::queries::today_sql()
+            )),
             to_date: None,
             species: None,
         })

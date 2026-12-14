@@ -19,11 +19,14 @@ use birdnet_timeseries::types::params::{
 };
 use tempfile::TempDir;
 
-/// Days since the epoch of `CURRENT_DATE`, as the engine under test sees it.
+/// Days since the epoch of today, as `birdnet-timeseries` sees it.
 fn today_days(db: &AnalyticsDb) -> i64 {
+    let today = birdnet_timeseries::queries::today_sql();
     let t: String = db
         .conn()
-        .query_row("SELECT CAST(CURRENT_DATE AS VARCHAR)", [], |r| r.get(0))
+        .query_row(&format!("SELECT CAST({today} AS VARCHAR)"), [], |r| {
+            r.get(0)
+        })
         .expect("current date");
     let p: Vec<u32> = t.split('-').map(|x| x.parse().unwrap()).collect();
     birdnet_core::civil::days_from_civil(p[0], p[1], p[2])
@@ -108,7 +111,10 @@ fn a_silent_day_is_a_zero_in_the_moving_average() {
     let trend = ts(&db)
         .moving_average(&TrendParams {
             window_days: 7,
-            from_date: Some("CURRENT_DATE - INTERVAL 30 DAYS".into()),
+            from_date: Some(format!(
+                "{} - INTERVAL 30 DAYS",
+                birdnet_timeseries::queries::today_sql()
+            )),
             to_date: None,
             species: None,
         })
@@ -143,7 +149,10 @@ fn an_incomplete_window_has_no_average() {
     let trend = ts(&db)
         .moving_average(&TrendParams {
             window_days: 7,
-            from_date: Some("CURRENT_DATE - INTERVAL 30 DAYS".into()),
+            from_date: Some(format!(
+                "{} - INTERVAL 30 DAYS",
+                birdnet_timeseries::queries::today_sql()
+            )),
             to_date: None,
             species: None,
         })
@@ -490,11 +499,14 @@ fn four_weeks_is_four_buckets_starting_on_a_week_boundary() {
 #[test]
 fn year_over_year_compares_like_with_like() {
     let (db, _dir) = open();
+    let today = birdnet_timeseries::queries::today_sql();
     // The Monday three weeks before this one.
     let silent_monday: String = db
         .conn()
         .query_row(
-            "SELECT CAST((date_trunc('week', CURRENT_DATE) - INTERVAL 3 WEEKS)::DATE AS VARCHAR)",
+            &format!(
+                "SELECT CAST((date_trunc('week', {today}) - INTERVAL 3 WEEKS)::DATE AS VARCHAR)"
+            ),
             [],
             |r| r.get(0),
         )
@@ -504,8 +516,8 @@ fn year_over_year_compares_like_with_like() {
             "INSERT INTO detections (Date, Time, Sci_Name, Com_Name, Confidence, detected_at_utc)
              SELECT strftime(d, '%Y-%m-%d'), '06:00:00', 'Turdus merula', 'Eurasian Blackbird',
                     0.9, epoch(d + INTERVAL 6 HOUR)
-               FROM range(CAST(CURRENT_DATE - INTERVAL 800 DAY AS TIMESTAMP),
-                          CAST(CURRENT_DATE + INTERVAL 1 DAY AS TIMESTAMP),
+               FROM range(CAST({today} - INTERVAL 800 DAY AS TIMESTAMP),
+                          CAST({today} + INTERVAL 1 DAY AS TIMESTAMP),
                           INTERVAL 1 DAY) t(d)
               WHERE d NOT BETWEEN TIMESTAMP '{silent_monday}'
                               AND TIMESTAMP '{silent_monday}' + INTERVAL 6 DAY"

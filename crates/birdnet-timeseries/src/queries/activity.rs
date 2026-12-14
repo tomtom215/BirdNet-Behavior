@@ -113,6 +113,7 @@ impl QueryPlan for WeeklyActivity {
         // way through a week, so the oldest bar was a stub of one to six days
         // drawn at the same scale as the whole weeks beside it.
         let back = self.lookback_weeks.saturating_sub(1);
+        let today = super::today_sql();
         format!(
             "SELECT
     strftime(date_trunc('week', detection_date), '%Y-%m-%d') AS window_start,
@@ -121,7 +122,7 @@ impl QueryPlan for WeeklyActivity {
     COUNT(DISTINCT Com_Name)                              AS species_count,
     AVG(Confidence)                                       AS avg_confidence
 FROM detections_ts
-WHERE detection_date >= date_trunc('week', CURRENT_DATE) - INTERVAL {back} WEEKS
+WHERE detection_date >= date_trunc('week', {today}) - INTERVAL {back} WEEKS
 GROUP BY date_trunc('week', detection_date)
 ORDER BY window_start"
         )
@@ -195,7 +196,9 @@ mod tests {
         let q = HourlyActivity::default();
         let sql = q.sql();
         assert!(sql.contains("time_bucket"));
-        assert!(sql.contains("detection_date > CURRENT_DATE - INTERVAL 7 DAYS"));
+        assert!(sql.contains("detection_date > DATE '"));
+        assert!(sql.contains("INTERVAL 7 DAYS"));
+        assert!(!sql.contains("CURRENT_DATE"));
     }
 
     #[test]

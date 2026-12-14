@@ -35,9 +35,12 @@ const fn outage_seconds(back: i64) -> f64 {
 const SILENT: i64 = 5;
 
 fn today_days(db: &AnalyticsDb) -> i64 {
+    let today = birdnet_timeseries::queries::today_sql();
     let t: String = db
         .conn()
-        .query_row("SELECT CAST(CURRENT_DATE AS VARCHAR)", [], |r| r.get(0))
+        .query_row(&format!("SELECT CAST({today} AS VARCHAR)"), [], |r| {
+            r.get(0)
+        })
         .expect("current date");
     let p: Vec<u32> = t.split('-').map(|x| x.parse().unwrap()).collect();
     birdnet_core::civil::days_from_civil(p[0], p[1], p[2])

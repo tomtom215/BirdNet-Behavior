@@ -71,8 +71,6 @@ rusqlite = { version = "0.41", features = ["bundled", "backup", "limits"] }
 # version both extension registries publish builds under, because every embed
 # and every runtime INSTALL fetches from `<registry>/v<duckdb>/<platform>/`:
 #
-# - `icu` is a C++ extension and loads only into the exact DuckDB version it
-#   was built for (`allow_extensions_metadata_mismatch` does not bypass this).
 # - `behavioral` v0.10.1 to v0.12.0 are built on DuckDB's stable C API (footer ABI
 #   `C_STRUCT`, C API v1.2.0). DuckDB 2.0.1 keeps that API at v1.5.6
 #   (`duckdb_extension.h`, read from the sources `libduckdb-sys` 1.20001.0
@@ -80,16 +78,18 @@ rusqlite = { version = "0.41", features = ["bundled", "backup", "limits"] }
 #   rule (`src/main/extension.cpp`), as v0.10.0 did into 1.5.6. It does **not**
 #   follow the engine's release version any more, which is why
 #   `birdnet-behavioral` reads the engine's C API version from a table.
+# - DuckDB's `icu` extension is not loaded or embedded: time-series date windows
+#   pass station-local `DATE`/`TIMESTAMP` literals from `birdnet-db::clock`
+#   instead of `CURRENT_DATE`/`CURRENT_TIMESTAMP`.
 #
 # `libduckdb-sys` 1.20001.0 compiles the 2.0.1 release commit (`8d78114e90`) with
 # `DUCKDB_VERSION = "v2.0.1"` natively set in `pragma_version.cpp`, so the
 # `.cargo/config.toml` `CXXFLAGS` relabelling workaround needed for 2.0.0 is no
 # longer required; `the_engine_names_itself_as_a_release` remains the gate.
 #
-# Verified, not assumed: the registries' `v2.0.1` artifacts for linux_amd64 and
-# linux_arm64 carry footers `C_STRUCT / v0.12.0 / v1.2.0` (behavioral) and
-# `CPP / v2.0.1 / v2.0.1` (icu), and `osx_arm64` carries `CPP / v2.0.1 / v2.0.1`
-# (icu). `extension_pins.rs` records which of them could be loaded here.
+# Verified, not assumed: the community registry's `v2.0.1` artifacts for
+# linux_amd64 and linux_arm64 carry footers `C_STRUCT / v0.12.0 / v1.2.0`
+# (behavioral). `extension_pins.rs` records their native signed verification.
 #
 # When bumping, confirm the new build actually LOADs — an HTTP 200 on the
 # version path is not sufficient, because a freshly published artifact can lag

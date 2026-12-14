@@ -164,12 +164,10 @@ COPY . .
 # unset and the image falls back to the runtime LOAD / INSTALL FROM community
 # path.
 # MUST equal the DuckDB version libduckdb-sys bundles — the `duckdb = "~1.20001"`
-# pin in the root Cargo.toml, where `20001` encodes DuckDB 2.0.1. Both registries
-# publish per engine version, and ICU (a C++ extension) loads only into the exact
-# version it was built for; `allow_extensions_metadata_mismatch` does not bypass
-# that. `behavioral` (v0.10.1 to v0.12.0) is a stable-C-API build that would load into other
-# engines too, but it is only published under the paths of engines it was built
-# for, so this path still has to name the bundled engine.
+# pin in the root Cargo.toml, where `20001` encodes DuckDB 2.0.1. `behavioral`
+# (v0.10.1 to v0.12.0) is a stable-C-API build (`C_STRUCT / v1.2.0`), published
+# under the paths of engines it was built for, so this path still has to name
+# the bundled engine. DuckDB's `icu` extension is not needed or embedded.
 #
 # This was `v1.5.3` from the day it was written until 2026-08-08, while the
 # engine moved to 1.5.5 in b35d4f5. `ci.yml` and `release.yml` were updated;
@@ -219,7 +217,7 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
         fi; \
         ext_target="linux_${arch}"; \
     fi; \
-    echo "embedding DuckDB extensions for ${ext_target}"; \
+    echo "embedding DuckDB behavioral extension for ${ext_target}"; \
     url="https://community-extensions.duckdb.org/${BEHAVIORAL_EXTENSION_DUCKDB_VERSION}/${ext_target}/behavioral.duckdb_extension.gz"; \
     must_embed=""; \
     case ",${BUILD_FEATURES}," in *,analytics,*) [ -n "${BEHAVIORAL_EXTENSION_OPTIONAL}" ] || must_embed=1 ;; esac; \
@@ -232,17 +230,6 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
         exit 1; \
     else \
         echo "WARNING: behavioral extension NOT fetched ($url) — this image has no offline analytics; docker.yml asserts against exactly this"; \
-    fi; \
-    icu_url="https://extensions.duckdb.org/${BEHAVIORAL_EXTENSION_DUCKDB_VERSION}/${ext_target}/icu.duckdb_extension.gz"; \
-    if curl -fsSL --retry 3 --retry-delay 2 --max-time 120 -o /tmp/icu.duckdb_extension.gz "$icu_url"; then \
-        gunzip -f /tmp/icu.duckdb_extension.gz; \
-        echo "embedding icu extension from $icu_url"; \
-        export BIRDNET_BUNDLED_ICU_FILE=/tmp/icu.duckdb_extension; \
-    elif [ -n "$must_embed" ]; then \
-        echo "ERROR: icu extension NOT fetched ($icu_url). CURRENT_DATE lives in ICU, so this image's date-ranged dashboard queries would depend on a run-time install. Retry, or pass --build-arg BEHAVIORAL_EXTENSION_OPTIONAL=1 to build without it."; \
-        exit 1; \
-    else \
-        echo "WARNING: icu extension NOT fetched ($icu_url) — CURRENT_DATE lives in ICU, so every date-ranged dashboard query in this image depends on DuckDB being able to autoinstall it at run time"; \
     fi; \
     if [ -n "${BUILD_FEATURES}" ]; then \
         cargo build --release --locked --verbose --bin birdnet-behavior --features "${BUILD_FEATURES}"; \

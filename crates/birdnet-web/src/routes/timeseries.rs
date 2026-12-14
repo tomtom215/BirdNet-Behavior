@@ -167,7 +167,10 @@ async fn trend(
     let from_date = match q.from {
         Some(f) if super::is_valid_date(&f) => Some(format!("'{f}'")),
         Some(_) => return bad_date("from"),
-        None => Some("CURRENT_DATE - INTERVAL 90 DAYS".into()),
+        None => Some(format!(
+            "{} - INTERVAL 90 DAYS",
+            birdnet_timeseries::queries::today_sql()
+        )),
     };
     let to_date = match q.to {
         Some(t) if super::is_valid_date(&t) => Some(format!("'{t}'")),

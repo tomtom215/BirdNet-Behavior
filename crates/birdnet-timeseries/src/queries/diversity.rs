@@ -20,6 +20,7 @@ use super::QueryPlan;
 /// to is no row at all, because how many species it heard is not known
 /// (RES-14). Today is never judged: it is still being recorded.
 fn judged_days_ctes(lookback_days: u32, has_effort_ledger: bool) -> String {
+    let today = super::today_sql();
     let window = super::last_days(lookback_days);
     let back = lookback_days.saturating_sub(1);
     let effort = super::trend::effort_ctes(has_effort_ledger);
@@ -42,8 +43,8 @@ spine AS (
     SELECT CAST(range AS DATE) AS detection_date
     FROM range(
         (SELECT CASE WHEN d IS NOT NULL THEN
-             GREATEST(d, CURRENT_DATE - INTERVAL {back} DAYS) END FROM first_day)::TIMESTAMP,
-        (CURRENT_DATE + INTERVAL 1 DAY)::TIMESTAMP,
+             GREATEST(d, {today} - INTERVAL {back} DAYS) END FROM first_day)::TIMESTAMP,
+        ({today} + INTERVAL 1 DAY)::TIMESTAMP,
         INTERVAL 1 DAY
     )
 ),
@@ -61,7 +62,7 @@ days AS (
 judged AS (
     SELECT detection_date, species, total
     FROM days
-    WHERE detection_date = CURRENT_DATE OR {listened}
+    WHERE detection_date = {today} OR {listened}
 )"
     )
 }

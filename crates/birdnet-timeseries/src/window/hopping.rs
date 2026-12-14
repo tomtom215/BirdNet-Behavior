@@ -72,11 +72,12 @@ pub struct HoppingSpec {
 
 impl Default for HoppingSpec {
     fn default() -> Self {
+        let now = crate::queries::now_sql();
         Self {
             window_size: HopUnit::Minutes(15),
             hop_size: HopUnit::Minutes(5),
-            range_start: "CURRENT_TIMESTAMP - INTERVAL 1 DAY".into(),
-            range_end: "CURRENT_TIMESTAMP".into(),
+            range_start: format!("{now} - INTERVAL 1 DAY"),
+            range_end: now,
             species: None,
             order_by_count_desc: true,
             limit: 10,
@@ -87,11 +88,12 @@ impl Default for HoppingSpec {
 impl HoppingSpec {
     /// Build a spec targeting the last `days` calendar days.
     pub fn last_n_days(days: u32, window_minutes: u32, hop_minutes: u32) -> Self {
+        let now = crate::queries::now_sql();
         Self {
             window_size: HopUnit::Minutes(window_minutes),
             hop_size: HopUnit::Minutes(hop_minutes),
-            range_start: format!("CURRENT_TIMESTAMP - INTERVAL {days} DAYS"),
-            range_end: "CURRENT_TIMESTAMP".into(),
+            range_start: format!("{now} - INTERVAL {days} DAYS"),
+            range_end: now,
             ..Default::default()
         }
     }

@@ -73,8 +73,11 @@ fn seeded_db() -> (AnalyticsDb, TempDir) {
     let db = AnalyticsDb::open(&dir.path().join("timeseries.duckdb")).expect("open analytics db");
     let conn = db.conn();
 
+    let today_expr = birdnet_timeseries::queries::today_sql();
     let today: String = conn
-        .query_row("SELECT CAST(CURRENT_DATE AS VARCHAR)", [], |r| r.get(0))
+        .query_row(&format!("SELECT CAST({today_expr} AS VARCHAR)"), [], |r| {
+            r.get(0)
+        })
         .expect("current date");
     let parts: Vec<u32> = today.split('-').map(|p| p.parse().unwrap()).collect();
     let today_days = days_from_civil(parts[0], parts[1], parts[2]);
@@ -170,9 +173,12 @@ fn every_query_binds_executes_and_returns_rows() {
     };
     // Ask DuckDB for today rather than computing it in Rust, so the fixture and
     // the query agree on the date even across a midnight boundary.
+    let today_expr = birdnet_timeseries::queries::today_sql();
     let today: String = store
         .conn()
-        .query_row("SELECT CAST(CURRENT_DATE AS VARCHAR)", [], |r| r.get(0))
+        .query_row(&format!("SELECT CAST({today_expr} AS VARCHAR)"), [], |r| {
+            r.get(0)
+        })
         .expect("current date");
 
     // (name, row count) — every one of these previously raised a binder error.
@@ -276,16 +282,17 @@ fn interval_lookback_expressions_bind() {
     let (store, _tmp) = seeded_db();
     let db = TimeSeriesDb::new(store.conn()).expect("executor");
 
+    let today = birdnet_timeseries::queries::today_sql();
     for expr in [
-        "CURRENT_DATE - INTERVAL 60 DAYS",
-        "CURRENT_DATE - INTERVAL 60 DAY",
-        "CURRENT_DATE - INTERVAL 8 WEEKS",
-        "CURRENT_DATE - INTERVAL 2 MONTHS",
-        "(CURRENT_DATE - INTERVAL 60 DAYS)::DATE",
+        format!("{today} - INTERVAL 60 DAYS"),
+        format!("{today} - INTERVAL 60 DAY"),
+        format!("{today} - INTERVAL 8 WEEKS"),
+        format!("{today} - INTERVAL 2 MONTHS"),
+        format!("({today} - INTERVAL 60 DAYS)::DATE"),
     ] {
         let params = TrendParams {
             window_days: 7,
-            from_date: Some(expr.to_string()),
+            from_date: Some(expr.clone()),
             to_date: None,
             species: None,
         };
@@ -308,8 +315,11 @@ fn an_hours_daily_average_counts_the_days_it_was_quiet() {
     let dir = TempDir::new().expect("temp dir");
     let db = AnalyticsDb::open(&dir.path().join("ts.duckdb")).expect("open");
     let conn = db.conn();
+    let today_expr = birdnet_timeseries::queries::today_sql();
     let today: String = conn
-        .query_row("SELECT CAST(CURRENT_DATE AS VARCHAR)", [], |r| r.get(0))
+        .query_row(&format!("SELECT CAST({today_expr} AS VARCHAR)"), [], |r| {
+            r.get(0)
+        })
         .expect("current date");
     let parts: Vec<u32> = today.split('-').map(|p| p.parse().unwrap()).collect();
     let today_days = days_from_civil(parts[0], parts[1], parts[2]);
@@ -358,8 +368,11 @@ fn daily_store(counts: &[u32], today: u32) -> (AnalyticsDb, TempDir) {
     let dir = TempDir::new().expect("temp dir");
     let db = AnalyticsDb::open(&dir.path().join("ts.duckdb")).expect("open");
     let conn = db.conn();
+    let today_expr = birdnet_timeseries::queries::today_sql();
     let t: String = conn
-        .query_row("SELECT CAST(CURRENT_DATE AS VARCHAR)", [], |r| r.get(0))
+        .query_row(&format!("SELECT CAST({today_expr} AS VARCHAR)"), [], |r| {
+            r.get(0)
+        })
         .expect("current date");
     let parts: Vec<u32> = t.split('-').map(|p| p.parse().unwrap()).collect();
     let today_days = days_from_civil(parts[0], parts[1], parts[2]);
@@ -391,9 +404,12 @@ fn daily_store(counts: &[u32], today: u32) -> (AnalyticsDb, TempDir) {
 
 /// The date `back` days before today, as DuckDB sees today.
 fn day_before(db: &AnalyticsDb, back: i64) -> String {
+    let today_expr = birdnet_timeseries::queries::today_sql();
     let t: String = db
         .conn()
-        .query_row("SELECT CAST(CURRENT_DATE AS VARCHAR)", [], |r| r.get(0))
+        .query_row(&format!("SELECT CAST({today_expr} AS VARCHAR)"), [], |r| {
+            r.get(0)
+        })
         .expect("current date");
     let parts: Vec<u32> = t.split('-').map(|p| p.parse().unwrap()).collect();
     let (y, m, d) = civil_from_days(days_from_civil(parts[0], parts[1], parts[2]) - back);

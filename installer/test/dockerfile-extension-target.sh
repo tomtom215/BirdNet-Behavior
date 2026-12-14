@@ -2,10 +2,9 @@
 # installer/test/dockerfile-extension-target.sh — does a local image build
 # embed the DuckDB extensions for the platform it is built for?
 #
-# The Dockerfile's builder stage downloads the `behavioral` and `icu` DuckDB
-# extensions and embeds them, so the station loads them with no network. The
-# platform in their URL came from `ARG BEHAVIORAL_EXTENSION_TARGET` defaulting
-# to `linux_amd64`. docker.yml passes the right value per arch, but a plain
+# The Dockerfile's builder stage downloads the `behavioral` DuckDB extension
+# and embeds it, so the station loads it with no network. The platform in its
+# URL came from `ARG BEHAVIORAL_EXTENSION_TARGET` defaulting to `linux_amd64`. docker.yml passes the right value per arch, but a plain
 # `docker compose build` on a Raspberry Pi did not — it embedded amd64 builds
 # the arm64 engine cannot LOAD, and the "offline" image needed the network at
 # first run after all.
@@ -121,7 +120,7 @@ run_whole() {
         FETCH="$3"
         curl() { [ "${FETCH}" = ok ]; }
         gunzip() { :; }
-        cargo() { echo "cargo $*"; echo "behavioral=${BIRDNET_BUNDLED_EXTENSION_FILE:-unset} icu=${BIRDNET_BUNDLED_ICU_FILE:-unset}"; }
+        cargo() { echo "cargo $*"; echo "behavioral=${BIRDNET_BUNDLED_EXTENSION_FILE:-unset}"; }
         eval "${whole}"
     ) 2>&1
 }
@@ -136,7 +135,7 @@ fi
 
 echo "=== counterpart: the opt-out builds anyway, and says what the image lacks ==="
 out="$(run_whole analytics 1 fail)"; rc=$?
-if [ "${rc}" -eq 0 ] && grep -q 'WARNING: behavioral extension NOT fetched' <<<"${out}" && grep -q 'behavioral=unset icu=unset' <<<"${out}"; then
+if [ "${rc}" -eq 0 ] && grep -q 'WARNING: behavioral extension NOT fetched' <<<"${out}" && grep -q 'behavioral=unset' <<<"${out}"; then
     pass "BEHAVIORAL_EXTENSION_OPTIONAL=1 -> exit 0, warning, nothing embedded"
 else
     fail "the opt-out exited ${rc}: ${out}"
@@ -150,10 +149,10 @@ else
     fail "a lean build exited ${rc}: ${out}"
 fi
 
-echo "=== counterpart: when the fetch works, both files reach cargo build ==="
+echo "=== counterpart: when the fetch works, the behavioral file reaches cargo build ==="
 out="$(run_whole analytics "" ok)"; rc=$?
-if [ "${rc}" -eq 0 ] && grep -q 'behavioral=/tmp/behavioral.duckdb_extension icu=/tmp/icu.duckdb_extension' <<<"${out}"; then
-    pass "exit 0, BIRDNET_BUNDLED_EXTENSION_FILE and BIRDNET_BUNDLED_ICU_FILE set"
+if [ "${rc}" -eq 0 ] && grep -q 'behavioral=/tmp/behavioral.duckdb_extension' <<<"${out}"; then
+    pass "exit 0, BIRDNET_BUNDLED_EXTENSION_FILE set"
 else
     fail "a working fetch exited ${rc}: ${out}"
 fi

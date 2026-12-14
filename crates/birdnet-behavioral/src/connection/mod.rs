@@ -133,17 +133,15 @@ const EXTENSION_DIR_NAME: &str = "duckdb-extensions";
 /// ```
 ///
 /// and every dashboard had been empty for days with the health endpoint green.
-/// Two separate things attempt that write: `icu` autoinstalling on the first
-/// query that mentions `CURRENT_DATE`, and stage 3 of
-/// [`AnalyticsDb::load_extension`] (`INSTALL behavioral FROM community`).
-/// Redirecting the directory fixes both at once, because the replacement sits
-/// beside the database file — which is inside `DATA_DIR`, and therefore inside
-/// the unit's `ReadWritePaths`.
+/// Stage 3 of [`AnalyticsDb::load_extension`] (`INSTALL behavioral FROM
+/// community`) writes here when no embedded copy is present. Redirecting the
+/// directory puts that cache beside the database file — inside `DATA_DIR`, and
+/// therefore inside the unit's `ReadWritePaths`.
 ///
 /// Best-effort by design. If the directory cannot be created (a read-only data
 /// directory, an in-memory database with no parent) `DuckDB` keeps its default
-/// and the embedded-extension paths still work — they `LOAD` by absolute path
-/// and never consult this directory at all.
+/// and the embedded-extension path still works — it `LOAD`s by absolute path
+/// and never consults this directory at all.
 fn redirect_extension_directory(conn: &Connection, db_path: &Path) {
     let Some(parent) = db_path.parent().filter(|p| !p.as_os_str().is_empty()) else {
         return;
@@ -164,128 +162,14 @@ fn redirect_extension_directory(conn: &Connection, db_path: &Path) {
     }
 }
 
-/// Load `DuckDB`'s ICU extension so date arithmetic binds on the *first* query.
-///
-/// Every analytics dashboard filters on a look-back window, which reaches
-/// DuckDB as `detection_date >= CURRENT_DATE - INTERVAL n DAYS`. That operator
-/// lives in ICU, and so does everything else that can name the current *local*
-/// date: `CURRENT_DATE`, `today()`, the `TimeZone` setting, and
-/// `CAST(now() AS DATE)` — which fails with "Unimplemented type for cast
-/// (TIMESTAMP WITH TIME ZONE -> DATE)" when ICU is absent. There is no ICU-free
-/// spelling to fall back to.
-///
-/// ICU is **not** statically linked into the bundled `libduckdb`. An earlier
-/// version of this comment claimed it was, on the strength of
-/// `duckdb_extensions()` reporting it `installed` — but that reading was taken
-/// on a connection whose autoinstall had already downloaded it. Measured with
-/// autoload and autoinstall off and no local cache, `icu` reports
-/// `installed=false, install_mode=NOT_INSTALLED`, and `LOAD icu` fails outright
-/// (`core_functions`, by contrast, genuinely does report `STATICALLY_LINKED`).
-///
-/// So DuckDB has to *fetch* it, and left alone it autoinstalls into
-/// `$HOME/.duckdb` during the bind of the first query that needs it. Both
-/// halves of that were load-bearing failures:
-///
-///  * **The write.** Under `ProtectHome=read-only` it fails, permanently — see
-///    [`redirect_extension_directory`], which is what stops that write going to
-///    `$HOME` at all.
-///  * **The timing.** Even where the write succeeds, autoload happens *while
-///    binding* the query that triggered it, too late for that query: attempt 1
-///    fails, attempts 2-4 pass. One failed query per process start would be
-///    survivable on its own, except the web layer maps a query error to a
-///    rendered "Analytics temporarily unavailable" fragment and *caches that
-///    fragment for ten minutes* — so a station's first visit after every
-///    restart poisoned the cache and the dashboards stayed blank.
-///
-/// Loading here, before any query runs, fixes the timing. Two stages, in the
-/// order that needs the least from the host:
-///
-///  1. A build-time-embedded copy staged to a temp file and loaded by path.
-///     No network, no writable `$HOME`, no extension directory — this is the
-///     path a shipped release takes.
-///  2. `LOAD icu` — DuckDB's own resolution, from the extension directory. On a
-///     dev build with no embed this is what autoinstall populates.
-///
-/// Deliberately non-fatal: a build with neither should still open its store and
-/// serve everything that does not need a date window, rather than refuse to
-/// start.
-fn load_icu(conn: &Connection) {
-    /// Staged once per process. The ICU binary is ~20 MB and the bytes never
-    /// change for the life of the process, so re-writing it on every `open` is
-    /// pure cost — on a Pi's SD card, and in a test suite that opens hundreds
-    /// of stores.
-    static ICU_STAGED: std::sync::OnceLock<Result<PathBuf, String>> = std::sync::OnceLock::new();
-
-    if let Some(bytes) = EMBEDDED_ICU {
-        match ICU_STAGED
-            .get_or_init(|| stage_extension(bytes, "icu.duckdb_extension"))
-            .clone()
-            .and_then(|path| load_by_path(conn, &path).map(|()| path))
-        {
-            Ok(path) => {
-                tracing::debug!(
-                    path = %path.display(),
-                    version = EMBEDDED_ICU_VERSION.unwrap_or("unknown"),
-                    "loaded DuckDB's ICU extension from the embedded bundle"
-                );
-                return;
-            }
-            Err(e) => tracing::warn!(
-                error = %e,
-                embedded_for = EMBEDDED_ICU_DUCKDB_VERSION.unwrap_or("unknown"),
-                embedded_platform = EMBEDDED_ICU_PLATFORM.unwrap_or("unknown"),
-                embedded_abi = EMBEDDED_ICU_ABI.unwrap_or("unknown"),
-                "the ICU extension embedded at build time would not load; falling back to \
-                 DuckDB's own resolution. If `embedded_for` or `embedded_platform` disagrees \
-                 with this binary's engine, that is a packaging defect"
-            ),
-        }
-    }
-
-    // 2) Already in the extension directory, from a previous run's stage 3.
-    if conn.execute_batch("LOAD icu;").is_ok() {
-        return;
-    }
-
-    // 3) Fetch it, once, into the extension directory.
-    //
-    // An explicit `INSTALL` is not the same thing as the autoinstall that broke
-    // v0.13.1, in the one way that matters: it writes where
-    // `redirect_extension_directory` pointed it — beside the analytics database,
-    // inside the unit's `ReadWritePaths` — rather than to `$HOME/.duckdb`. It
-    // also runs here, before any query, instead of part-way through binding one.
-    //
-    // This is the path a dev build with no embedded copy takes, and a genuine
-    // self-heal for a station whose embed is missing or unloadable. It is last
-    // because it is the only stage that needs the network.
-    if let Err(e) = conn.execute_batch("INSTALL icu; LOAD icu;") {
-        tracing::warn!(
-            error = %e,
-            embedded = EMBEDDED_ICU.is_some(),
-            "could not load DuckDB's ICU extension, from an embedded copy, the extension \
-             directory, or the network. Every dashboard filters on a date window and \
-             CURRENT_DATE lives in ICU, so those queries will fail until it is available"
-        );
-    }
-}
-
 /// Counter making each in-flight staging file name unique within the process.
 static STAGE_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// Write extension `bytes` to a temp file and return the path, atomically.
 ///
-/// Shared by the ICU and `behavioral` loaders. The bytes go to a name unique to
-/// this process and call, then `rename` into the shared final path — so a
-/// reader always sees either the previous complete file or the new complete
-/// one, never a partial or missing one.
-///
-/// That is not defensive coding for its own sake. Writing in place was
-/// measurably broken: `cargo test` opens many stores in parallel threads, each
-/// staging the same 20 MB ICU binary over the same path, and `LOAD` failed on
-/// whichever thread read a file another was still writing. The service itself
-/// runs with `PrivateTmp=yes` and stages once per start, so this only ever bit
-/// the test suite — but the same shape is reachable from two processes sharing
-/// a `/tmp`, and `rename` costs nothing.
+/// The bytes go to a name unique to this process and call, then `rename` into
+/// the final path — so a reader always sees either the previous complete file
+/// or the new complete one, never a partial or missing one.
 ///
 /// `rename` also replaces a symlink at the destination rather than writing
 /// through it, so a pre-planted link cannot redirect the write.
@@ -336,7 +220,7 @@ fn private_extension_dir() -> Result<PathBuf, String> {
 ///
 /// Outside `systemd`'s `PrivateTmp=yes` (interactive CLI runs such as
 /// `--doctor` or `--verify-extension`, containers, manual launches), every
-/// invocation staged an ~18 MiB `icu.duckdb_extension` into `/tmp` and exited
+/// invocation staged a `behavioral.duckdb_extension` into `/tmp` and exited
 /// without removing it — quietly filling small RAM-backed `/tmp` volumes on
 /// Raspberry Pi hosts. Checking `/proc/<pid>` on Linux ensures live sibling
 /// processes are never touched, and checking `symlink_metadata().is_dir()`
@@ -707,8 +591,7 @@ impl AnalyticsDb {
     /// cannot be created.
     pub fn open(path: &Path) -> Result<Self, AnalyticsError> {
         // Open with `allow_unsigned_extensions=true` so the embedded-extension
-        // loader in `load_extension()` and `load_icu()` can `LOAD '<path>'`
-        // from a temp file.
+        // loader in `load_extension()` can `LOAD '<path>'` from a temp file.
         // DuckDB rejects changes to this setting once the connection is open,
         // so it must be a connection config at open time.
         let config = duckdb::Config::default()
@@ -748,9 +631,13 @@ impl AnalyticsDb {
         let _ = conn.execute_batch("SET checkpoint_threshold='4MB';");
 
         // Before anything can install or load: keep extension writes inside the
-        // data directory rather than `$HOME`, which the unit mounts read-only.
+        // data directory rather than `$HOME`, which the unit mounts read-only,
+        // and turn off DuckDB's implicit autoload/autoinstall so no query can
+        // ever silently pull `icu` (or anything else) off the network.
         redirect_extension_directory(&conn, path);
-        load_icu(&conn);
+        let _ = conn.execute_batch(
+            "SET autoinstall_known_extensions=false; SET autoload_known_extensions=false;",
+        );
 
         conn.execute_batch(
             "CREATE TABLE IF NOT EXISTS detections (
@@ -932,43 +819,27 @@ impl AnalyticsDb {
         Ok((db, OpenOutcome::Rebuilt { quarantined }))
     }
 
-    /// Run the query shape every dashboard opens with, and report whether it
-    /// binds.
+    /// Run the ICU-free date-window query shape every dashboard opens with,
+    /// and report whether it binds.
     ///
-    /// This is the ICU counterpart to [`Self::load_extension`]'s success: not
-    /// "is an extension loaded" but "can this station ask about a date window
-    /// at all". `CURRENT_DATE` lives in ICU, and when ICU cannot be resolved
-    /// the failure is a `Catalog Error` at bind time — which the web layer
-    /// turns into a cached "Analytics temporarily unavailable" fragment rather
-    /// than anything an operator can see.
-    ///
-    /// Meant to be run with networking disabled: with no network, DuckDB cannot
-    /// autoinstall ICU, so a pass means the build-time embedded copy loaded.
+    /// Time-series queries anchor on station-local `DATE 'YYYY-MM-DD'` literals
+    /// computed from `birdnet-db::clock` rather than DuckDB's `CURRENT_DATE`
+    /// (which lives in the `icu` extension). Because [`Self::open`] disables
+    /// implicit autoloading/autoinstalling, this check proves date-window
+    /// arithmetic works purely from DuckDB's statically linked core without
+    /// network access or ICU.
     ///
     /// # Errors
     ///
-    /// Returns the bind or execution error, whose message names the missing
-    /// extension.
+    /// Returns the bind or execution error if the query fails.
     pub fn verify_date_window(&self) -> Result<(), AnalyticsError> {
         let _: i64 = self.conn.query_row(
             "SELECT COUNT(*) FROM detections_ts \
-             WHERE detection_date >= CURRENT_DATE - INTERVAL 30 DAYS",
+             WHERE detection_date >= DATE '2026-01-01' - INTERVAL 30 DAYS",
             [],
             |row| row.get(0),
         )?;
         Ok(())
-    }
-
-    /// `DuckDB` version the embedded ICU targets, if one was embedded.
-    #[must_use]
-    pub const fn embedded_icu_duckdb_version() -> Option<&'static str> {
-        EMBEDDED_ICU_DUCKDB_VERSION
-    }
-
-    /// Platform the embedded ICU targets, if one was embedded.
-    #[must_use]
-    pub const fn embedded_icu_platform() -> Option<&'static str> {
-        EMBEDDED_ICU_PLATFORM
     }
 
     /// Cheap read that touches the detections table, so a file `DuckDB` opened
@@ -993,7 +864,7 @@ impl AnalyticsDb {
 
     /// Load the `duckdb-behavioral` extension.
     ///
-    /// Three stages, the same order `load_icu` uses:
+    /// Three stages, trying the build-time embedded binary first:
     ///   1. The build-time-embedded copy, staged into a temp file and loaded by
     ///      path. These are the bytes `extension_pins.rs` pins and the release
     ///      was tested with, and they need no network. Only available when
@@ -1076,10 +947,10 @@ impl AnalyticsDb {
 
     /// Stage embedded extension bytes once per process and `LOAD '<path>'`.
     fn load_embedded(&mut self, bytes: &[u8]) -> Result<(), AnalyticsError> {
-        /// Staged once per process, matching `load_icu`'s `ICU_STAGED`: the
-        /// embedded bytes never change for the life of the process, so now that
-        /// stage 1 loads them first, re-writing ~900 KiB on every open would be
-        /// unnecessary SD-card and test-suite churn.
+        /// Staged once per process: the embedded bytes never change for the
+        /// life of the process, so now that stage 1 loads them first,
+        /// re-writing ~900 KiB on every open would be unnecessary SD-card and
+        /// test-suite churn.
         static BEHAVIORAL_STAGED: std::sync::OnceLock<Result<PathBuf, String>> =
             std::sync::OnceLock::new();
 
@@ -1389,39 +1260,16 @@ mod tests {
         (db, dir)
     }
 
-    /// A freshly opened store must answer a date-range query on the **first**
-    /// attempt.
+    /// A freshly opened store answers date-window queries on the first attempt
+    /// **without ICU, without network, and without autoloading**.
     ///
-    /// The count is irrelevant; that the query binds at all is the whole point.
-    /// `CURRENT_DATE - INTERVAL n DAYS` needs DuckDB's ICU extension, and
-    /// DuckDB resolves it only while binding the query that first needs it —
-    /// too late for that query. Every analytics dashboard issues exactly this
-    /// shape as its opening move after a restart, and the web layer caches the
-    /// resulting error fragment for ten minutes, so "only the first one fails"
-    /// meant "they are all blank for the next ten minutes".
-    ///
-    /// Run it twice: a regression here passes on the second call, so a test
-    /// that only checked once would report success against the broken build.
+    /// Time-series queries pass station-local `DATE` / `TIMESTAMP` literals
+    /// from `birdnet-db::clock` instead of DuckDB's `CURRENT_DATE`, so ICU is
+    /// never loaded or needed. Verifying that `CURRENT_DATE` fails confirms
+    /// ICU really is absent (even on a developer machine with `~/.duckdb`
+    /// populated) and that our date-window query succeeds purely on DuckDB core.
     #[test]
-    fn first_date_range_query_on_a_fresh_store_binds() {
-        let (db, _tmp) = make_db();
-        let sql = "SELECT COUNT(*) FROM detections_ts \
-                   WHERE detection_date >= CURRENT_DATE - INTERVAL 60 DAYS";
-
-        db.conn
-            .query_row(sql, [], |r| r.get::<_, i64>(0))
-            .expect("the first date-range query after opening the store must bind");
-
-        // Second call: proves the assertion above was about the first call, not
-        // about the query being unsupported outright.
-        db.conn
-            .query_row(sql, [], |r| r.get::<_, i64>(0))
-            .expect("and so must the second");
-    }
-
-    /// ICU is loaded eagerly, not left for DuckDB to resolve mid-bind.
-    #[test]
-    fn icu_is_loaded_when_the_store_opens() {
+    fn date_window_binds_without_icu_or_network() {
         let (db, _tmp) = make_db();
         let loaded: bool = db
             .conn
@@ -1431,67 +1279,16 @@ mod tests {
                 |r| r.get(0),
             )
             .expect("duckdb_extensions() lists icu");
+        assert!(!loaded, "ICU must not be loaded when the store opens");
         assert!(
-            loaded,
-            "ICU must be loaded before the first query, not autoloaded by it"
-        );
-    }
-
-    /// The embedded ICU loads with **no network and no extension cache**.
-    ///
-    /// This is the gate the test above cannot be: it passes as long as ICU ends
-    /// up loaded by *any* route, and on a machine with network DuckDB's own
-    /// autoinstall is one such route. That is not a hypothetical weakness — the
-    /// previous version of this file shipped a `load_icu` that could only ever
-    /// work from a cache, and its test went green anyway because an earlier
-    /// probe on the same machine had populated `~/.duckdb`. Moving that cache
-    /// aside was what exposed it.
-    ///
-    /// So this one removes both escapes explicitly — autoload and autoinstall
-    /// off, extension directory pointed at an empty temp dir — leaving the
-    /// embedded bytes as the only way `CURRENT_DATE` can resolve. Skips when
-    /// the build embedded nothing, exactly like the `behavioral` equivalent;
-    /// CI embeds both, so CI asserts.
-    #[test]
-    fn embedded_icu_loads_with_no_cache_and_no_network() {
-        if EMBEDDED_ICU.is_none() {
-            crate::gating::skip_or_fail(
-                "an embedded ICU extension",
-                "the build embedded none (BIRDNET_BUNDLED_ICU_FILE unset)",
-            );
-            return;
-        }
-        let dir = TempDir::new().unwrap();
-        let config = duckdb::Config::default()
-            .allow_unsigned_extensions()
-            .unwrap();
-        let conn = Connection::open_in_memory_with_flags(config).unwrap();
-        let empty = dir.path().join("no-extensions-here");
-        std::fs::create_dir_all(&empty).unwrap();
-        conn.execute_batch(&format!(
-            "SET autoinstall_known_extensions=false; \
-             SET autoload_known_extensions=false; \
-             SET extension_directory='{}';",
-            empty.display()
-        ))
-        .unwrap();
-
-        // Sanity: without the embed, this connection genuinely cannot do dates.
-        // If this ever starts succeeding, the assertion below has stopped
-        // proving anything and this test needs rewriting, not deleting.
-        assert!(
-            conn.query_row("SELECT CURRENT_DATE::VARCHAR", [], |r| r
-                .get::<_, String>(0))
+            db.conn
+                .query_row("SELECT CURRENT_DATE::VARCHAR", [], |r| r
+                    .get::<_, String>(0))
                 .is_err(),
-            "CURRENT_DATE must fail before ICU is loaded, or this test proves nothing"
+            "CURRENT_DATE must fail without ICU (autoload/autoinstall off), proving no query can silently depend on ICU"
         );
-
-        load_icu(&conn);
-
-        conn.query_row("SELECT CURRENT_DATE::VARCHAR", [], |r| {
-            r.get::<_, String>(0)
-        })
-        .expect("CURRENT_DATE must resolve from the embedded ICU alone");
+        db.verify_date_window()
+            .expect("date-window query must bind without ICU");
     }
 
     /// Extension installs land beside the database, never in `$HOME`.
@@ -1978,7 +1775,7 @@ mod tests {
             .join(format!("bnb-ext-{}-18efd8b0be2732db-0", std::process::id()));
         let unrelated = tmp.path().join("bnb-ext-keep-me");
         std::fs::create_dir_all(&dead).unwrap();
-        std::fs::write(dead.join("icu.duckdb_extension"), b"stale").unwrap();
+        std::fs::write(dead.join("behavioral.duckdb_extension"), b"stale").unwrap();
         std::fs::create_dir_all(&live).unwrap();
         std::fs::create_dir_all(&unrelated).unwrap();
 

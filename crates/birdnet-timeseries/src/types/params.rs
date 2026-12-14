@@ -69,7 +69,10 @@ impl Default for TrendParams {
     fn default() -> Self {
         Self {
             window_days: 7,
-            from_date: Some("CURRENT_DATE - INTERVAL 90 DAYS".into()),
+            from_date: Some(format!(
+                "{} - INTERVAL 90 DAYS",
+                crate::queries::today_sql()
+            )),
             to_date: None,
             species: None,
         }

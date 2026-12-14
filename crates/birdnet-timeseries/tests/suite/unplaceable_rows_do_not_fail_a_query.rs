@@ -25,19 +25,20 @@ fn every_query_answers_with_an_unplaceable_row_present() {
     // Today and yesterday each hold one placed detection at 06:00 and one
     // whose Time does not parse; one more row has a Date that does not parse.
     // Yesterday matters: the heatmap counts complete days only.
+    let today_expr = birdnet_timeseries::queries::today_sql();
     db.conn()
-        .execute_batch(
+        .execute_batch(&format!(
             "INSERT INTO detections
                  (Date, Time, Sci_Name, Com_Name, Confidence, detected_at_utc)
              SELECT strftime(d, '%Y-%m-%d'), '06:00:00', 's', 'Placed', 0.9,
                     epoch(d::TIMESTAMP + INTERVAL 6 HOUR)::BIGINT
-               FROM (VALUES (CURRENT_DATE), (CURRENT_DATE - INTERVAL 1 DAY)) t(d)
+               FROM (VALUES ({today_expr}), ({today_expr} - INTERVAL 1 DAY)) t(d)
              UNION ALL
              SELECT strftime(d, '%Y-%m-%d'), '', 's', 'Placed', 0.9, NULL
-               FROM (VALUES (CURRENT_DATE), (CURRENT_DATE - INTERVAL 1 DAY)) t(d)
+               FROM (VALUES ({today_expr}), ({today_expr} - INTERVAL 1 DAY)) t(d)
              UNION ALL
-             SELECT 'garbage', '06:00:00', 'g', 'Undated', 0.9, NULL;",
-        )
+             SELECT 'garbage', '06:00:00', 'g', 'Undated', 0.9, NULL;"
+        ))
         .expect("seed");
     // Precondition: the fixture holds both kinds of unplaceable row.
     let (no_ts, no_date): (i64, i64) = db
@@ -56,9 +57,11 @@ fn every_query_answers_with_an_unplaceable_row_present() {
     let ts = TimeSeriesDb::new(db.conn()).expect("the ts view builds");
     let today: String = db
         .conn()
-        .query_row("SELECT strftime(CURRENT_DATE, '%Y-%m-%d')", [], |r| {
-            r.get(0)
-        })
+        .query_row(
+            &format!("SELECT strftime({today_expr}, '%Y-%m-%d')"),
+            [],
+            |r| r.get(0),
+        )
         .expect("today");
 
     let hourly = ts

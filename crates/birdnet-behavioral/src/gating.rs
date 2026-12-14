@@ -3,13 +3,12 @@
 //! # The hole this closes
 //!
 //! Several tests in this crate are gated on something that may not be there:
-//! the `behavioral` extension fetched from the DuckDB community CDN, and the
-//! ICU extension fetched from the DuckDB extension CDN. When it is absent they
-//! print a line and return, which is right on a developer's laptop — a
-//! contributor with no network should not see red for it.
+//! the `behavioral` extension fetched from the DuckDB community CDN. When it is
+//! absent they print a line and return, which is right on a developer's laptop
+//! — a contributor with no network should not see red for it.
 //!
-//! It was also right in CI, and that was the problem. CI fetches both
-//! extensions best-effort, and on failure emitted `::warning::` and carried on:
+//! It was also right in CI, and that was the problem. CI fetched the extension
+//! best-effort, and on failure emitted `::warning::` and carried on:
 //!
 //! ```text
 //! echo "::warning::could not fetch the behavioral extension; offline-load test will skip"

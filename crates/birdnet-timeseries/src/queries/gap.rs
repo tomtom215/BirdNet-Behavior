@@ -97,6 +97,7 @@ impl QueryPlan for QuietDays {
     fn sql(&self) -> String {
         let max_d = self.max_detections;
         let days = self.lookback_days;
+        let today = super::today_sql();
         let effort = super::trend::effort_ctes(self.has_effort_ledger);
         let seconds = super::trend::effort_seconds("s.detection_date");
         let listened = super::trend::listened(&seconds, "l.typical");
@@ -105,15 +106,15 @@ impl QueryPlan for QuietDays {
 counts AS (
     SELECT detection_date, COUNT(*) AS n, COUNT(DISTINCT Com_Name) AS species
     FROM detections_ts
-    WHERE detection_date >= CURRENT_DATE - INTERVAL {days} DAYS
-      AND detection_date < CURRENT_DATE
+    WHERE detection_date >= {today} - INTERVAL {days} DAYS
+      AND detection_date < {today}
     GROUP BY detection_date
 ),
 spine AS (
     SELECT CAST(range AS DATE) AS detection_date
     FROM range(
         (SELECT MIN(detection_date) FROM counts)::TIMESTAMP,
-        CURRENT_DATE::TIMESTAMP,
+        {today}::TIMESTAMP,
         INTERVAL 1 DAY
     )
 )
@@ -219,11 +220,12 @@ impl QueryPlan for AbsenceStreak {
     fn sql(&self) -> String {
         let sp = self.species.replace('\'', "''");
         let days = self.lookback_days;
+        let today = super::today_sql();
         format!(
             "WITH date_series AS (
     SELECT unnest(generate_series(
-        (CURRENT_DATE - INTERVAL {days} DAYS)::DATE,
-        CURRENT_DATE::DATE,
+        ({today} - INTERVAL {days} DAYS)::DATE,
+        {today}::DATE,
         INTERVAL 1 DAY
     ))::DATE AS d
 ),
@@ -231,7 +233,7 @@ seen_days AS (
     SELECT DISTINCT detection_date
     FROM detections_ts
     WHERE Com_Name = '{sp}'
-      AND detection_date >= CURRENT_DATE - INTERVAL {days} DAYS
+      AND detection_date >= {today} - INTERVAL {days} DAYS
 ),
 presence AS (
     SELECT

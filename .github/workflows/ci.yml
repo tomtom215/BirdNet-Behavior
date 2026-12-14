@@ -230,35 +230,6 @@ jobs:
           else
             echo "::warning::could not fetch the behavioral extension; offline-load test will skip"
           fi
-      - name: Embed the ICU extension (air-gapped date-window coverage)
-        # ICU is not statically linked into the bundled libduckdb, and every
-        # dashboard query filters on a date window that needs CURRENT_DATE.
-        # With it embedded, `embedded_icu_loads_with_no_cache_and_no_network`
-        # runs its real assertion — autoload and autoinstall off, extension
-        # directory pointed at an empty dir, so the embedded bytes are the only
-        # way CURRENT_DATE can resolve — instead of skipping. Without this step
-        # that test is a no-op and an ICU embed regression ships silently, which
-        # is exactly how the previous ICU test went green against a `load_icu`
-        # that could only ever work from a pre-populated cache.
-        #
-        # Ordered before the test steps for the same reason as the step above —
-        # see its comment. `embedded_icu_loads_with_no_cache_and_no_network` was
-        # the second of the two failures.
-        shell: bash
-        run: |
-          set -eu
-          url="https://extensions.duckdb.org/v2.0.1/linux_amd64/icu.duckdb_extension.gz"
-          tmp="$RUNNER_TEMP/icu.duckdb_extension"
-          if curl -fsSL --retry 3 --retry-delay 2 --max-time 180 -o "${tmp}.gz" "$url"; then
-            gunzip -f "${tmp}.gz"
-            echo "BIRDNET_BUNDLED_ICU_FILE=$tmp" >> "$GITHUB_ENV"
-            echo "embedded ICU — air-gapped date-window test will assert"
-          elif [ -n "${BIRDNET_REQUIRE_LIVE_EXTENSION:-}" ]; then
-            echo "::error::could not fetch ICU, and this run does not permit skipping the tests that need it — re-run, or check extensions.duckdb.org"
-            exit 1
-          else
-            echo "::warning::could not fetch ICU; the air-gapped date-window test will skip"
-          fi
       - name: Run unit tests (lib + bins, all features)
         run: cargo nextest run --workspace --all-features --lib --bins
       - name: Run integration tests (all features, incl. real-binary boot smoke test)
@@ -746,25 +717,6 @@ jobs:
             ${{ runner.os }}-${{ runner.arch }}-ort-
       - name: Clean incomplete cached DuckDB source unpacks
         run: bash tools/ci/clean-duckdb-sources.sh
-      - name: Embed the ICU extension for this architecture (best effort)
-        # `birdnet-timeseries`'s date-window queries need ICU, which the
-        # bundled libduckdb does not link statically. The arm64 build of the
-        # extension is fetched and embedded as the x86_64 `test` job does; when
-        # the CDN is unreachable the ICU-dependent tests skip and say so — the
-        # air-gapped guarantee is gated on x86_64, and this job's claim is that
-        # the code runs on the Pi's architecture, not that the CDN was up.
-        shell: bash
-        run: |
-          set -eu
-          url="https://extensions.duckdb.org/v2.0.1/linux_arm64/icu.duckdb_extension.gz"
-          tmp="$RUNNER_TEMP/icu.duckdb_extension"
-          if curl -fsSL --retry 3 --retry-delay 2 --max-time 180 -o "${tmp}.gz" "$url"; then
-            gunzip -f "${tmp}.gz"
-            echo "BIRDNET_BUNDLED_ICU_FILE=$tmp" >> "$GITHUB_ENV"
-            echo "embedded ICU (linux_arm64)"
-          else
-            echo "::warning::could not fetch ICU for linux_arm64; the date-window tests will skip"
-          fi
       - name: Run the target-sensitive crates' tests natively
         run: cargo nextest run -p birdnet-core -p birdnet-scheduler -p birdnet-timeseries --lib --tests
       - name: Disk after the run

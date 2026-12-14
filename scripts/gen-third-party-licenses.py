@@ -17,7 +17,7 @@ This script produces that file from what is actually in the build:
     the version that ships, not of whatever the repository says today;
   * the things that are not Rust packages, from files kept in `third_party/`
     and `crates/birdnet-web/static/`: ONNX Runtime, the libraries DuckDB
-    bundles, ICU, htmx, three.js and the fonts.
+    bundles, htmx, three.js and the fonts.
 
 A package that ships no licence file in its published crate is written out
 under the standard MIT text with the holders its manifest names, and says so,
@@ -279,16 +279,16 @@ def bundled_sections(versions: dict[str, str]) -> tuple[str, list[str]]:
         names = sorted(f for f in os.listdir(os.path.join(ROOT, duck_dir)) if f.endswith(".LICENSE"))
         body = [
             f"DuckDB {versions['duckdb']} is statically linked (libduckdb-sys). Its own licence is\n"
-            "listed above under libduckdb-sys. These are the licences of the libraries it bundles,\n"
-            "and of ICU, which the embedded `icu` extension is built from. Apache Thrift's copy in\n"
-            "DuckDB carries no licence file; Thrift is Apache-2.0, whose text appears above."
+            "listed above under libduckdb-sys. These are the licences of the libraries it bundles.\n"
+            "Apache Thrift's copy in DuckDB carries no licence file; Thrift is Apache-2.0, whose\n"
+            "text appears above."
         ]
         for name in names:
             body.append(THIN)
             body.append(name[: -len(".LICENSE")])
             body.append(THIN)
             body.append(vendored(f"{duck_dir}/{name}"))
-        section(f"Libraries bundled with DuckDB {versions['duckdb']}, and ICU", "\n".join(body))
+        section(f"Libraries bundled with DuckDB {versions['duckdb']}", "\n".join(body))
 
     htmx_dir = f"third_party/htmx-{versions['htmx']}"
     if not os.path.isdir(os.path.join(ROOT, htmx_dir)):

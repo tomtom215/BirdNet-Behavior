@@ -36,11 +36,12 @@ pub struct PeakWindows {
 
 impl Default for PeakWindows {
     fn default() -> Self {
+        let now = super::now_sql();
         Self {
             window_minutes: 15,
             hop_minutes: 5,
-            range_start: "CURRENT_TIMESTAMP - INTERVAL 1 DAY".into(),
-            range_end: "CURRENT_TIMESTAMP".into(),
+            range_start: format!("{now} - INTERVAL 1 DAY"),
+            range_end: now,
             limit: 10,
         }
     }
@@ -49,9 +50,10 @@ impl Default for PeakWindows {
 impl PeakWindows {
     /// Peak windows over the last `days` days.
     pub fn last_n_days(days: u32) -> Self {
+        let now = super::now_sql();
         Self {
-            range_start: format!("CURRENT_TIMESTAMP - INTERVAL {days} DAYS"),
-            range_end: "CURRENT_TIMESTAMP".into(),
+            range_start: format!("{now} - INTERVAL {days} DAYS"),
+            range_end: now,
             ..Default::default()
         }
     }

@@ -576,50 +576,6 @@ jobs:
             echo "no community extension for target ${{ matrix.target }} — runtime INSTALL fallback"
           fi
 
-      - name: Fetch the ICU DuckDB extension (matching bundled DuckDB version)
-        # ICU is NOT statically linked into the libduckdb duckdb-rs bundles —
-        # measured with autoload/autoinstall off and no cache, where
-        # `duckdb_extensions()` reports it NOT_INSTALLED (`core_functions`, by
-        # contrast, reports STATICALLY_LINKED). Everything that names the
-        # current *local* date lives in it: CURRENT_DATE, today(), the TimeZone
-        # setting, even CAST(now() AS DATE). There is no ICU-free spelling.
-        #
-        # Left to itself DuckDB autoinstalls it into $HOME/.duckdb on first use.
-        # The shipped unit sets ProtectHome=read-only, so on v0.13.1 that failed
-        # with `Failed to create directory "/home/pi/.duckdb": Read-only file
-        # system` and every dashboard stayed empty for days with a green health
-        # endpoint. Embedding it removes the network and the writable $HOME from
-        # the path. This is a hard requirement for a working release, so a
-        # failed download fails the job (the download retries three times
-        # first); build.rs then refuses any build whose sha256 is not the one
-        # `crates/birdnet-behavioral/extension_pins.rs` pins.
-        id: bundled_icu
-        shell: bash
-        run: |
-          set -eu
-          ddb_ver="v2.0.1"
-          case "${{ matrix.target }}" in
-            x86_64-*linux*)   plat="linux_amd64" ;;
-            aarch64-*linux*)  plat="linux_arm64" ;;
-            aarch64-apple-*)  plat="osx_arm64" ;;
-            x86_64-apple-*)   plat="osx_amd64" ;;
-            *) plat="" ;;
-          esac
-          if [ -n "$plat" ]; then
-            url="https://extensions.duckdb.org/${ddb_ver}/${plat}/icu.duckdb_extension.gz"
-            tmp="$RUNNER_TEMP/icu.duckdb_extension"
-            if curl -fsSL --retry 3 --retry-delay 2 --max-time 180 -o "${tmp}.gz" "$url"; then
-              gunzip -f "${tmp}.gz"
-              echo "BIRDNET_BUNDLED_ICU_FILE=$tmp" >> "$GITHUB_ENV"
-              echo "embedded ICU from $url"
-            else
-              echo "::error::could not fetch $url; a build without embedded ICU leaves stations without a writable \$HOME with no date-ranged analytics"
-              exit 1
-            fi
-          else
-            echo "::warning::no ICU build for target ${{ matrix.target }}"
-          fi
-
       - name: Build release binary
         # `--features analytics` statically links the bundled DuckDB analytics
         # engine into the binary, so one binary per target ships everything;

@@ -97,7 +97,10 @@ async fn ts_heatmap_partial(State(_): State<AppState>) -> impl axum::response::I
 fn compute_ts_daily(state: &AppState) -> Option<String> {
     let params = birdnet_timeseries::types::params::TrendParams {
         window_days: 7,
-        from_date: Some("CURRENT_DATE - INTERVAL 60 DAYS".into()),
+        from_date: Some(format!(
+            "{} - INTERVAL 60 DAYS",
+            birdnet_timeseries::queries::today_sql()
+        )),
         to_date: None,
         species: None,
     };

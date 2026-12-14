@@ -103,25 +103,43 @@ FROM detections
 WHERE review_verdict IS DISTINCT FROM 'rejected';
 ";
 
+/// Station-local today as a `DuckDB` `DATE 'YYYY-MM-DD'` literal.
+///
+/// Anchors every time-series look-back on [`birdnet_db::clock::local_today`]
+/// so `DuckDB` agrees with SQLite's `date('now','localtime')` without loading
+/// `DuckDB`'s `icu` extension (`CURRENT_DATE` lives in ICU).
+#[must_use]
+pub fn today_sql() -> String {
+    format!("DATE '{}'", birdnet_db::clock::local_today())
+}
+
+/// Station-local wall-clock time as a `DuckDB` `TIMESTAMP 'YYYY-MM-DD HH:MM:SS'` literal.
+///
+/// Replaces `CURRENT_TIMESTAMP`, which lives in `DuckDB`'s `icu` extension.
+#[must_use]
+pub fn now_sql() -> String {
+    format!("TIMESTAMP '{}'", birdnet_db::clock::local_now_timestamp())
+}
+
 /// "The last `days` days": `days` calendar dates ending with today.
 ///
-/// `detection_date >= CURRENT_DATE - INTERVAL n DAYS` — the spelling every
+/// `detection_date >= DATE '…' - INTERVAL n DAYS` — the spelling every
 /// query here used — includes both ends, so "the last 3 days" was four dates.
 /// A strict `>` makes N days mean N dates. Today is included, partial as it
 /// is: for a list of counts, the newest row being the day in progress is what
 /// a reader expects. Anything that *averages* over days must use
 /// [`last_complete_days`] instead.
 pub(crate) fn last_days(days: u32) -> String {
-    format!("detection_date > CURRENT_DATE - INTERVAL {days} DAYS")
+    let today = today_sql();
+    format!("detection_date > {today} - INTERVAL {days} DAYS")
 }
 
 /// The `days` complete dates before today — today, a few hours in, is not a
 /// day yet, and averaging it in drags every per-day figure toward zero each
 /// morning.
 pub(crate) fn last_complete_days(days: u32) -> String {
-    format!(
-        "detection_date >= CURRENT_DATE - INTERVAL {days} DAYS AND detection_date < CURRENT_DATE"
-    )
+    let today = today_sql();
+    format!("detection_date >= {today} - INTERVAL {days} DAYS AND detection_date < {today}")
 }
 
 /// A trait for query builders that produce a single runnable SQL string.

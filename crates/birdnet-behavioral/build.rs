@@ -1,14 +1,9 @@
-//! Optional compile-time embedding of the DuckDB extension binaries this
-//! crate needs: the `behavioral` community extension, and `icu`.
+//! Optional compile-time embedding of the `behavioral` DuckDB community
+//! extension binary this crate needs.
 //!
-//! Each is located via, in order:
-//!   1. an env var pointing at the file (release pipeline / CI);
-//!   2. a vendored copy under `crates/birdnet-behavioral/vendor/`.
-//!
-//! | Extension    | Env var                          | Vendored path                     |
-//! |--------------|----------------------------------|-----------------------------------|
-//! | `behavioral` | `BIRDNET_BUNDLED_EXTENSION_FILE` | `vendor/behavioral.duckdb_extension` |
-//! | `icu`        | `BIRDNET_BUNDLED_ICU_FILE`       | `vendor/icu.duckdb_extension`     |
+//! Located via, in order:
+//!   1. `BIRDNET_BUNDLED_EXTENSION_FILE` pointing at the file (release pipeline / CI);
+//!   2. a vendored copy under `crates/birdnet-behavioral/vendor/behavioral.duckdb_extension`.
 //!
 //! When a binary is present and the `analytics` feature is enabled, the
 //! bytes are staged into `OUT_DIR` and embedded via `include_bytes!`. The
@@ -16,32 +11,14 @@
 //! — making the extension genuinely load out of the box on installs without
 //! network access at first run.
 //!
-//! When a binary is absent, the generated file declares that extension's
-//! `Option<&[u8]>` as `None` and the loader falls back to whatever DuckDB can
-//! find or fetch on its own.
+//! When a binary is absent, the generated file declares
+//! `EMBEDDED_EXTENSION: Option<&[u8]>` as `None` and the loader falls back to
+//! whatever DuckDB can find or fetch on its own.
 //!
-//! # Why `icu` is embedded and not just autoloaded
-//!
-//! `icu` is **not** statically linked into the `libduckdb` that `duckdb-rs`
-//! bundles — measured, not assumed: with autoload and autoinstall disabled and
-//! no local extension cache, `duckdb_extensions()` reports `icu` as
-//! `installed=false, NOT_INSTALLED` (while `core_functions`, by contrast,
-//! reports `STATICALLY_LINKED`).
-//!
-//! Everything that resolves the *current local date* lives in it —
-//! `CURRENT_DATE`, `today()`, the `TimeZone` setting, and even
-//! `CAST(now() AS DATE)`, which fails with "Unimplemented type for cast
-//! (TIMESTAMP WITH TIME ZONE -> DATE)" without it. There is no ICU-free
-//! spelling of "today" to fall back to, so every date-ranged dashboard query
-//! depends on this extension being present.
-//!
-//! Left to itself DuckDB autoinstalls `icu` into `$HOME/.duckdb` on first use.
-//! That is what broke v0.13.1 in the field: the shipped systemd unit sets
-//! `ProtectHome=read-only`, the install failed with
-//! `Failed to create directory "/home/pi/.duckdb": Read-only file system`, and
-//! every analytics query failed from then on — for days, with the health
-//! endpoint green. Embedding the bytes removes the network *and* the writable
-//! `$HOME` from the path entirely.
+//! DuckDB's `icu` extension is **not** embedded or loaded: time-series date
+//! windows pass station-local `DATE` / `TIMESTAMP` literals computed from
+//! `birdnet-db::clock` instead of DuckDB's `CURRENT_DATE` / `CURRENT_TIMESTAMP`,
+//! so no query requires ICU.
 //!
 //! # Why this script parses the extension footer
 //!
@@ -145,9 +122,10 @@ struct ExtensionMetadata {
 struct EmbedSpec {
     /// DuckDB's name for it, used in diagnostics and in the download hint.
     name: &'static str,
-    /// Prefix of the generated Rust constants, e.g. `EMBEDDED_ICU` yields
-    /// `EMBEDDED_ICU`, `EMBEDDED_ICU_DUCKDB_VERSION`, `EMBEDDED_ICU_VERSION`,
-    /// `EMBEDDED_ICU_PLATFORM` and `EMBEDDED_ICU_ABI`.
+    /// Prefix of the generated Rust constants, e.g. `EMBEDDED_EXTENSION` yields
+    /// `EMBEDDED_EXTENSION`, `EMBEDDED_EXTENSION_DUCKDB_VERSION`,
+    /// `EMBEDDED_EXTENSION_VERSION`, `EMBEDDED_EXTENSION_PLATFORM` and
+    /// `EMBEDDED_EXTENSION_ABI`.
     const_prefix: &'static str,
     /// Env var the release pipeline sets to point at an un-gzipped binary.
     env_var: &'static str,
@@ -158,22 +136,13 @@ struct EmbedSpec {
 }
 
 /// The extensions considered for embedding, in generated-constant order.
-const EMBEDS: [EmbedSpec; 2] = [
-    EmbedSpec {
-        name: "behavioral",
-        const_prefix: "EMBEDDED_EXTENSION",
-        env_var: "BIRDNET_BUNDLED_EXTENSION_FILE",
-        file_name: "behavioral.duckdb_extension",
-        registry: "community-extensions.duckdb.org",
-    },
-    EmbedSpec {
-        name: "icu",
-        const_prefix: "EMBEDDED_ICU",
-        env_var: "BIRDNET_BUNDLED_ICU_FILE",
-        file_name: "icu.duckdb_extension",
-        registry: "extensions.duckdb.org",
-    },
-];
+const EMBEDS: [EmbedSpec; 1] = [EmbedSpec {
+    name: "behavioral",
+    const_prefix: "EMBEDDED_EXTENSION",
+    env_var: "BIRDNET_BUNDLED_EXTENSION_FILE",
+    file_name: "behavioral.duckdb_extension",
+    registry: "community-extensions.duckdb.org",
+}];
 
 fn main() {
     let out_dir = PathBuf::from(env::var_os("OUT_DIR").expect("OUT_DIR is set by cargo"));

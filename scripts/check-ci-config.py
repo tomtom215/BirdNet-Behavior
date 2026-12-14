@@ -836,8 +836,8 @@ def check_embed_precedes_tests() -> None:
     # to read — so pin that both kinds are actually present and distinct.
     embeds = [n for n in names if n.startswith("Embed the ")]
     tests = [n for n in names if n.startswith("Run ") and "tests" in n]
-    check(len(embeds) == 2,
-          f"both extensions are embedded (found {len(embeds)}: {embeds})")
+    check(len(embeds) == 1,
+          f"the behavioral extension is embedded (found {len(embeds)}: {embeds})")
     check(len(tests) >= 3,
           f"the job runs its several test steps (found {len(tests)}: {tests})")
 

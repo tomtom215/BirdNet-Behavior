@@ -122,12 +122,11 @@ it would do (`cargo publish --workspace --dry-run`) and at these:
   and downloads ONNX Runtime. A package build does not render the in-app manual
   (`build.rs` skips it: a build script may not write into the registry source), so
   `/help` shows its "docs unavailable" panel until `BNB_HELP_DIR` points at a
-  rendered copy such as a release archive's `help/`. It also embeds neither DuckDB
-  extension (the release workflow fetches `behavioral` and `icu` and sets
-  `BIRDNET_BUNDLED_EXTENSION_FILE` / `BIRDNET_BUNDLED_ICU_FILE`; a package build
-  has no such files), so the first analytics query `INSTALL`s them into
-  `~/.duckdb`: it needs the network once and a writable home, and under the
-  shipped systemd unit (`ProtectHome=read-only`) it would fail the way v0.13.1 did.
+  rendered copy such as a release archive's `help/`. It also does not embed the
+  `behavioral` DuckDB extension (the release workflow fetches it and sets
+  `BIRDNET_BUNDLED_EXTENSION_FILE`; a package build has no such file), so
+  behavioral queries `INSTALL behavioral FROM community` into `duckdb-extensions/`
+  beside the database on first start (time-series queries need no extension).
   `README.md` says this to the reader; `--doctor` still describes the extension as
   "embedded in release binaries" on such a build.
 - **docs.rs** builds the two crates whose default features pull in the bundled
@@ -160,9 +159,9 @@ A new or removed dependency needs only a regeneration.
 ## When DuckDB or an extension moves
 
 The `duckdb` pin in the root `Cargo.toml` decides which engine ships, and the
-`behavioral` and `icu` extensions embedded in the binary must be the builds made
-for it. The engine version `v2.0.1` is written out in four files — three fetch
-URLs in `ci.yml`, two in `upgrade.yml`, the two `ddb_ver` lines in `release.yml`
+`behavioral` extension embedded in the binary must be the build made for it
+(DuckDB's `icu` extension is no longer used or embedded). The engine version
+`v2.0.1` is written out in four files — `ci.yml`, `upgrade.yml`, `release.yml`,
 and `BEHAVIORAL_EXTENSION_DUCKDB_VERSION` in the `Dockerfile` — and
 `crates/birdnet-behavioral/extension_pins.rs` pins the sha256 of each build
 (`build.rs` refuses to embed any other). `third_party/duckdb-<version>/` and its
@@ -174,32 +173,19 @@ version from the crate's middle component, `20001` being 2.0.1). Update them tog
    with no `-dev` suffix (`the_engine_names_itself_as_a_release` checks the exact
    string; `libduckdb-sys` 1.20001.0 sets `DUCKDB_VERSION` natively in
    `pragma_version.cpp`).
-3. Download each build and check it is genuine, with unsigned extensions disallowed (the
-   default). `icu` and anything else core-signed: `LOAD '/path/icu.duckdb_extension'` in a
-   `duckdb` crate connection opened with `Config::default()`, then a copy with one bit
-   changed, which must be refused. A **community** extension (`behavioral`) cannot be checked
-   that way on 2.0.0: DuckDB trusts the community keys only for a build it installed from
-   the community repository, so a path `LOAD` is refused even for the genuine file (the
-   official 2.0.0 wheel does the same). Install it instead, with a private
+3. Download each `behavioral` build and check it is genuine, with unsigned extensions
+   disallowed (the default). Because DuckDB trusts the community keys only for a build
+   installed from the community repository, install it with a private
    `extension_directory` — `INSTALL behavioral FROM community; LOAD behavioral` — and
    compare the sha256 of the installed file with the download's. Replace the rows in
    `extension_pins.rs`; its header gives the steps and says which platforms could and
    could not be checked.
 4. `cargo test -p birdnet-behavioral --all-features --lib extension_pins`, then
-   a build with `BIRDNET_BUNDLED_EXTENSION_FILE` and `BIRDNET_BUNDLED_ICU_FILE`
-   set to the new files and `BIRDNET_REQUIRE_LIVE_EXTENSION=1`. A file the table does
-   not name stops the build.
+   a build with `BIRDNET_BUNDLED_EXTENSION_FILE` set to the new file and
+   `BIRDNET_REQUIRE_LIVE_EXTENSION=1`. A file the table does not name stops the build.
 
-Release and Docker builds fail when an extension cannot be fetched; the Docker
-build takes `--build-arg BEHAVIORAL_EXTENSION_OPTIONAL=1` to build without them.
-
-**`cargo install` and the version label.** `.cargo/config.toml` is read by cargo only
-inside this tree, so a `cargo install` of the published crates compiles the engine
-with the in-source label (`v2.0.0-dev88614`). That engine looks for `icu` under the
-commit hash, and neither registry serves a build there (both answered 404 for
-`d54cbbe3df`, 2026-10-28), so its first-use `INSTALL` cannot succeed and the dashboards
-that need today's date stay empty. Do not publish the crates until either the upstream
-`duckdb` crate carries the release label or the install notes say so.
+Release and Docker builds fail when the extension cannot be fetched; the Docker
+build takes `--build-arg BEHAVIORAL_EXTENSION_OPTIONAL=1` to build without it.
 
 ## What each workflow emits
 

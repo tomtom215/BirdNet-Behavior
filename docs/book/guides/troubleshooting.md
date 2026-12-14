@@ -191,9 +191,9 @@ journalctl -u birdnet-behavior --no-pager | grep -i 'duckdb": Read-only'
 # Failed to create directory "/home/pi/.duckdb": Read-only file system
 ```
 
-Every dashboard query filters on a look-back window, which reaches DuckDB as `detection_date >= CURRENT_DATE - INTERVAL n DAYS`. `CURRENT_DATE` lives in DuckDB's ICU extension, as does every other way to name the current local date. Before the fix below, ICU was fetched at run time, into `$HOME/.duckdb`; the shipped systemd unit sets `ProtectHome=read-only`, so that write failed and every date-ranged query failed with it. The web layer renders a query error as a cached "temporarily unavailable" fragment, which is why nothing surfaced as an error.
+Every dashboard query used to filter on a look-back window using DuckDB's `CURRENT_DATE`, which lives in DuckDB's ICU extension. On 0.13.1, ICU was fetched at run time into `$HOME/.duckdb`; the shipped systemd unit sets `ProtectHome=read-only`, so that write failed and every date-ranged query failed with it. The web layer renders a query error as a cached "temporarily unavailable" fragment, which is why nothing surfaced as an error.
 
-**Fixed in versions after 0.13.1**, two ways over: DuckDB's extension directory now sits beside the analytics database inside the data directory, and the ICU binary is embedded in the release binary, so nothing is downloaded and `$HOME` is never touched. Upgrading is the fix, and `birdnet-behavior --verify-extension` now also runs the date-window query the dashboards open with, so it answers this too (including under `unshare -rn` / `--network none`).
+**Fixed in versions after 0.13.1**: DuckDB's extension directory sits beside the analytics database inside the data directory, and current builds no longer load or embed ICU at all — date-window queries pass station-local `DATE`/`TIMESTAMP` literals computed from the system clock (matching SQLite) and run purely on DuckDB core with implicit autoloading disabled. Upgrading is the fix, and `birdnet-behavior --verify-extension` runs the date-window query the dashboards open with, so it confirms this directly (including under `unshare -rn` / `--network none`).
 
 If you are stuck on 0.13.1 and cannot upgrade yet, pointing `HOME` at the data directory — the one place the unit already allows writes — restores analytics at once:
 

@@ -17,17 +17,18 @@ use tempfile::TempDir;
 fn two_years_daily() -> (AnalyticsDb, TempDir) {
     let dir = TempDir::new().expect("temp dir");
     let db = AnalyticsDb::open(&dir.path().join("ts.duckdb")).expect("open analytics db");
+    let today = birdnet_timeseries::queries::today_sql();
     db.conn()
-        .execute_batch(
+        .execute_batch(&format!(
             "INSERT INTO detections (Date, Time, Sci_Name, Com_Name, Confidence,
                  Lat, Lon, Cutoff, Week, Sens, Overlap, File_Name, detected_at_utc)
              SELECT strftime(d, '%Y-%m-%d'), '06:00:00', 'Turdus merula', 'Eurasian Blackbird',
                     0.9, 51.5, -0.1, 0.7, 1, 1.0, 0.0, 'rec.wav',
                     epoch(d + INTERVAL 6 HOUR)
-               FROM range(CAST(CURRENT_DATE - INTERVAL 800 DAY AS TIMESTAMP),
-                          CAST(CURRENT_DATE + INTERVAL 1 DAY AS TIMESTAMP),
-                          INTERVAL 1 DAY) t(d)",
-        )
+               FROM range(CAST({today} - INTERVAL 800 DAY AS TIMESTAMP),
+                          CAST({today} + INTERVAL 1 DAY AS TIMESTAMP),
+                          INTERVAL 1 DAY) t(d)"
+        ))
         .expect("seed");
     (db, dir)
 }
@@ -60,17 +61,18 @@ fn every_week_compared_finds_the_same_week_last_year() {
 fn a_week_with_no_prior_year_has_no_delta() {
     let dir = TempDir::new().expect("temp dir");
     let store = AnalyticsDb::open(&dir.path().join("ts.duckdb")).expect("open analytics db");
+    let today = birdnet_timeseries::queries::today_sql();
     store
         .conn()
-        .execute_batch(
+        .execute_batch(&format!(
             "INSERT INTO detections (Date, Time, Sci_Name, Com_Name, Confidence,
                  Lat, Lon, Cutoff, Week, Sens, Overlap, File_Name, detected_at_utc)
              SELECT strftime(d, '%Y-%m-%d'), '06:00:00', 'Turdus merula', 'Eurasian Blackbird',
                     0.9, 51.5, -0.1, 0.7, 1, 1.0, 0.0, 'rec.wav', epoch(d + INTERVAL 6 HOUR)
-               FROM range(CAST(CURRENT_DATE - INTERVAL 20 DAY AS TIMESTAMP),
-                          CAST(CURRENT_DATE + INTERVAL 1 DAY AS TIMESTAMP),
-                          INTERVAL 1 DAY) t(d)",
-        )
+               FROM range(CAST({today} - INTERVAL 20 DAY AS TIMESTAMP),
+                          CAST({today} + INTERVAL 1 DAY AS TIMESTAMP),
+                          INTERVAL 1 DAY) t(d)"
+        ))
         .expect("seed");
     let ts = TimeSeriesDb::new(store.conn()).expect("executor");
     let rows = ts

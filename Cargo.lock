@@ -681,6 +681,7 @@ version = "0.19.0"
 dependencies = [
  "birdnet-behavioral",
  "birdnet-core",
+ "birdnet-db",
  "duckdb",
  "rusqlite",
  "serde",

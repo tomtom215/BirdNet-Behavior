@@ -101,23 +101,20 @@ jobs:
       - name: Verify install.sh is in sync with installer/lib
         run: bash installer/build.sh --check
 
-      - name: Fetch the DuckDB extensions the release embeds
-        # The same two downloads release.yml makes, so the candidate is built
-        # the way the shipped binary is. Best-effort there, best-effort here.
+      - name: Fetch the DuckDB extension the release embeds
+        # The same download release.yml makes, so the candidate is built the way
+        # the shipped binary is.
         shell: bash
         run: |
           set -eu
-          for ext in "community-extensions.duckdb.org/v2.0.1/linux_amd64/behavioral BIRDNET_BUNDLED_EXTENSION_FILE" \
-                     "extensions.duckdb.org/v2.0.1/linux_amd64/icu BIRDNET_BUNDLED_ICU_FILE"; do
-            set -- $ext
-            tmp="$RUNNER_TEMP/$(basename "$1").duckdb_extension"
-            if curl -fsSL --retry 3 --max-time 180 -o "${tmp}.gz" "https://$1.duckdb_extension.gz"; then
-              gunzip -f "${tmp}.gz"
-              echo "$2=$tmp" >> "$GITHUB_ENV"
-            else
-              echo "::warning::could not fetch https://$1.duckdb_extension.gz"
-            fi
-          done
+          tmp="$RUNNER_TEMP/behavioral.duckdb_extension"
+          url="https://community-extensions.duckdb.org/v2.0.1/linux_amd64/behavioral.duckdb_extension.gz"
+          if curl -fsSL --retry 3 --max-time 180 -o "${tmp}.gz" "$url"; then
+            gunzip -f "${tmp}.gz"
+            echo "BIRDNET_BUNDLED_EXTENSION_FILE=$tmp" >> "$GITHUB_ENV"
+          else
+            echo "::warning::could not fetch $url"
+          fi
 
       - name: Build the release binary
         run: cargo build --release --locked --features analytics --bin birdnet-behavior

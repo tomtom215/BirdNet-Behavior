@@ -20,6 +20,7 @@ description = "DuckDB time-series analytics for bird detection temporal patterns
 analytics = ["dep:duckdb"]
 
 [dependencies]
+birdnet-db.workspace = true
 duckdb = { workspace = true, optional = true }
 serde.workspace = true
 

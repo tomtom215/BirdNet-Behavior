@@ -180,7 +180,7 @@ pub struct MovingAverage {
     /// Window width in days, the day itself included (default: 7).
     pub window_days: u32,
     /// First date reported, interpolated **raw** into the SQL so it may be a
-    /// `DuckDB` expression (e.g. `CURRENT_DATE - INTERVAL 90 DAYS`). Because it
+    /// `DuckDB` expression (e.g. `DATE '2026-12-14' - INTERVAL 90 DAYS`). Because it
     /// is not quoted/escaped, callers MUST only pass trusted input or a value
     /// already validated and quoted at the trust boundary — never a raw HTTP
     /// parameter. (The web layer validates to `YYYY-MM-DD` and quotes it.)
@@ -203,7 +203,7 @@ impl Default for MovingAverage {
     fn default() -> Self {
         Self {
             window_days: 7,
-            from_date: Some("CURRENT_DATE - INTERVAL 90 DAYS".into()),
+            from_date: Some(format!("{} - INTERVAL 90 DAYS", super::today_sql())),
             to_date: None,
             species: None,
             has_effort_ledger: false,
@@ -215,6 +215,7 @@ impl QueryPlan for MovingAverage {
     fn sql(&self) -> String {
         let n = self.window_days.max(1);
         let lead = n - 1;
+        let today = super::today_sql();
         let station_start = "(SELECT MIN(detection_date) FROM detections_ts)::TIMESTAMP";
         let spine_start = self.from_date.as_ref().map_or_else(
             || station_start.to_string(),
@@ -235,8 +236,8 @@ impl QueryPlan for MovingAverage {
         // Exclusive end: the day after `to_date`, and never past the start of
         // today.
         let spine_end = self.to_date.as_ref().map_or_else(
-            || "CURRENT_DATE::TIMESTAMP".to_string(),
-            |t| format!("LEAST(({t})::DATE::TIMESTAMP + INTERVAL 1 DAY, CURRENT_DATE::TIMESTAMP)"),
+            || format!("{today}::TIMESTAMP"),
+            |t| format!("LEAST(({t})::DATE::TIMESTAMP + INTERVAL 1 DAY, {today}::TIMESTAMP)"),
         );
         let species = self.species.as_ref().map_or_else(String::new, |sp| {
             format!("AND Com_Name = '{}'", sp.replace('\'', "''"))
@@ -344,6 +345,7 @@ impl Default for YearOverYear {
 impl QueryPlan for YearOverYear {
     fn sql(&self) -> String {
         let back = self.weeks.saturating_sub(1);
+        let today = super::today_sql();
         let effort = effort_ctes(self.has_effort_ledger);
         let listened = listened(&effort_seconds("d.day"), "l.typical");
         // One row per week, for the `weeks` weeks ending with the one
@@ -372,10 +374,10 @@ station AS (
 weeks AS (
     SELECT
         range AS week_start,
-        LEAST(range + INTERVAL 7 DAY, CURRENT_DATE::TIMESTAMP) AS week_end
+        LEAST(range + INTERVAL 7 DAY, {today}::TIMESTAMP) AS week_end
     FROM range(
-        date_trunc('week', CURRENT_DATE - INTERVAL 1 DAY)::TIMESTAMP - INTERVAL {back} WEEK,
-        CURRENT_DATE::TIMESTAMP,
+        date_trunc('week', {today} - INTERVAL 1 DAY)::TIMESTAMP - INTERVAL {back} WEEK,
+        {today}::TIMESTAMP,
         INTERVAL 7 DAY
     )
 ),
@@ -414,7 +416,7 @@ listened_days AS (
         SELECT CAST(range AS DATE) AS day
         FROM range(
             GREATEST((SELECT MIN(prior_start) FROM spans), (SELECT first_day FROM station)),
-            CURRENT_DATE::TIMESTAMP,
+            {today}::TIMESTAMP,
             INTERVAL 1 DAY
         )
     ) d
@@ -536,6 +538,7 @@ impl QueryPlan for AnomalyDetection {
         // deviation of zero, an undefined z, and flagged any change at all as
         // `high` beside a blank z-score.
         let min_history = window.clamp(1, MIN_BASELINE_DAYS);
+        let today = super::today_sql();
         let effort = effort_ctes(self.has_effort_ledger);
         let seconds = effort_seconds("s.detection_date");
         let listened = listened("effort_seconds", "typical");
@@ -545,15 +548,15 @@ impl QueryPlan for AnomalyDetection {
 counts AS (
     SELECT detection_date, COUNT(*) AS n
     FROM detections_ts
-    WHERE detection_date >= CURRENT_DATE - INTERVAL {lookback} DAYS
-      AND detection_date < CURRENT_DATE
+    WHERE detection_date >= {today} - INTERVAL {lookback} DAYS
+      AND detection_date < {today}
     GROUP BY detection_date
 ),
 spine AS (
     SELECT CAST(range AS DATE) AS detection_date
     FROM range(
         (SELECT MIN(detection_date) FROM counts)::TIMESTAMP,
-        CURRENT_DATE::TIMESTAMP,
+        {today}::TIMESTAMP,
         INTERVAL 1 DAY
     )
 ),
