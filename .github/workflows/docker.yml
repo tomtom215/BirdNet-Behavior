@@ -65,6 +65,7 @@ on:
       - "Dockerfile"
       - ".dockerignore"
       - "docker/**"
+      - "tools/ci/fetch-duckdb-extension.sh"
       - ".github/workflows/docker.yml"
   workflow_dispatch:
     inputs:

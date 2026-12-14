@@ -16,12 +16,26 @@
 //! build refuses to embed an extension whose digest is not in [`PINS`], and
 //! refuses one whose digest differs from its pin.
 //!
+//! # Where builds get the files
+//!
+//! From the assets of this repository's `duckdb-extensions` release, through
+//! `tools/ci/fetch-duckdb-extension.sh`, which reads the table below. Not from
+//! DuckDB's registries: those serve only the newest build of an extension under
+//! each `<engine version>/<platform>/` path, so when `behavioral` v0.12.0 replaced
+//! v0.11.0 there on 2026-12-14, the pinned file was gone and `main` stopped
+//! building with no commit to blame. The assets, decompressed, are the registry's
+//! own signed files. Never replace or delete one: older commits still fetch it.
+//!
 //! # Updating
 //!
 //! When the bundled DuckDB version moves (the `duckdb` pin in the root
-//! `Cargo.toml`), or DuckDB republishes a build:
+//! `Cargo.toml`), or a newer build is wanted. A new file in the registry is not
+//! by itself a reason to do anything:
 //!
-//! 1. Download the new `.gz` from the registry named in `build.rs`, `gunzip` it.
+//! 1. Download the new `.gz` for each platform in the table, and `gunzip -k` it:
+//!    `https://community-extensions.duckdb.org/<engine version>/<platform>/behavioral.duckdb_extension.gz`.
+//!    Not the `duckdb-behavioral` repository's release archives: the v0.12.0
+//!    `linux_amd64` one is another build, unsigned.
 //! 2. Check it is genuine: load it into a DuckDB of the *same version* with
 //!    unsigned extensions disallowed (the default). The signature is verified
 //!    against the keys built into that DuckDB, so this is the one step that is
@@ -34,6 +48,16 @@
 //! 3. Take `sha256sum` of the *decompressed* file, and the footer fields
 //!    (`build.rs` prints them as `embedding <name> <version> (<abi> ABI, version
 //!    target <target>, <platform>)`), and edit [`PINS`].
+//! 4. Rename each `.gz` to
+//!    `<name>-<extension version>-<platform>-<first 12 digits of the sha256>.duckdb_extension.gz`
+//!    in an empty directory, and check the directory against the table:
+//!    `DUCKDB_EXTENSION_MIRROR=file://<directory> tools/ci/fetch-duckdb-extension.sh --check`
+//!    (a pin that did not move reports "could not fetch" unless its file is there too).
+//! 5. Upload them **before** merging: `gh release upload duckdb-extensions <files>`,
+//!    without `--clobber`. If an extension's dependencies or licence changed, upload
+//!    the new licence texts under a new name as well.
+//! 6. `tools/ci/fetch-duckdb-extension.sh --check` must now fetch every pin. CI runs
+//!    the same command, so a pin whose file was not uploaded fails its pull request.
 //!
 //! # What was verified when these were pinned (2026-10-28, DuckDB v2.0.0)
 //!
@@ -128,9 +152,9 @@ pub struct Pin {
     pub sha256: &'static str,
 }
 
-/// The builds this workspace will embed. Each is the file
-/// `https://<registry>/v2.0.1/<platform>/<name>.duckdb_extension.gz`
-/// decompressed; see the module header for how to add or replace one.
+/// The builds this workspace will embed, each an asset of the `duckdb-extensions`
+/// release; see the module header for how to add or replace one.
+/// `tools/ci/fetch-duckdb-extension.sh` reads this table as text, one field a line.
 pub const PINS: &[Pin] = &[
     Pin {
         name: "behavioral",

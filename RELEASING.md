@@ -160,15 +160,17 @@ A new or removed dependency needs only a regeneration.
 
 The `duckdb` pin in the root `Cargo.toml` decides which engine ships, and the
 `behavioral` extension embedded in the binary must be the build made for it
-(DuckDB's `icu` extension is no longer used or embedded). The engine version
-`v2.0.1` is written out in four files — `ci.yml`, `upgrade.yml`, `release.yml`,
-and `BEHAVIORAL_EXTENSION_DUCKDB_VERSION` in the `Dockerfile` — and
-`crates/birdnet-behavioral/extension_pins.rs` pins the sha256 of each build
-(`build.rs` refuses to embed any other). `third_party/duckdb-<version>/` and its
+(DuckDB's `icu` extension is no longer used or embedded).
+`crates/birdnet-behavioral/extension_pins.rs` is the one place that names
+those builds: it pins the sha256 of each, `build.rs` refuses to embed any other, and
+`tools/ci/fetch-duckdb-extension.sh` (which CI, the release, the upgrade test and the
+`Dockerfile` all call) fetches exactly those files from this repository's
+`duckdb-extensions` release. DuckDB's registries are not used by a build: they keep only
+the newest file. `third_party/duckdb-<version>/` and its
 README table follow the engine too (`scripts/gen-third-party-licenses.py` derives the
 version from the crate's middle component, `20001` being 2.0.1). Update them together:
 
-1. Change the version in those places.
+1. Change the `duckdb` pin.
 2. Ask the engine its own name: `SELECT version()` must print the release (`v2.0.1`),
    with no `-dev` suffix (`the_engine_names_itself_as_a_release` checks the exact
    string; `libduckdb-sys` 1.20001.0 sets `DUCKDB_VERSION` natively in
@@ -178,8 +180,9 @@ version from the crate's middle component, `20001` being 2.0.1). Update them tog
    installed from the community repository, install it with a private
    `extension_directory` — `INSTALL behavioral FROM community; LOAD behavioral` — and
    compare the sha256 of the installed file with the download's. Replace the rows in
-   `extension_pins.rs`; its header gives the steps and says which platforms could and
-   could not be checked.
+   `extension_pins.rs` and upload the files to the `duckdb-extensions` release before
+   merging; its header gives the steps and says which platforms could and could not be
+   checked.
 4. `cargo test -p birdnet-behavioral --all-features --lib extension_pins`, then
    a build with `BIRDNET_BUNDLED_EXTENSION_FILE` set to the new file and
    `BIRDNET_REQUIRE_LIVE_EXTENSION=1`. A file the table does not name stops the build.

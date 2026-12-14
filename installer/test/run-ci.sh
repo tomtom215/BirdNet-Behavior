@@ -40,6 +40,7 @@ CI_TESTS=(
     coord-parse.sh
     dockerfile-extension-target.sh
     downloads-are-https-only.sh
+    fetch-duckdb-extension.sh
     install-one-liner-is-a-release-asset.sh
     location-notice.sh
     macos-config.sh

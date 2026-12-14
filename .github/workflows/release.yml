@@ -555,21 +555,17 @@ jobs:
         shell: bash
         run: |
           set -eu
-          ddb_ver="v2.0.1"
           case "${{ matrix.target }}" in
             x86_64-*linux*)  plat="linux_amd64" ;;
             aarch64-*linux*) plat="linux_arm64" ;;
             *) plat="" ;;
           esac
           if [ -n "$plat" ]; then
-            url="https://community-extensions.duckdb.org/${ddb_ver}/${plat}/behavioral.duckdb_extension.gz"
             tmp="$RUNNER_TEMP/behavioral.duckdb_extension"
-            if curl -fsSL --retry 3 --retry-delay 2 --max-time 60 -o "${tmp}.gz" "$url"; then
-              gunzip -f "${tmp}.gz"
+            if bash tools/ci/fetch-duckdb-extension.sh behavioral "$plat" "$tmp"; then
               echo "BIRDNET_BUNDLED_EXTENSION_FILE=$tmp" >> "$GITHUB_ENV"
-              echo "embedded behavioral extension from $url"
             else
-              echo "::error::could not fetch $url; this release embeds the extension or does not ship"
+              echo "::error::no pinned behavioral extension for $plat; this release embeds it or does not ship"
               exit 1
             fi
           else

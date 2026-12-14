@@ -5,6 +5,9 @@
 //!   1. `BIRDNET_BUNDLED_EXTENSION_FILE` pointing at the file (release pipeline / CI);
 //!   2. a vendored copy under `crates/birdnet-behavioral/vendor/behavioral.duckdb_extension`.
 //!
+//! `tools/ci/fetch-duckdb-extension.sh <name> <platform> <file>` fetches the pinned
+//! build of either.
+//!
 //! When a binary is present and the `analytics` feature is enabled, the
 //! bytes are staged into `OUT_DIR` and embedded via `include_bytes!`. The
 //! runtime loader writes those bytes to a temp file and `LOAD '<path>'`s them
@@ -131,8 +134,6 @@ struct EmbedSpec {
     env_var: &'static str,
     /// File name, both for the `vendor/` fallback and for the `OUT_DIR` copy.
     file_name: &'static str,
-    /// Registry that publishes it, quoted back in the "refusing to embed" hint.
-    registry: &'static str,
 }
 
 /// The extensions considered for embedding, in generated-constant order.
@@ -141,7 +142,6 @@ const EMBEDS: [EmbedSpec; 1] = [EmbedSpec {
     const_prefix: "EMBEDDED_EXTENSION",
     env_var: "BIRDNET_BUNDLED_EXTENSION_FILE",
     file_name: "behavioral.duckdb_extension",
-    registry: "community-extensions.duckdb.org",
 }];
 
 fn main() {
@@ -190,13 +190,11 @@ fn generate(
     let meta = parse_metadata(&bytes).unwrap_or_else(|e| {
         panic!(
             "{} is not a readable DuckDB extension: {e}\n\
-             Refusing to embed it. Check that {} points at an un-gzipped `{}` downloaded from \
-             {} for the DuckDB version this workspace bundles (see the `duckdb` pin in the root \
-             Cargo.toml).",
+             Refusing to embed it. Check that {} points at an un-gzipped `{}`, as \
+             tools/ci/fetch-duckdb-extension.sh writes it.",
             src.display(),
             spec.env_var,
             spec.file_name,
-            spec.registry,
         )
     });
     // Cargo does not tell a build script which DuckDB version `libduckdb-sys`
@@ -244,9 +242,8 @@ fn generate(
             "{} is not the pinned {} {} build for {}.\n\
              expected sha256 {expected}\n\
              actual   sha256 {digest}\n\
-             Refusing to embed it: these bytes run inside the daemon. If DuckDB republished the \
-             build, verify it as `extension_pins.rs` describes and update the pin; if it did not, \
-             the download was corrupted or tampered with.",
+             Refusing to embed it: these bytes run inside the daemon. \
+             tools/ci/fetch-duckdb-extension.sh fetches the pinned build.",
             src.display(),
             spec.name,
             meta.extension_version,
@@ -255,8 +252,8 @@ fn generate(
         extension_pins::Verdict::Unpinned => panic!(
             "{} is {} {} for {} (version target {}), which `extension_pins.rs` does not pin \
              (sha256 {digest}).\n\
-             Refusing to embed an unpinned extension. After verifying it as that file \
-             describes, add it to PINS.",
+             Refusing to embed an unpinned extension. tools/ci/fetch-duckdb-extension.sh \
+             fetches the pinned build; to move the pin, follow that file's header.",
             src.display(),
             spec.name,
             meta.extension_version,

@@ -115,22 +115,16 @@ jobs:
     env:
       # Whether the extension-gated tests are allowed to skip.
       #
-      # Both extensions below are fetched from a CDN best-effort, and when the
-      # fetch failed this job used to emit `::warning::` and carry on — turning
+      # When fetching the extensions below failed, this job used to emit
+      # `::warning::` and carry on — turning
       # the gate that protects the feature this project is named for into
       # nothing, while the tick stayed green. Nothing in a green tick separates
       # "the extension loads offline" from "we never checked".
       #
-      # On `main` it is now checked or the job fails. On a pull request an
-      # upstream outage is not the contributor's problem, so skipping is still
-      # permitted — and still visible, because the skip prints a line naming
-      # what was missing rather than a silent `return`.
-      #
-      # What *is* fetched must be the build `crates/birdnet-behavioral/
-      # extension_pins.rs` pins by sha256: build.rs refuses anything else, on a
-      # pull request too. A registry that republishes an extension therefore
-      # turns this job red, which is the cue to verify the new build as that
-      # file describes and update the pin — not to skip the check.
+      # A failed fetch now fails the job on every event, and what is fetched is
+      # the build `crates/birdnet-behavioral/extension_pins.rs` pins by sha256,
+      # from this repository's own release. On `main` a gated test that skips for
+      # any other reason fails too; on a pull request it prints what was missing.
       #
       # Set here rather than by the fetch step on success: a flag the fetch
       # controls could not catch the fetch failing, which is the whole defect.
@@ -180,15 +174,20 @@ jobs:
             ${{ runner.os }}-${{ runner.arch }}-ort-
       - name: Clean incomplete cached DuckDB source unpacks
         run: bash tools/ci/clean-duckdb-sources.sh
+      - name: Every pinned DuckDB extension can be fetched
+        # The steps below use the linux_amd64 files only. This covers the rest, so
+        # a pull request that moves a pin before its file is uploaded fails here
+        # and not in the image or release build after it has merged.
+        run: bash tools/ci/fetch-duckdb-extension.sh --check
       - name: Embed the behavioral extension (offline-load coverage)
         # Fetch the community-built `behavioral` extension and point build.rs at
         # it (the same mechanism release.yml uses to embed it in the shipped
         # binary). With it embedded, every test build below carries the
         # extension bytes, so `embedded_extension_loads_when_bundled` runs its
         # real assertion — proving `LOAD behavioral` works with NO network —
-        # instead of skipping. On a pull request an unreachable CDN still lets
-        # the test skip; on `main` it fails the job, because a green tick there
-        # is a claim that the offline path was checked.
+        # instead of skipping. A failed fetch fails the job, on a pull request
+        # too: the file is this repository's own release asset, so the likely
+        # cause is a pin whose file was never uploaded.
         #
         # ## This step must come BEFORE the first `cargo test`
         #
@@ -206,9 +205,8 @@ jobs:
         #     BIRDNET_REQUIRE_LIVE_EXTENSION is set
         #     test result: FAILED. 87 passed; 2 failed
         #
-        # Not a CDN outage — the `elif` below exits 1 with its own `::error::`
-        # for that, so a failed fetch never reaches a test. The job simply
-        # asked for the extension before fetching it.
+        # Not a failed download: that stops the job here and never reaches a
+        # test. The job simply asked for the extension before fetching it.
         #
         # Fixed by order, not by relaxing the gate: the variable is untouched,
         # skips are still forbidden on `main`, and now all four test steps see
@@ -218,18 +216,9 @@ jobs:
         shell: bash
         run: |
           set -eu
-          url="https://community-extensions.duckdb.org/v2.0.1/linux_amd64/behavioral.duckdb_extension.gz"
           tmp="$RUNNER_TEMP/behavioral.duckdb_extension"
-          if curl -fsSL --retry 3 --retry-delay 2 --max-time 120 -o "${tmp}.gz" "$url"; then
-            gunzip -f "${tmp}.gz"
-            echo "BIRDNET_BUNDLED_EXTENSION_FILE=$tmp" >> "$GITHUB_ENV"
-            echo "embedded behavioral extension — offline-load test will assert"
-          elif [ -n "${BIRDNET_REQUIRE_LIVE_EXTENSION:-}" ]; then
-            echo "::error::could not fetch the behavioral extension, and this run does not permit skipping the tests that need it — re-run, or check community-extensions.duckdb.org"
-            exit 1
-          else
-            echo "::warning::could not fetch the behavioral extension; offline-load test will skip"
-          fi
+          bash tools/ci/fetch-duckdb-extension.sh behavioral linux_amd64 "$tmp"
+          echo "BIRDNET_BUNDLED_EXTENSION_FILE=$tmp" >> "$GITHUB_ENV"
       - name: Run unit tests (lib + bins, all features)
         run: cargo nextest run --workspace --all-features --lib --bins
       - name: Run integration tests (all features, incl. real-binary boot smoke test)
@@ -298,8 +287,7 @@ jobs:
           path: ${{ runner.temp }}/birdnet-model
           key: birdnet-model-ae9c42ae50e39f4d70fb1e5a90549456f8357a183450b60afb88d3f1061f8928
       - name: Fetch the BirdNET model and labels
-        # Best-effort, matching the behavioural-extension step in the test job:
-        # a CDN outage warns instead of failing the build. When the fetch *does*
+        # Best-effort: a CDN outage warns instead of failing the build. When the fetch *does*
         # succeed the tests below assert for real — which is the whole point.
         shell: bash
         run: |

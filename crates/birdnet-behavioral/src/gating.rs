@@ -59,9 +59,9 @@ pub fn skip_or_fail(what: &str, why: &str) {
         "{what} is unavailable ({why}), and BIRDNET_REQUIRE_LIVE_EXTENSION is \
          set — this run is not allowed to skip it.\n\
          \n\
-         Either the CDN fetch in CI failed (re-run, or check\n\
-         community-extensions.duckdb.org / extensions.duckdb.org), or the embed\n\
-         step stopped pointing the build at the downloaded file. Do not silence\n\
+         Either the embed step in CI stopped pointing the build at the file\n\
+         tools/ci/fetch-duckdb-extension.sh fetches, or the extension in that\n\
+         file does not load into this engine. Do not silence\n\
          this by unsetting the variable: a green tick that means \"we never\n\
          checked\" is what it exists to prevent."
     );

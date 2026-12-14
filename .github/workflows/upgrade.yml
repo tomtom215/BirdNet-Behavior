@@ -25,6 +25,7 @@ on:
       - "installer/lib/**"
       - "installer/test/upgrade-e2e.sh"
       - "scripts/upgrade-sources.sh"
+      - "tools/ci/fetch-duckdb-extension.sh"
       - "src/**"
       - "crates/**"
       - "Cargo.toml"
@@ -37,6 +38,7 @@ on:
       - "installer/lib/**"
       - "installer/test/upgrade-e2e.sh"
       - "scripts/upgrade-sources.sh"
+      - "tools/ci/fetch-duckdb-extension.sh"
       - "src/**"
       - "crates/**"
       - "Cargo.toml"
@@ -102,19 +104,14 @@ jobs:
         run: bash installer/build.sh --check
 
       - name: Fetch the DuckDB extension the release embeds
-        # The same download release.yml makes, so the candidate is built the way
-        # the shipped binary is.
+        # The same download release.yml makes, so the candidate is built
+        # the way the shipped binary is. A failure fails the job, as it does there.
         shell: bash
         run: |
           set -eu
           tmp="$RUNNER_TEMP/behavioral.duckdb_extension"
-          url="https://community-extensions.duckdb.org/v2.0.1/linux_amd64/behavioral.duckdb_extension.gz"
-          if curl -fsSL --retry 3 --max-time 180 -o "${tmp}.gz" "$url"; then
-            gunzip -f "${tmp}.gz"
-            echo "BIRDNET_BUNDLED_EXTENSION_FILE=$tmp" >> "$GITHUB_ENV"
-          else
-            echo "::warning::could not fetch $url"
-          fi
+          bash tools/ci/fetch-duckdb-extension.sh behavioral linux_amd64 "$tmp"
+          echo "BIRDNET_BUNDLED_EXTENSION_FILE=$tmp" >> "$GITHUB_ENV"
 
       - name: Build the release binary
         run: cargo build --release --locked --features analytics --bin birdnet-behavior

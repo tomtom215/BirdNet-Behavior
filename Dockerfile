@@ -157,6 +157,7 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
 COPY . .
 # Optionally fetch the matching `behavioral` DuckDB community extension and
 # embed it into the binary via build.rs, so the released station loads the
+<<<<<<< HEAD
 # extension out of the box without needing network at first run. The DuckDB
 # version is the one libduckdb-sys bundles (kept in sync with the duckdb crate
 # pin in Cargo.toml). If the download fails the build fails, unless
@@ -168,20 +169,25 @@ COPY . .
 # (v0.10.1 to v0.12.0) is a stable-C-API build (`C_STRUCT / v1.2.0`), published
 # under the paths of engines it was built for, so this path still has to name
 # the bundled engine. DuckDB's `icu` extension is not needed or embedded.
+=======
+# extension out of the box without needing network at first run. If the download
+# fails the build fails, unless BEHAVIORAL_EXTENSION_OPTIONAL is set (below);
+# with it, the variable stays unset and the image falls back to the runtime
+# LOAD / INSTALL FROM community path.
+>>>>>>> 72020533 (Fetch the pinned DuckDB extensions from this repository's own release)
 #
-# This was `v1.5.3` from the day it was written until 2026-08-08, while the
-# engine moved to 1.5.5 in b35d4f5. `ci.yml` and `release.yml` were updated;
-# this was not. The v1.5.3 URL still returns 200, so the download *succeeded*
-# and the wrong bytes were embedded silently — the fallback branch below never
-# fired. Symptom: offline `LOAD behavioral` failed on exactly the air-gapped
-# stations the embedding exists to serve, while networked ones masked it by
-# installing from the community registry instead.
+# Which builds, and from where, is not decided here: tools/ci/fetch-duckdb-extension.sh
+# reads `crates/birdnet-behavioral/extension_pins.rs` and fetches those exact files
+# from this repository's `duckdb-extensions` release.
 #
-# Two gates now stand behind this line, so it cannot rot again silently:
-# `crates/birdnet-behavioral/build.rs` refuses to embed bytes whose footer it
-# cannot parse and records what they target, and `docker.yml` boots the built
-# image with networking disabled and asserts the extension loads.
-ARG BEHAVIORAL_EXTENSION_DUCKDB_VERSION="v2.0.1"
+# This file used to name the engine version itself, and said `v1.5.3` from the day
+# it was written until 2026-08-08 while the engine moved to 1.5.5. The download
+# succeeded, the wrong bytes were embedded silently, and offline `LOAD behavioral`
+# failed on exactly the air-gapped stations the embedding exists to serve.
+#
+# `docker.yml` boots the built image with networking disabled and asserts the
+# extension loads.
+#
 # The platform whose extension builds are embedded. Empty by default, so it is
 # derived from the platform this stage builds for: BuildKit sets TARGETARCH
 # (amd64 / arm64 — DuckDB's linux_amd64 / linux_arm64), and without BuildKit
@@ -194,9 +200,9 @@ ARG BEHAVIORAL_EXTENSION_TARGET=""
 # A build that embeds the extensions (the default `analytics` feature) fails
 # when it cannot fetch them, rather than producing an image that needs the
 # network at first run — the 0.13.1 fault. Set this to 1 to build anyway, e.g.
-# where the registries are unreachable; the image then has no offline analytics.
-# Whatever *is* fetched must match the sha256 in
-# `crates/birdnet-behavioral/extension_pins.rs`, or `cargo build` refuses it.
+# where GitHub's release downloads are unreachable; the image then has no offline
+# analytics. Bytes that do not match the pinned sha256 count as not fetched, and
+# `cargo build` checks the digest again.
 ARG BEHAVIORAL_EXTENSION_OPTIONAL=""
 # The final build is `--locked`: Cargo.lock is what ships (and what cargo-deny
 # graded), so a lock that disagrees with a manifest fails the build instead of
@@ -218,18 +224,15 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
         ext_target="linux_${arch}"; \
     fi; \
     echo "embedding DuckDB behavioral extension for ${ext_target}"; \
-    url="https://community-extensions.duckdb.org/${BEHAVIORAL_EXTENSION_DUCKDB_VERSION}/${ext_target}/behavioral.duckdb_extension.gz"; \
     must_embed=""; \
     case ",${BUILD_FEATURES}," in *,analytics,*) [ -n "${BEHAVIORAL_EXTENSION_OPTIONAL}" ] || must_embed=1 ;; esac; \
-    if curl -fsSL --retry 3 --retry-delay 2 --max-time 30 -o /tmp/behavioral.duckdb_extension.gz "$url"; then \
-        gunzip -f /tmp/behavioral.duckdb_extension.gz; \
-        echo "embedding behavioral extension from $url"; \
+    if bash tools/ci/fetch-duckdb-extension.sh behavioral "$ext_target" /tmp/behavioral.duckdb_extension; then \
         export BIRDNET_BUNDLED_EXTENSION_FILE=/tmp/behavioral.duckdb_extension; \
     elif [ -n "$must_embed" ]; then \
-        echo "ERROR: behavioral extension NOT fetched ($url). This image would have no offline analytics. Retry, or pass --build-arg BEHAVIORAL_EXTENSION_OPTIONAL=1 to build without it."; \
+        echo "ERROR: behavioral extension NOT fetched for ${ext_target}. This image would have no offline analytics. Retry, or pass --build-arg BEHAVIORAL_EXTENSION_OPTIONAL=1 to build without it."; \
         exit 1; \
     else \
-        echo "WARNING: behavioral extension NOT fetched ($url) — this image has no offline analytics; docker.yml asserts against exactly this"; \
+        echo "WARNING: behavioral extension NOT fetched for ${ext_target} — this image has no offline analytics; docker.yml asserts against exactly this"; \
     fi; \
     if [ -n "${BUILD_FEATURES}" ]; then \
         cargo build --release --locked --verbose --bin birdnet-behavior --features "${BUILD_FEATURES}"; \

@@ -373,6 +373,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **A build no longer depends on which DuckDB extension the registry serves today.** The community registry
+  keeps only the newest `behavioral` build per DuckDB version, so when v0.12.0 replaced the pinned v0.11.0 on
+  2026-12-14, `main` stopped building. CI, the release, the upgrade test and the `Dockerfile` now fetch the
+  pinned files from this repository's `duckdb-extensions` release through one script,
+  `tools/ci/fetch-duckdb-extension.sh`, which refuses a file whose sha256 is not the pinned one; `build.rs`
+  still checks it again. A failed fetch now fails CI on pull requests and the upgrade test as well. The
+  Docker build argument `BEHAVIORAL_EXTENSION_DUCKDB_VERSION` is gone.
 - **A species whose common name changed with the classifier was two species in the behavioural and time-series
   analytics.** *Turdus merula* is "Eurasian Blackbird" to V2.4 and "Common Blackbird" to V3.0 (1,075 of the
   6,203 species both name differ), and the DuckDB queries group by that name: a resident blackbird read as two regular visitors, richness counted it twice on
