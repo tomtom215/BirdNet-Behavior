@@ -2850,4 +2850,104 @@ mod tests {
             .expect("DuckDB CHECKPOINT succeeds");
         state.checkpoint_for_shutdown();
     }
+
+    #[cfg(feature = "analytics")]
+    #[test]
+    fn empty_sqlite_does_not_diverge_from_analytics_and_heals_stale_duckdb() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("birds.db");
+        let analytics_path = dir.path().join("analytics.duckdb");
+
+        // 1. Fresh empty SQLite + fresh DuckDB: both stores agree at (0, 0, 0)
+        //    and no day fingerprints disagree.
+        {
+            let state = AppState::new_with_analytics(db_path.clone(), &analytics_path).unwrap();
+            let sqlite_rows = state
+                .with_read_db(birdnet_db::sqlite::detection_count)
+                .unwrap();
+            let olap_rows = state
+                .with_analytics_read(birdnet_behavioral::connection::AnalyticsDb::detection_count)
+                .expect("analytics enabled")
+                .unwrap();
+            assert_eq!(sqlite_rows, 0);
+            assert_eq!(olap_rows, 0);
+            state.checkpoint_for_shutdown();
+        }
+
+        // 2. Reopening an empty pair stays in parity (no drift): directly
+        //    check the startup drift signals (`sync_from_sqlite`, count tuple,
+        //    and `days_out_of_step`) before reopening `AppState`.
+        {
+            let conn = birdnet_db::sqlite::open_or_create(&db_path).unwrap();
+            let adb = birdnet_behavioral::connection::AnalyticsDb::open(&analytics_path).unwrap();
+            assert_eq!(adb.sync_from_sqlite(&conn).unwrap(), 0);
+            let sqlite_counts = (
+                u64::try_from(birdnet_db::sqlite::detection_count(&conn).unwrap()).unwrap(),
+                birdnet_db::sqlite::rejected_detection_count(&conn).unwrap(),
+                birdnet_db::sqlite::unstamped_detection_count(&conn).unwrap(),
+            );
+            let olap_counts = (
+                adb.detection_count().unwrap(),
+                adb.rejected_detection_count().unwrap(),
+                adb.unstamped_detection_count().unwrap(),
+            );
+            assert_eq!(sqlite_counts, (0, 0, 0));
+            assert_eq!(
+                sqlite_counts, olap_counts,
+                "empty SQLite and empty DuckDB must agree so startup never triggers a false rebuild"
+            );
+            assert!(
+                adb.days_out_of_step(&conn).unwrap().is_empty(),
+                "empty stores must report zero out-of-step days"
+            );
+        }
+        {
+            let state = AppState::new_with_analytics(db_path.clone(), &analytics_path).unwrap();
+            let olap_counts = state
+                .with_analytics_read(|adb| {
+                    Ok::<_, birdnet_behavioral::connection::AnalyticsError>((
+                        adb.detection_count()?,
+                        adb.rejected_detection_count()?,
+                        adb.unstamped_detection_count()?,
+                    ))
+                })
+                .expect("analytics enabled")
+                .unwrap();
+            assert_eq!(olap_counts, (0, 0, 0));
+            state.checkpoint_for_shutdown();
+        }
+
+        // 3. Stale DuckDB rows beside an empty SQLite DB (e.g., after an
+        //    external reset of birds.db): startup detects the real divergence
+        //    and rebuilds DuckDB back down to 0 rows.
+        {
+            let adb = birdnet_behavioral::connection::AnalyticsDb::open(&analytics_path).unwrap();
+            for (time, file) in [("08:00:00", "a.wav"), ("08:01:00", "b.wav")] {
+                adb.insert_detection(&birdnet_behavioral::connection::LiveDetection {
+                    date: "2026-05-01",
+                    time,
+                    sci_name: "Turdus merula",
+                    com_name: "Common Blackbird",
+                    confidence: 0.9,
+                    file_name: file,
+                    detected_at_utc: Some(1_777_622_400),
+                    ..Default::default()
+                })
+                .unwrap();
+            }
+            assert_eq!(adb.detection_count().unwrap(), 2);
+        }
+        {
+            let state = AppState::new_with_analytics(db_path, &analytics_path).unwrap();
+            let olap_rows = state
+                .with_analytics_read(birdnet_behavioral::connection::AnalyticsDb::detection_count)
+                .expect("analytics enabled")
+                .unwrap();
+            assert_eq!(
+                olap_rows, 0,
+                "stale DuckDB rows must be reconciled to 0 when SQLite is empty"
+            );
+            state.checkpoint_for_shutdown();
+        }
+    }
 }
