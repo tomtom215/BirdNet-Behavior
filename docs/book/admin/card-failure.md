@@ -9,10 +9,10 @@ The commands below are for a bare-metal install. A Docker station keeps its data
 | Backup | How it is made | Holds | Where it lives |
 |---|---|---|---|
 | **Snapshot** | Automatically, every 7 days by default (`BACKUP_SCHEDULE`); 14 kept | The database only | `backups/` beside `birds.db`, **on the same card**: it dies with it |
-| **Full backup** | You press **Download full backup** on **Settings → Data** (`/station/data`) | The database (a consistent snapshot), the `recordings/` folder with every clip, and a `birdnet.conf` only if one sits beside the database | Wherever you saved the download. It is not encrypted |
+| **Full backup** | You press **Download full backup** on **Settings → Data** (`/station/data`) | The database (a consistent snapshot), the `recordings/` folder with every clip, and the active `birdnet.conf` | Wherever you saved the download. It is not encrypted |
 | **Offsite copy** | Automatically with each snapshot, once `OFFSITE_BACKUP` is set ([Offsite backups](./backups.md#offsite-backups)) | The database only, encrypted with `OFFSITE_PASSPHRASE` | Your bucket or SSH server |
 
-The configuration file is in **none** of them on a standard install. The full backup takes `birdnet.conf` from the folder that holds the database, but the bare-metal installer writes the configuration to `/etc/birdnet/birdnet.conf` and the database to `~/BirdNet-Behavior/birds.db` of the service's account, and the Docker image does not keep one beside the database either. Offsite copies carry no recordings.
+Offsite copies carry the database only — neither recordings nor `birdnet.conf`. Full backups carry the active `birdnet.conf` (from `--config`, such as `/etc/birdnet/birdnet.conf`, falling back to a `birdnet.conf` beside the database).
 
 ### What comes back with the database
 
@@ -25,9 +25,9 @@ The database is more than the detections. Restoring it brings back:
 
 Because it holds those credentials, treat a full backup like a password file: it is a plain `.tar.gz`.
 
-### What no backup holds
+### What offsite copies do not hold
 
-- **The configuration file**, and with it everything that is only there: the admin password the installer generated (`CADDY_PWD`), the offsite settings and their secrets (`OFFSITE_PASSPHRASE`, `OFFSITE_S3_SECRET_KEY` and the rest), the API token (`BNB_API_TOKEN`), and any other key you set only in the file.
+- **The configuration file** (it is in a **full backup**, not in snapshots or offsite copies), and with it everything that is only there: the admin password the installer generated (`CADDY_PWD`), the offsite settings and their secrets (`OFFSITE_PASSPHRASE`, `OFFSITE_S3_SECRET_KEY` and the rest), the API token (`BNB_API_TOKEN`), and any other key you set only in the file.
 - **The SSH key** an SFTP or rsync offsite copy logs in with, if you keep it in the data folder as [Offsite backups](./backups.md#to-an-ssh-server) suggests.
 - **The model files.** The installer downloads them again.
 - **The analytics copy** (`analytics.db`). At start the station compares it with the database and rebuilds the days that differ, so it follows a restored database by itself.
@@ -74,7 +74,7 @@ Before the card fails, keep these somewhere that is not the station:
 ## What cannot be recovered
 
 - **The station's own snapshots.** They were on the card.
-- **The configuration file.** No backup the station makes holds it on a standard install, and there is no command that restores one. A full backup that does contain a `birdnet.conf` is unpacked beside the database, where the station does not read its configuration from.
+- **The configuration file, without a full backup.** Snapshots and offsite copies hold the database only. When you restore a full backup on a bare-metal systemd host where `/etc/birdnet/birdnet.conf` is root-owned, the station saves the restored `birdnet.conf` beside `birds.db` (mode `0600`) for you to apply with `sudo birdnet-behavior --apply-config <path>`.
 - **Recordings, without a full backup.** Offsite copies are the database only.
 - **An offsite copy, without its passphrase.** It is not stored anywhere but the configuration file, and nothing can derive it.
 - **Restoring an offsite copy from the browser.** There is no screen for it; it is the command line in step 4 or nothing.
