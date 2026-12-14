@@ -24,15 +24,16 @@ const NEW: &str = "Eurasian Blackbird";
 fn store(before: &str) -> (tempfile::TempDir, AnalyticsDb) {
     let dir = tempfile::tempdir().expect("tempdir");
     let db = AnalyticsDb::open(&dir.path().join("a.duckdb")).expect("open");
+    let today = birdnet_timeseries::queries::today_sql();
     db.conn()
         .execute_batch(&format!(
             "INSERT INTO detections (Date, Time, Sci_Name, Com_Name, Confidence, detected_at_utc)
              SELECT strftime(d, '%Y-%m-%d'), time, sci,
                     CASE WHEN sci = 'Turdus merula'
-                          AND (d < CURRENT_DATE - 2 OR (d = CURRENT_DATE - 2 AND time < '05:15:00'))
+                          AND (d < {today} - 2 OR (d = {today} - 2 AND time < '05:15:00'))
                          THEN '{before}' ELSE com END,
                     0.9, epoch(CAST(strftime(d, '%Y-%m-%d') || ' ' || time AS TIMESTAMP))
-               FROM (SELECT CURRENT_DATE - CAST(i AS INTEGER) AS d FROM range(1, 61) r(i)),
+               FROM (SELECT {today} - CAST(i AS INTEGER) AS d FROM range(1, 61) r(i)),
                     (VALUES ('05:00:00', 'Erithacus rubecula', 'European Robin'),
                             ('05:10:00', 'Turdus merula', '{NEW}'),
                             ('05:20:00', 'Turdus merula', '{NEW}')) v(time, sci, com);"
@@ -50,11 +51,14 @@ fn text<T: Debug, E: Debug>(answer: Result<Vec<T>, E>) -> String {
 /// Each query's answer on `db`, when the blackbird is asked for as `asked`.
 fn answers(db: &AnalyticsDb, asked: &str) -> Vec<(&'static str, String)> {
     let ts = TimeSeriesDb::new(db.conn()).expect("executor");
+    let today = birdnet_timeseries::queries::today_sql();
     let day: String = db
         .conn()
-        .query_row("SELECT strftime(CURRENT_DATE - 2, '%Y-%m-%d')", [], |r| {
-            r.get(0)
-        })
+        .query_row(
+            &format!("SELECT strftime({today} - 2, '%Y-%m-%d')"),
+            [],
+            |r| r.get(0),
+        )
         .expect("date");
     let hourly = |species: Option<&str>| HourlyParams {
         lookback_days: 70,

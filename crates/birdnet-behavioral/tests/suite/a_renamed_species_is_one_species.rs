@@ -286,3 +286,125 @@ fn the_name_is_the_newest_one_that_can_be_placed() {
     // A name the station has never stored is handed back as it was asked.
     assert_eq!(db.current_name("Hoopoe").expect("name"), "Hoopoe");
 }
+
+/// `sessionize` must partition by the same canonical `Com_Name` that the outer
+/// query groups by. Partitioning by `Sci_Name` had two failure modes:
+/// - rows with empty `Sci_Name = ''` shared one partition, so one unknown
+///   label bridged a gap longer than `gap_minutes` for another;
+/// - two different `Sci_Name`s carrying the same `Com_Name` each started at
+///   `session_id = 1`, and outer `GROUP BY species, session_id` fused two
+///   detections a year apart into one multi-year session.
+#[test]
+fn sessionize_partitions_by_canonical_common_name() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut db = AnalyticsDb::open(&dir.path().join("s.duckdb")).expect("open");
+    db.load_extension().expect("the behavioral extension loads");
+    insert(
+        &db,
+        "SELECT * FROM (VALUES
+            (DATE '2025-06-01', '12:00:00', '', 'Unknown A'),
+            (DATE '2025-06-01', '12:20:00', '', 'Unknown B'),
+            (DATE '2025-06-01', '12:40:00', '', 'Unknown A'),
+            (DATE '2025-06-01', '12:00:00', 'Genus alpha', 'Shared Finch'),
+            (DATE '2026-06-01', '12:00:00', 'Genus beta', 'Shared Finch')) v(day, time, sci, com)",
+    );
+    let sessions = db
+        .sessionize(&SessionizeParams {
+            gap_minutes: 30,
+            limit: 100,
+            ..SessionizeParams::default()
+        })
+        .expect("sessionize");
+
+    let unknown_a: Vec<_> = sessions
+        .iter()
+        .filter(|s| s.species == "Unknown A")
+        .collect();
+    assert_eq!(
+        unknown_a.len(),
+        2,
+        "Unknown A detections 40 min apart must be 2 sessions (Unknown B must not bridge them): {unknown_a:?}"
+    );
+    assert!(
+        unknown_a
+            .iter()
+            .all(|s| s.detection_count == 1 && s.duration_secs == 0)
+    );
+
+    let shared: Vec<_> = sessions
+        .iter()
+        .filter(|s| s.species == "Shared Finch")
+        .collect();
+    assert_eq!(
+        shared.len(),
+        2,
+        "Shared Finch detections a year apart must be 2 sessions, not fused on session_id=1: {shared:?}"
+    );
+    assert!(
+        shared
+            .iter()
+            .all(|s| s.detection_count == 1 && s.duration_secs == 0)
+    );
+}
+
+/// Batched `current_names` agrees with per-name `current_name` across empty,
+/// singleton, duplicate, unknown, quoted, scientific, name-reuse, and
+/// `exclude_imports` inputs — in input order, in a single scan of
+/// `detections_ts`.
+#[test]
+fn current_names_matches_current_name_across_edge_cases() {
+    let (_dir, db) = store(OLD);
+    db.conn()
+        .execute_batch(
+            "INSERT INTO detections (Date, Time, Sci_Name, Com_Name, Confidence, detected_at_utc, import_batch_id)
+             VALUES
+                ('2025-05-01', '06:00:00', 'Troglodytes obrieni', 'O''Brien''s Wren', 0.9, 1746079200, NULL),
+                ('2025-05-01', '06:01:00', 'Alpha former', 'Reused Name', 0.9, 1746079260, NULL),
+                ('2025-05-02', '06:01:00', 'Alpha former', 'Alpha Renamed', 0.9, 1746165660, NULL),
+                ('2025-05-02', '06:02:00', 'Beta current', 'Reused Name', 0.9, 1746165720, NULL),
+                ('2025-06-20', '06:00:00', 'Turdus merula', 'Imported Blackbird', 0.9, 1750400000, 1)",
+        )
+        .expect("seed");
+
+    assert_eq!(db.current_names(&[]).expect("empty"), Vec::<String>::new());
+    assert_eq!(
+        db.current_names(&[OLD.to_owned()]).expect("one"),
+        vec!["Imported Blackbird".to_owned()]
+    );
+
+    let asked: Vec<String> = [
+        OLD,
+        NEW,
+        "Turdus merula",
+        "Hoopoe",
+        OLD,
+        "O'Brien's Wren",
+        "Reused Name",
+        "Alpha former",
+        "Beta current",
+    ]
+    .into_iter()
+    .map(str::to_owned)
+    .collect();
+
+    let single: Vec<String> = asked
+        .iter()
+        .map(|s| db.current_name(s).expect("single"))
+        .collect();
+    let batch = db.current_names(&asked).expect("batch");
+    assert_eq!(batch, single);
+    // Current owner of "Reused Name" wins over the species that used to carry it.
+    assert_eq!(batch[6], "Reused Name");
+    assert_eq!(batch[7], "Alpha Renamed");
+
+    // Excluding imports hides the later imported rename for BOTH single and batch.
+    db.set_exclude_imports(true).expect("exclude imports");
+    let single_no_imports: Vec<String> = asked
+        .iter()
+        .map(|s| db.current_name(s).expect("single"))
+        .collect();
+    let batch_no_imports = db.current_names(&asked).expect("batch");
+    assert_eq!(batch_no_imports, single_no_imports);
+    assert_eq!(batch_no_imports[0], NEW);
+    assert_eq!(batch_no_imports[2], NEW);
+}

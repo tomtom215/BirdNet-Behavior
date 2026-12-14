@@ -114,9 +114,26 @@ impl AnalyticsDb {
         Ok(found.unwrap_or_else(|| asked.to_owned()))
     }
 
-    /// [`Self::current_name`] of each of `asked`, in order.
-    fn current_names(&self, asked: &[String]) -> Result<Vec<String>, AnalyticsError> {
-        asked.iter().map(|s| self.current_name(s)).collect()
+    /// [`Self::current_name`] of each of `asked`, in order, resolved in a
+    /// single scan of `detections_ts`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the query fails.
+    pub fn current_names(&self, asked: &[String]) -> Result<Vec<String>, AnalyticsError> {
+        match asked {
+            [] => Ok(Vec::new()),
+            [one] => self.current_name(one).map(|n| vec![n]),
+            many => {
+                let sql = queries::current_names_sql(many.len());
+                let mut stmt = self.conn.prepare(&sql)?;
+                let rows = stmt.query_map(
+                    duckdb::params_from_iter(many.iter().map(String::as_str)),
+                    |r| r.get::<_, String>(0),
+                )?;
+                rows.map(|r| r.map_err(AnalyticsError::from)).collect()
+            }
+        }
     }
 
     /// Execute a sessionize query.

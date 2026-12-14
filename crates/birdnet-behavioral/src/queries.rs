@@ -139,6 +139,36 @@ pub const CURRENT_NAME: &str = "SELECT Com_Name FROM detections_ts
 WHERE $1 IN (Com_Name, stored_name, Sci_Name)
 ORDER BY Com_Name = $1 DESC, Com_Name LIMIT 1";
 
+/// Build parameterized SQL resolving `count` species names against
+/// [`CREATE_DETECTIONS_TS_VIEW`] in one scan of `detections_ts`, preserving
+/// input order (`$1`..`$count`). Unseen names come back unchanged.
+///
+/// Semantically identical to running [`CURRENT_NAME`] once per element without
+/// re-scanning `detections_ts` `N` times.
+#[must_use]
+pub fn current_names_sql(count: usize) -> String {
+    debug_assert!(count > 0, "caller handles empty slice without querying");
+    let mut values = String::new();
+    for i in 0..count {
+        if i > 0 {
+            values.push_str(", ");
+        }
+        let _ = write!(values, "({i}, ${})", i + 1);
+    }
+    format!(
+        "WITH asked(idx, name) AS (VALUES {values}),
+             names AS (SELECT DISTINCT Com_Name, stored_name, Sci_Name FROM detections_ts)
+         SELECT COALESCE(
+             first(n.Com_Name ORDER BY CASE WHEN n.Com_Name = a.name THEN 0 ELSE 1 END, n.Com_Name),
+             a.name
+         )
+         FROM asked a
+         LEFT JOIN names n ON a.name IN (n.Com_Name, n.stored_name, n.Sci_Name)
+         GROUP BY a.idx, a.name
+         ORDER BY a.idx"
+    )
+}
+
 /// [`CREATE_DETECTIONS_TS_VIEW`], with imported detections optionally excluded.
 ///
 /// # Why this is a literal rather than a lookup
@@ -335,7 +365,7 @@ pub fn sessionize_sql(params: &SessionizeParams) -> String {
                 detection_timestamp,
                 detection_instant,
                 sessionize(detection_instant, INTERVAL '{gap} MINUTE')
-                    OVER (PARTITION BY Sci_Name{by} ORDER BY detection_instant)
+                    OVER (PARTITION BY Com_Name{by} ORDER BY detection_instant)
                     AS session_id
             FROM detections_ts
             WHERE {ORDERABLE}
@@ -1181,7 +1211,7 @@ mod tests {
     fn sessionize_sql_all_species() {
         let sql = sessionize_sql(&SessionizeParams::default());
         assert!(sql.contains("sessionize(detection_instant, INTERVAL '30 MINUTE')"));
-        assert!(sql.contains("OVER (PARTITION BY Sci_Name ORDER BY detection_instant)"));
+        assert!(sql.contains("OVER (PARTITION BY Com_Name ORDER BY detection_instant)"));
         // The window id is grouped from an inner query, never in a top-level
         // GROUP BY of a window expression.
         assert!(sql.contains("GROUP BY species, session_id"));

@@ -242,8 +242,12 @@ fn resolve_species_sequence(
     state
         .with_read_db(|conn| {
             let mut out = Vec::with_capacity(canonical.len());
-            let mut stmt = conn
-                .prepare("SELECT Com_Name FROM detections_analytic WHERE Sci_Name = ?1 LIMIT 1")?;
+            let mut stmt = conn.prepare(
+                "SELECT Com_Name FROM detections_analytic
+                 WHERE Sci_Name = ?1
+                 ORDER BY Com_Name IN ('', Sci_Name), Date DESC, Time DESC, Com_Name
+                 LIMIT 1",
+            )?;
             for &(sci, _fallback) in canonical {
                 let stored = stmt
                     .query_row(rusqlite::params![sci], |row| row.get::<_, String>(0))
@@ -261,8 +265,9 @@ fn resolve_species_sequence(
 /// day (earliest opening voice first).
 ///
 /// A voice is a species: one stored under two common names is one voice, named
-/// as it was on the last day it was heard (SQLite takes a bare column from the
-/// row the one `MAX` is found in).
+/// as it was at its latest detection in the window (preferring a real common
+/// name over an empty string or bare scientific name; SQLite takes a bare
+/// column from the row the one `MAX` is found in).
 #[cfg(feature = "analytics")]
 pub(super) fn derive_station_sequence(
     conn: &rusqlite::Connection,
@@ -273,7 +278,7 @@ pub(super) fn derive_station_sequence(
     limit: usize,
 ) -> rusqlite::Result<Vec<String>> {
     const SQL: &str = "WITH rows AS (
-            SELECT Date, Com_Name, COALESCE(NULLIF(Sci_Name, ''), Com_Name) AS sp,
+            SELECT Date, Time, Com_Name, COALESCE(NULLIF(Sci_Name, ''), Com_Name) AS sp,
                    CAST(substr(Time, 1, 2) AS REAL) * 3600
                        + CAST(substr(Time, 4, 2) AS REAL) * 60
                        + CAST(substr(Time, 7, 2) AS REAL) AS secs
@@ -283,14 +288,21 @@ pub(super) fn derive_station_sequence(
               AND (?3 IS NULL OR Date >= ?3)
         ),
         days AS (
-            SELECT sp, Com_Name, Date, COUNT(*) AS n, MIN(secs) AS first_secs
+            SELECT sp, Date, COUNT(*) AS n, MIN(secs) AS first_secs
             FROM rows
             GROUP BY sp, Date
         ),
-        ranked AS (
-            SELECT Com_Name, MAX(Date), SUM(n) AS c, AVG(first_secs) AS opens_secs
-            FROM days
+        latest AS (
+            SELECT sp, Com_Name,
+                   MAX((CASE WHEN Com_Name IN ('', sp) THEN '0' ELSE '1' END) || Date || ' ' || Time)
+            FROM rows
             GROUP BY sp
+        ),
+        ranked AS (
+            SELECT l.Com_Name, SUM(d.n) AS c, AVG(d.first_secs) AS opens_secs
+            FROM days d
+            JOIN latest l ON l.sp = d.sp
+            GROUP BY d.sp, l.Com_Name
         )
         SELECT Com_Name FROM (
             SELECT Com_Name, opens_secs FROM ranked ORDER BY c DESC, Com_Name ASC LIMIT ?4
