@@ -373,6 +373,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **A species whose common name changed with the classifier was two species in the behavioural and time-series
+  analytics.** *Turdus merula* is "Eurasian Blackbird" to V2.4 and "Common Blackbird" to V3.0 (1,075 of the
+  6,203 species both name differ), and the DuckDB queries group by that name: a resident blackbird read as two regular visitors, richness counted it twice on
+  the day of the change, and asking for either name found part of its record. Every detection of one
+  `Sci_Name` now carries the newest common name stored for it, and the analytics routes accept any name the
+  species was stored under. The dawn cards no longer give one bird two places in the order. Rows without a
+  scientific name keep their own names; stored detections are not changed. The pages that read SQLite, the
+  species list among them, still split such a species.
 - **Stopping with a backlog took 30 to 50 seconds and lost what systemd's kill cut off (MDL-21).** The unit
   allows 30. Detections not yet processed are now written to `clip-queue/` beside the database with their
   recordings and replayed at the next start; a stop with 200 queued took 0.5 s here, against 29 s before.

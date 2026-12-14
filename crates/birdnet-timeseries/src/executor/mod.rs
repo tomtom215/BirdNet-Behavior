@@ -94,6 +94,26 @@ impl<'conn> TimeSeriesDb<'conn> {
         Ok(n > 0)
     }
 
+    /// The common name `detections_ts` knows the species `asked` by, whichever
+    /// of the names it was stored under was asked for; `asked` itself when the
+    /// station has no such species.
+    pub(super) fn current_name(&self, asked: &str) -> Result<String, TimeSeriesError> {
+        use duckdb::OptionalExt as _;
+        let found = self
+            .conn
+            .query_row(crate::queries::CURRENT_NAME, [asked], |r| r.get(0))
+            .optional()?;
+        Ok(found.unwrap_or_else(|| asked.to_owned()))
+    }
+
+    /// [`Self::current_name`] of an optional species filter.
+    pub(super) fn current_filter(
+        &self,
+        species: Option<&str>,
+    ) -> Result<Option<String>, TimeSeriesError> {
+        species.map(|s| self.current_name(s)).transpose()
+    }
+
     /// Run a generic window query and collect `WindowRow` results.
     pub(super) fn run_window_query(&self, sql: &str) -> Result<Vec<WindowRow>, TimeSeriesError> {
         let mut stmt = self.conn.prepare(sql)?;

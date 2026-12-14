@@ -22,7 +22,7 @@ impl super::TimeSeriesDb<'_> {
             window_days: params.window_days,
             from_date: params.from_date.clone(),
             to_date: params.to_date.clone(),
-            species: params.species.clone(),
+            species: self.current_filter(params.species.as_deref())?,
             has_effort_ledger: self.has_effort_ledger()?,
         };
         let sql = q.sql();

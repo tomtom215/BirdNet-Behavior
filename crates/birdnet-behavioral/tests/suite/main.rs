@@ -6,6 +6,8 @@
 #[cfg(feature = "analytics")]
 mod a_listened_week_without_the_bird_is_a_zero;
 #[cfg(feature = "analytics")]
+mod a_renamed_species_is_one_species;
+#[cfg(feature = "analytics")]
 mod arrival_is_not_one_stray_day;
 #[cfg(feature = "analytics")]
 mod effort_rate_counts_what_was_listened_to;

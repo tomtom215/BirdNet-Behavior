@@ -88,6 +88,12 @@ pub mod trend;
 /// point in time — yield NULL and drop out of ordered and bucketed results
 /// exactly as they already do for `detection_timestamp`.
 ///
+/// # One species, one name
+///
+/// Every row of a `Sci_Name` carries the newest common name stored for it, so
+/// a species renamed by a change of model is counted once; `stored_name` is the
+/// row's own.
+///
 /// This must stay byte-comparable in meaning with
 /// `birdnet_behavioral::queries::CREATE_DETECTIONS_TS_VIEW`: both crates run
 /// against the same connection and the last `CREATE OR REPLACE` wins, so a
@@ -95,13 +101,39 @@ pub mod trend;
 /// depending on which page was opened first.
 pub const ENSURE_TS_VIEW: &str = "
 CREATE OR REPLACE VIEW detections_ts AS
-SELECT *,
-    TRY_CAST(Date || ' ' || Time AS TIMESTAMP) AS detection_timestamp,
-    make_timestamp(detected_at_utc * 1000000) AS detection_instant,
-    TRY_CAST(Date AS DATE) AS detection_date
-FROM detections
-WHERE review_verdict IS DISTINCT FROM 'rejected';
+WITH kept AS (
+    SELECT * FROM detections
+    WHERE review_verdict IS DISTINCT FROM 'rejected'
+),
+renamed AS (
+    SELECT Sci_Name,
+        first(Com_Name ORDER BY Com_Name IN ('', Sci_Name), last DESC NULLS LAST, Com_Name)
+            AS current_name
+    FROM (
+        SELECT Sci_Name, Com_Name, MAX(detected_at_utc) AS last
+        FROM kept
+        WHERE Sci_Name <> ''
+        GROUP BY Sci_Name, Com_Name
+    )
+    GROUP BY Sci_Name
+    HAVING COUNT(*) > 1
+)
+SELECT k.* REPLACE (COALESCE(r.current_name, k.Com_Name) AS Com_Name),
+    TRY_CAST(k.Date || ' ' || k.Time AS TIMESTAMP) AS detection_timestamp,
+    make_timestamp(k.detected_at_utc * 1000000) AS detection_instant,
+    TRY_CAST(k.Date AS DATE) AS detection_date,
+    k.Com_Name AS stored_name
+FROM kept k LEFT JOIN renamed r ON r.Sci_Name = k.Sci_Name;
 ";
+
+/// SQL for the name `detections_ts` gives the species asked for.
+///
+/// Its one parameter is any name the species was ever stored under. The twin of
+/// `birdnet_behavioral::queries::CURRENT_NAME`, held equal to it by the same
+/// test as [`ENSURE_TS_VIEW`].
+pub const CURRENT_NAME: &str = "SELECT Com_Name FROM detections_ts
+WHERE $1 IN (Com_Name, stored_name, Sci_Name)
+ORDER BY Com_Name = $1 DESC, Com_Name LIMIT 1";
 
 /// Station-local today as a `DuckDB` `DATE 'YYYY-MM-DD'` literal.
 ///

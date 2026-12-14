@@ -456,8 +456,8 @@ fn live_next_species_probability_is_over_every_session() {
         .flat_map(|(i, next)| {
             let d = format!("2024-06-{:02}", i + 1);
             [
-                format!("('{d}', '05:00:00', 'x', 'European Robin', 0.9, epoch(TIMESTAMP '{d} 05:00:00'))"),
-                format!("('{d}', '05:10:00', 'y', '{next}', 0.9, epoch(TIMESTAMP '{d} 05:10:00'))"),
+                format!("('{d}', '05:00:00', 'Erithacus rubecula', 'European Robin', 0.9, epoch(TIMESTAMP '{d} 05:00:00'))"),
+                format!("('{d}', '05:10:00', '{next}', '{next}', 0.9, epoch(TIMESTAMP '{d} 05:10:00'))"),
             ]
         })
         .collect();
@@ -758,7 +758,7 @@ fn live_a_day_without_instants_is_omitted_not_reported() {
 fn insert<D: AsRef<str>>(db: &AnalyticsDb, rows: &[(D, &str, &str, i64)]) {
     let values: Vec<String> = rows
         .iter()
-        .map(|(d, t, sp, utc)| format!("('{}', '{t}', 'x', '{sp}', 0.9, {utc})", d.as_ref()))
+        .map(|(d, t, sp, utc)| format!("('{}', '{t}', '{sp}', '{sp}', 0.9, {utc})", d.as_ref()))
         .collect();
     db.conn()
         .execute_batch(&format!(

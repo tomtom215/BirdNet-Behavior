@@ -20,7 +20,7 @@ impl super::TimeSeriesDb<'_> {
     ) -> Result<Vec<WindowRow>, TimeSeriesError> {
         let q = HourlyActivity {
             lookback_days: params.lookback_days,
-            species: params.species.clone(),
+            species: self.current_filter(params.species.as_deref())?,
         };
         self.run_window_query(&q.sql())
     }
@@ -33,7 +33,7 @@ impl super::TimeSeriesDb<'_> {
     pub fn daily_activity(&self, params: &DailyParams) -> Result<Vec<WindowRow>, TimeSeriesError> {
         let q = DailyActivity {
             lookback_days: params.lookback_days,
-            species: params.species.clone(),
+            species: self.current_filter(params.species.as_deref())?,
         };
         self.run_window_query(&q.sql())
     }
@@ -66,7 +66,7 @@ impl super::TimeSeriesDb<'_> {
     ) -> Result<Vec<HourlyHeatmapRow>, TimeSeriesError> {
         let q = HourlyHeatmap {
             lookback_days: params.lookback_days,
-            species: params.species.clone(),
+            species: self.current_filter(params.species.as_deref())?,
         };
         let sql = q.sql();
         let mut stmt = self.conn.prepare(&sql)?;

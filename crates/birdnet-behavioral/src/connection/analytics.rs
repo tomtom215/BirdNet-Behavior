@@ -95,6 +95,30 @@ const SELF_TEST: [(&str, &str, &str); 12] = [
 ];
 
 impl AnalyticsDb {
+    /// The common name the analytics know the species `asked` by: the newest
+    /// one stored, whichever of its stored names or its scientific name was
+    /// asked for. A name the station has never stored comes back unchanged.
+    ///
+    /// Every method here that takes a species resolves it through this. A
+    /// caller that runs a builder's SQL itself has to do so first.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the query fails.
+    pub fn current_name(&self, asked: &str) -> Result<String, AnalyticsError> {
+        use duckdb::OptionalExt as _;
+        let found = self
+            .conn
+            .query_row(queries::CURRENT_NAME, [asked], |r| r.get(0))
+            .optional()?;
+        Ok(found.unwrap_or_else(|| asked.to_owned()))
+    }
+
+    /// [`Self::current_name`] of each of `asked`, in order.
+    fn current_names(&self, asked: &[String]) -> Result<Vec<String>, AnalyticsError> {
+        asked.iter().map(|s| self.current_name(s)).collect()
+    }
+
     /// Execute a sessionize query.
     ///
     /// Groups continuous activity for each species into discrete sessions
@@ -109,7 +133,12 @@ impl AnalyticsDb {
         params: &types::SessionizeParams,
     ) -> Result<Vec<types::ActivitySession>, AnalyticsError> {
         self.require_extension()?;
-        let sql = queries::sessionize_sql(params);
+        let species = params.species.as_deref();
+        let params = types::SessionizeParams {
+            species: species.map(|s| self.current_name(s)).transpose()?,
+            ..params.clone()
+        };
+        let sql = queries::sessionize_sql(&params);
         let mut stmt = self.conn.prepare(&sql)?;
         // DuckDB returns BIGINT for the session id, COUNT and DATEDIFF, and the
         // timestamps are CAST to VARCHAR in the query; convert the signed
@@ -248,7 +277,10 @@ impl AnalyticsDb {
             )));
         }
         self.require_extension()?;
-        let sql = queries::funnel_sql(params);
+        let sql = queries::funnel_sql(&types::FunnelParams {
+            species_sequence: self.current_names(&params.species_sequence)?,
+            ..params.clone()
+        });
         let total_steps = u32::try_from(n).unwrap_or(0);
         let sequence = params.species_sequence.clone();
 
@@ -304,7 +336,10 @@ impl AnalyticsDb {
             )));
         }
         self.require_extension()?;
-        let sql = queries::funnel_events_sql(params);
+        let sql = queries::funnel_events_sql(&types::FunnelParams {
+            species_sequence: self.current_names(&params.species_sequence)?,
+            ..params.clone()
+        });
         let sequence = params.species_sequence.clone();
         let mut stmt = self.conn.prepare(&sql)?;
         // window_funnel_events returns TIMESTAMP[]; the SQL casts each element
@@ -372,7 +407,11 @@ impl AnalyticsDb {
             )));
         }
         self.require_extension()?;
-        let mut stmt = self.conn.prepare(&queries::assembly_sql(params))?;
+        let sql = queries::assembly_sql(&types::AssemblyParams {
+            species_sequence: self.current_names(&params.species_sequence)?,
+            ..params.clone()
+        });
+        let mut stmt = self.conn.prepare(&sql)?;
         let rows = stmt.query_map([], |row| {
             let date: String = row.get(0)?;
             let depths = (0..w.len())
@@ -409,7 +448,10 @@ impl AnalyticsDb {
             )));
         }
         self.require_extension()?;
-        let sql = queries::sequence_match_sql(params);
+        let sql = queries::sequence_match_sql(&types::PatternParams {
+            species_sequence: self.current_names(&params.species_sequence)?,
+            ..params.clone()
+        });
         let sequence = params.species_sequence.clone();
         let mut stmt = self.conn.prepare(&sql)?;
         let rows = stmt.query_map([], |row| {
@@ -445,7 +487,10 @@ impl AnalyticsDb {
             )));
         }
         self.require_extension()?;
-        let sql = queries::sequence_count_sql(params);
+        let sql = queries::sequence_count_sql(&types::PatternParams {
+            species_sequence: self.current_names(&params.species_sequence)?,
+            ..params.clone()
+        });
         let sequence = params.species_sequence.clone();
         let mut stmt = self.conn.prepare(&sql)?;
         let rows = stmt.query_map([], |row| {
@@ -484,7 +529,10 @@ impl AnalyticsDb {
             )));
         }
         self.require_extension()?;
-        let sql = queries::sequence_match_events_sql(params);
+        let sql = queries::sequence_match_events_sql(&types::PatternParams {
+            species_sequence: self.current_names(&params.species_sequence)?,
+            ..params.clone()
+        });
         let sequence = params.species_sequence.clone();
         let mut stmt = self.conn.prepare(&sql)?;
         // sequence_match_events returns TIMESTAMP[]; the SQL casts each element
@@ -549,7 +597,8 @@ impl AnalyticsDb {
         scope: &types::SourceScope,
     ) -> Result<Vec<types::NextSpeciesPrediction>, AnalyticsError> {
         self.require_extension()?;
-        let sql = queries::next_species_sql(trigger, window_minutes, limit, scope);
+        let current = self.current_name(trigger)?;
+        let sql = queries::next_species_sql(&current, window_minutes, limit, scope);
         Ok(self
             .adjacent_species(&sql)?
             .into_iter()
@@ -599,7 +648,8 @@ impl AnalyticsDb {
         scope: &types::SourceScope,
     ) -> Result<Vec<types::PreviousSpeciesPrediction>, AnalyticsError> {
         self.require_extension()?;
-        let sql = queries::previous_species_sql(trigger, window_minutes, limit, scope);
+        let current = self.current_name(trigger)?;
+        let sql = queries::previous_species_sql(&current, window_minutes, limit, scope);
         Ok(self
             .adjacent_species(&sql)?
             .into_iter()

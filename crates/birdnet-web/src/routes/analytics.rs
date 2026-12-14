@@ -259,8 +259,12 @@ fn resolve_species_sequence(
 /// `hour_start..=hour_end` (and `Date >= since` when given), ranked by total
 /// count over `pool` candidates then ordered by mean first detection time per
 /// day (earliest opening voice first).
+///
+/// A voice is a species: one stored under two common names is one voice, named
+/// as it was on the last day it was heard (SQLite takes a bare column from the
+/// row the one `MAX` is found in).
 #[cfg(feature = "analytics")]
-fn derive_station_sequence(
+pub(super) fn derive_station_sequence(
     conn: &rusqlite::Connection,
     hour_start: u32,
     hour_end: u32,
@@ -269,7 +273,7 @@ fn derive_station_sequence(
     limit: usize,
 ) -> rusqlite::Result<Vec<String>> {
     const SQL: &str = "WITH rows AS (
-            SELECT Date, Com_Name,
+            SELECT Date, Com_Name, COALESCE(NULLIF(Sci_Name, ''), Com_Name) AS sp,
                    CAST(substr(Time, 1, 2) AS REAL) * 3600
                        + CAST(substr(Time, 4, 2) AS REAL) * 60
                        + CAST(substr(Time, 7, 2) AS REAL) AS secs
@@ -279,14 +283,14 @@ fn derive_station_sequence(
               AND (?3 IS NULL OR Date >= ?3)
         ),
         days AS (
-            SELECT Com_Name, Date, COUNT(*) AS n, MIN(secs) AS first_secs
+            SELECT sp, Com_Name, Date, COUNT(*) AS n, MIN(secs) AS first_secs
             FROM rows
-            GROUP BY Com_Name, Date
+            GROUP BY sp, Date
         ),
         ranked AS (
-            SELECT Com_Name, SUM(n) AS c, AVG(first_secs) AS opens_secs
+            SELECT Com_Name, MAX(Date), SUM(n) AS c, AVG(first_secs) AS opens_secs
             FROM days
-            GROUP BY Com_Name
+            GROUP BY sp
         )
         SELECT Com_Name FROM (
             SELECT Com_Name, opens_secs FROM ranked ORDER BY c DESC, Com_Name ASC LIMIT ?4
@@ -1217,13 +1221,16 @@ async fn abundance(
     State(state): State<AppState>,
     Query(q): Query<PhenologyQuery>,
 ) -> (StatusCode, Json<Value>) {
-    let params = birdnet_behavioral::phenology::AbundanceParams {
-        year: q.year.unwrap_or_else(current_year),
-        species: q.species,
-        min_weekly_count: q.min_detections.unwrap_or(1),
-    };
-    let sql = birdnet_behavioral::phenology::effort_corrected_abundance_sql(&params);
-    run_phenology_query(&state, &sql, "abundance").await
+    run_phenology_query(&state, q.species, "abundance", move |species| {
+        birdnet_behavioral::phenology::effort_corrected_abundance_sql(
+            &birdnet_behavioral::phenology::AbundanceParams {
+                year: q.year.unwrap_or_else(current_year),
+                species,
+                min_weekly_count: q.min_detections.unwrap_or(1),
+            },
+        )
+    })
+    .await
 }
 
 /// Per-species arrival, departure and presence for a calendar year.
@@ -1249,15 +1256,18 @@ async fn phenology(
     State(state): State<AppState>,
     Query(q): Query<PhenologyQuery>,
 ) -> (StatusCode, Json<Value>) {
-    let params = birdnet_behavioral::phenology::PhenologyParams {
-        species: q.species,
-        year_start: q.year,
-        year_end: q.year,
-        min_detections: q.min_detections.unwrap_or(5),
-        limit: q.limit.unwrap_or(500),
-    };
-    let sql = birdnet_behavioral::phenology::phenology_timing_sql(&params);
-    run_phenology_query(&state, &sql, "phenology").await
+    run_phenology_query(&state, q.species, "phenology", move |species| {
+        birdnet_behavioral::phenology::phenology_timing_sql(
+            &birdnet_behavioral::phenology::PhenologyParams {
+                species,
+                year_start: q.year,
+                year_end: q.year,
+                min_detections: q.min_detections.unwrap_or(5),
+                limit: q.limit.unwrap_or(500),
+            },
+        )
+    })
+    .await
 }
 
 /// The current calendar year, from the station's local clock.
@@ -1270,7 +1280,9 @@ fn current_year() -> u32 {
     birdnet_core::civil::civil_from_unix_secs(secs).year
 }
 
-/// Execute a phenology SQL string and return its rows as JSON objects.
+/// Execute the phenology SQL `build` gives for `species` and return its rows as
+/// JSON objects. `build` is handed the species' current name, whichever of its
+/// stored names the caller asked by (`AnalyticsDb::current_name`).
 ///
 /// These queries are pure SQL over `detections_ts` and `recording_effort` — no
 /// behavioural extension involved — so they work on an air-gapped station where
@@ -1278,13 +1290,15 @@ fn current_year() -> u32 {
 #[cfg(feature = "analytics")]
 async fn run_phenology_query(
     state: &AppState,
-    sql: &str,
+    species: Option<String>,
     label: &str,
+    build: impl FnOnce(Option<String>) -> String + Send + 'static,
 ) -> (StatusCode, Json<Value>) {
-    let (state, sql, label) = (state.clone(), sql.to_owned(), label.to_owned());
+    let (state, label) = (state.clone(), label.to_owned());
     let rows = tokio::task::spawn_blocking(move || {
         state.with_analytics_read(|adb| {
-            let mut stmt = adb.conn().prepare(&sql)?;
+            let species = species.map(|s| adb.current_name(&s)).transpose()?;
+            let mut stmt = adb.conn().prepare(&build(species))?;
             let mut rows = stmt.query([])?;
             // DuckDB knows a statement's columns only once it has run: asking
             // the prepared statement first panics ("The statement was not
@@ -1304,7 +1318,7 @@ async fn run_phenology_query(
                 }
                 out.push(Value::Object(obj));
             }
-            Ok::<_, birdnet_behavioral::duckdb::Error>(out)
+            Ok::<_, birdnet_behavioral::connection::AnalyticsError>(out)
         })
     })
     .await;
@@ -1567,7 +1581,11 @@ mod tests {
 
 #[cfg(all(test, feature = "analytics"))]
 mod json_value_tests {
-    use super::{PreviousSpeciesQuery, analytics_status, duckdb_value_to_json, previous_species};
+    use super::{
+        PhenologyQuery, PreviousSpeciesQuery, abundance, analytics_status, duckdb_value_to_json,
+        phenology, previous_species,
+    };
+    use axum::Json;
     use axum::extract::{Query, State};
 
     /// `/analytics/previous-species` answers from the store, names the
@@ -1594,8 +1612,8 @@ mod json_value_tests {
             .with_analytics(|db| {
                 db.conn().execute_batch(
                     "INSERT INTO detections (Date, Time, Sci_Name, Com_Name, Confidence, detected_at_utc) \
-                     VALUES ('2024-05-01', '05:00:00', 'x', 'Eurasian Wren', 0.9, 1714539600), \
-                            ('2024-05-01', '05:01:00', 'x', 'European Robin', 0.9, 1714539660);",
+                     VALUES ('2024-05-01', '05:00:00', 'Troglodytes troglodytes', 'Eurasian Wren', 0.9, 1714539600), \
+                            ('2024-05-01', '05:01:00', 'Erithacus rubecula', 'European Robin', 0.9, 1714539660);",
                 )
             })
             .unwrap()
@@ -1643,6 +1661,62 @@ mod json_value_tests {
         )
         .await;
         assert_eq!(status, axum::http::StatusCode::BAD_REQUEST);
+    }
+
+    /// The phenology routes run a builder's SQL themselves, so they resolve the
+    /// name asked for themselves: a species renamed between two weeks answers
+    /// to either name, whole. The rate also writes the asked name into its rows
+    /// for the weeks without a detection, so an unresolved one came back as a
+    /// second, silent bird.
+    #[tokio::test]
+    async fn phenology_finds_a_renamed_species_by_either_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = crate::state::AppState::new_with_analytics(
+            dir.path().join("birds.db"),
+            &dir.path().join("analytics.duckdb"),
+        )
+        .unwrap();
+        state
+            .with_analytics(|db| {
+                db.conn().execute_batch(
+                    "INSERT INTO detections (Date, Time, Sci_Name, Com_Name, Confidence, detected_at_utc) VALUES
+                       ('2024-05-01', '05:00:00', 'Turdus merula', 'Eurasian Blackbird', 0.9, 1714539600),
+                       ('2024-05-08', '05:00:00', 'Turdus merula', 'Common Blackbird', 0.9, 1715144400),
+                       ('2024-05-08', '05:01:00', 'Turdus philomelos', 'Song Thrush', 0.9, 1715144460);
+                     INSERT INTO recording_effort VALUES
+                       ('2024-05-01', 'local', 3600), ('2024-05-08', 'local', 3600),
+                       ('2024-05-15', 'local', 3600);",
+                )
+            })
+            .unwrap()
+            .unwrap();
+        for asked in ["Common Blackbird", "Eurasian Blackbird"] {
+            let query = || {
+                Query(PhenologyQuery {
+                    year: Some(2024),
+                    species: Some(asked.to_owned()),
+                    limit: None,
+                    min_detections: Some(1),
+                })
+            };
+            let (_, Json(body)) = phenology(State(state.clone()), query()).await;
+            let rows = body["phenology"].as_array().unwrap();
+            assert_eq!(rows.len(), 1, "{asked}: {body}");
+            assert_eq!(rows[0]["species"], json!("Common Blackbird"));
+            assert_eq!(rows[0]["detection_count"], json!(2), "{asked}: {body}");
+
+            let (_, Json(body)) = abundance(State(state.clone()), query()).await;
+            let species: Vec<&str> = body["abundance"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter_map(|r| r["species"].as_str())
+                .collect();
+            assert!(
+                !species.is_empty() && species.iter().all(|s| *s == "Common Blackbird"),
+                "{asked}: {body}"
+            );
+        }
     }
     use serde_json::{Value, json};
 

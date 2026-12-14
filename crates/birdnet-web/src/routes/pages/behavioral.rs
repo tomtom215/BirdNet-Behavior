@@ -1172,6 +1172,10 @@ fn derive_dawn_sequence(conn: &rusqlite::Connection) -> rusqlite::Result<Vec<Str
 /// The running order asks for the three earliest of the five most heard; the chorus card for all
 /// six of the six most heard, over the last season, so that it follows the voices that are singing
 /// now and not the ones of a different time of year.
+///
+/// A voice is a species: one stored under two common names is one voice, named
+/// as it was on the last morning it was heard (SQLite takes a bare column from
+/// the row the one `MAX` is found in).
 #[cfg(feature = "analytics")]
 fn derive_dawn_voices(
     conn: &rusqlite::Connection,
@@ -1180,7 +1184,7 @@ fn derive_dawn_voices(
     keep: usize,
 ) -> rusqlite::Result<Vec<String>> {
     const SQL: &str = "WITH dawn_rows AS (
-            SELECT Date, Com_Name,
+            SELECT Date, Com_Name, COALESCE(NULLIF(Sci_Name, ''), Com_Name) AS sp,
                    CAST(substr(Time, 1, 2) AS REAL) * 3600
                        + CAST(substr(Time, 4, 2) AS REAL) * 60
                        + CAST(substr(Time, 7, 2) AS REAL) AS secs
@@ -1190,14 +1194,14 @@ fn derive_dawn_voices(
               AND (?1 IS NULL OR Date >= ?1)
         ),
         mornings AS (
-            SELECT Com_Name, Date, COUNT(*) AS n, MIN(secs) AS first_secs
+            SELECT sp, Com_Name, Date, COUNT(*) AS n, MIN(secs) AS first_secs
             FROM dawn_rows
-            GROUP BY Com_Name, Date
+            GROUP BY sp, Date
         ),
         dawn AS (
-            SELECT Com_Name, SUM(n) AS c, AVG(first_secs) AS opens_secs
+            SELECT Com_Name, MAX(Date), SUM(n) AS c, AVG(first_secs) AS opens_secs
             FROM mornings
-            GROUP BY Com_Name
+            GROUP BY sp
             HAVING c >= 10
         )
         SELECT Com_Name FROM (
@@ -1647,7 +1651,7 @@ mod tests {
                 ] {
                     conn.execute(
                         "INSERT INTO detections (Date, Time, Sci_Name, Com_Name, Confidence, detected_at_utc) \
-                         VALUES (?1, ?2, 'x', ?3, 0.9, ?4)",
+                         VALUES (?1, ?2, ?3, ?3, 0.9, ?4)",
                         rusqlite::params![
                             format!("2024-05-0{day}"),
                             time,
@@ -1660,7 +1664,7 @@ mod tests {
             }
             conn.execute(
                 "INSERT INTO detections (Date, Time, Sci_Name, Com_Name, Confidence, detected_at_utc) \
-                 VALUES ('2024-05-04', '05:01:00', 'x', 'European Robin', 0.9, 1714799000)",
+                 VALUES ('2024-05-04', '05:01:00', 'European Robin', 'European Robin', 0.9, 1714799000)",
                 [],
             )
             .unwrap();
@@ -1811,7 +1815,8 @@ mod tests {
     fn the_dawn_sequence_is_ordered_by_who_starts_first() {
         let conn = rusqlite::Connection::open_in_memory().expect("open");
         conn.execute_batch(
-            "CREATE TABLE detections_analytic (Date TEXT, Time TEXT, Com_Name TEXT);",
+            "CREATE TABLE detections_analytic (Date TEXT, Time TEXT, Com_Name TEXT,
+                                               Sci_Name TEXT AS (Com_Name));",
         )
         .expect("table");
         for day in 1..=5 {
@@ -1845,7 +1850,8 @@ mod tests {
     fn a_dawn_with_seven_voices() -> rusqlite::Connection {
         let conn = rusqlite::Connection::open_in_memory().expect("open");
         conn.execute_batch(
-            "CREATE TABLE detections_analytic (Date TEXT, Time TEXT, Com_Name TEXT);",
+            "CREATE TABLE detections_analytic (Date TEXT, Time TEXT, Com_Name TEXT,
+                                               Sci_Name TEXT AS (Com_Name));",
         )
         .expect("table");
         let sing = |date: &str, name: &str, (h, m): (u32, u32), n: u32| {
@@ -1958,7 +1964,8 @@ mod tests {
     fn equal_volumes_are_ranked_by_name() {
         let conn = rusqlite::Connection::open_in_memory().expect("open");
         conn.execute_batch(
-            "CREATE TABLE detections_analytic (Date TEXT, Time TEXT, Com_Name TEXT);",
+            "CREATE TABLE detections_analytic (Date TEXT, Time TEXT, Com_Name TEXT,
+                                               Sci_Name TEXT AS (Com_Name));",
         )
         .expect("table");
         for name in ["Zebra Finch", "Aardvark Lark"] {
@@ -1973,6 +1980,60 @@ mod tests {
         assert_eq!(
             super::derive_dawn_voices(&conn, None, 1, 1).expect("read"),
             ["Aardvark Lark"]
+        );
+    }
+
+    /// A bird whose common name changed with the classifier is one voice, with
+    /// all its songs, under the name it has now. Grouped by the common name it
+    /// took two of the places in the order.
+    #[test]
+    fn a_renamed_bird_is_one_voice() {
+        let conn = rusqlite::Connection::open_in_memory().expect("open");
+        conn.execute_batch(
+            "CREATE TABLE detections_analytic (Date TEXT, Time TEXT, Sci_Name TEXT, Com_Name TEXT);",
+        )
+        .expect("table");
+        for day in 1..=8 {
+            // The name changes between the two songs of the fifth morning, the
+            // second of them late: that is still one morning, opened at 05:00.
+            let (early, late) = match day {
+                ..5 => ("Common Blackbird", "Common Blackbird"),
+                5 => ("Common Blackbird", "Eurasian Blackbird"),
+                _ => ("Eurasian Blackbird", "Eurasian Blackbird"),
+            };
+            let second = if day == 5 { "08:50:00" } else { "05:02:00" };
+            for (time, sci, com) in [
+                ("05:00:00", "Turdus merula", early),
+                (second, "Turdus merula", late),
+                ("05:10:00", "Erithacus rubecula", "European Robin"),
+                ("05:12:00", "Erithacus rubecula", "European Robin"),
+                // No scientific name to join them: two birds, as stored.
+                ("05:20:00", "", "Unknown A"),
+                ("05:22:00", "", "Unknown A"),
+                ("05:30:00", "", "Unknown B"),
+                ("05:32:00", "", "Unknown B"),
+            ] {
+                conn.execute(
+                    "INSERT INTO detections_analytic VALUES (?1, ?2, ?3, ?4)",
+                    rusqlite::params![format!("2026-05-{day:02}"), time, sci, com],
+                )
+                .expect("row");
+            }
+        }
+        let want = [
+            "Eurasian Blackbird",
+            "European Robin",
+            "Unknown A",
+            "Unknown B",
+        ];
+        assert_eq!(
+            super::derive_dawn_voices(&conn, None, 9, 9).expect("read"),
+            want
+        );
+        assert_eq!(
+            crate::routes::analytics::derive_station_sequence(&conn, 4, 8, None, 9, 9)
+                .expect("read"),
+            want
         );
     }
 

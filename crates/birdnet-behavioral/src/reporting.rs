@@ -219,6 +219,7 @@ impl crate::connection::AnalyticsDb {
                 "a listened-day floor is a share of the typical day in (0, 1], got {floor_share}"
             )));
         }
+        let species = self.current_name(species)?;
         let count = |n: i64| u32::try_from(n.max(0)).unwrap_or(u32::MAX);
         // A store with no ledger table (one older than it) or an empty one
         // (a fresh store, or a station whose ledger was never written) has
@@ -242,7 +243,7 @@ impl crate::connection::AnalyticsDb {
             let heard: i64 = self.conn().query_row(
                 "SELECT COUNT(DISTINCT detection_date) FROM detections_ts \
                  WHERE Com_Name = ? AND detection_date IS NOT NULL",
-                [species],
+                [&species],
                 |r| r.get(0),
             )?;
             return Ok(ReportingFrequency {
@@ -258,7 +259,7 @@ impl crate::connection::AnalyticsDb {
         }
         let mut stmt = self.conn().prepare(&reporting_frequency_sql(floor_share))?;
         let periods = stmt
-            .query_map([species], |r| {
+            .query_map([&species], |r| {
                 let period: i32 = r.get(0)?;
                 let listened: i64 = r.get(1)?;
                 let heard: i64 = r.get(2)?;
@@ -281,7 +282,7 @@ impl crate::connection::AnalyticsDb {
             .collect::<Result<Vec<_>, AnalyticsError>>()?;
         let summary =
             self.conn()
-                .query_row(&reporting_summary_sql(floor_share), [species], |r| {
+                .query_row(&reporting_summary_sql(floor_share), [&species], |r| {
                     Ok((
                         r.get::<_, i64>(0)?,
                         r.get::<_, i64>(1)?,

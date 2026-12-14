@@ -87,15 +87,57 @@ use crate::types::{
 /// instant — a history predating migration 32, or one whose wall clock names no
 /// point in time — yield NULL and drop out of ordered and bucketed results
 /// exactly as they already do for `detection_timestamp`.
+///
+/// # One species, one name
+///
+/// `Com_Name` is the name the classifier of the day gave the bird, and
+/// classifiers disagree: *Turdus merula* is `Eurasian Blackbird` to one and
+/// `Common Blackbird` to another. The queries group by `Com_Name`, so a station
+/// that changed model had one species counted as two. Here every row of a
+/// `Sci_Name` carries the newest common name stored for it, and `stored_name`
+/// keeps the row's own; [`CURRENT_NAME`] turns any of them into the one to ask
+/// for. A classifier without common names stores the scientific one twice, so
+/// that is used only when there is no other. Newest is by `detected_at_utc`: a
+/// date that names no point in time has none, so it cannot choose the name.
+///
+/// Rows with an empty `Sci_Name` (an import can hold them) have nothing to say
+/// they are the same species and keep their own names.
 pub const CREATE_DETECTIONS_TS_VIEW: &str = "
 CREATE OR REPLACE VIEW detections_ts AS
-SELECT *,
-    TRY_CAST(Date || ' ' || Time AS TIMESTAMP) AS detection_timestamp,
-    make_timestamp(detected_at_utc * 1000000) AS detection_instant,
-    TRY_CAST(Date AS DATE) AS detection_date
-FROM detections
-WHERE review_verdict IS DISTINCT FROM 'rejected';
+WITH kept AS (
+    SELECT * FROM detections
+    WHERE review_verdict IS DISTINCT FROM 'rejected'
+),
+renamed AS (
+    SELECT Sci_Name,
+        first(Com_Name ORDER BY Com_Name IN ('', Sci_Name), last DESC NULLS LAST, Com_Name)
+            AS current_name
+    FROM (
+        SELECT Sci_Name, Com_Name, MAX(detected_at_utc) AS last
+        FROM kept
+        WHERE Sci_Name <> ''
+        GROUP BY Sci_Name, Com_Name
+    )
+    GROUP BY Sci_Name
+    HAVING COUNT(*) > 1
+)
+SELECT k.* REPLACE (COALESCE(r.current_name, k.Com_Name) AS Com_Name),
+    TRY_CAST(k.Date || ' ' || k.Time AS TIMESTAMP) AS detection_timestamp,
+    make_timestamp(k.detected_at_utc * 1000000) AS detection_instant,
+    TRY_CAST(k.Date AS DATE) AS detection_date,
+    k.Com_Name AS stored_name
+FROM kept k LEFT JOIN renamed r ON r.Sci_Name = k.Sci_Name;
 ";
+
+/// SQL for the name [`CREATE_DETECTIONS_TS_VIEW`] gives the species asked for.
+///
+/// Its one parameter is any common name the species was ever stored under, or
+/// its scientific name. No row when the station has no such species.
+///
+/// A name one species has now wins over one another species used to have.
+pub const CURRENT_NAME: &str = "SELECT Com_Name FROM detections_ts
+WHERE $1 IN (Com_Name, stored_name, Sci_Name)
+ORDER BY Com_Name = $1 DESC, Com_Name LIMIT 1";
 
 /// [`CREATE_DETECTIONS_TS_VIEW`], with imported detections optionally excluded.
 ///
@@ -118,20 +160,12 @@ WHERE review_verdict IS DISTINCT FROM 'rejected';
 /// anything short-circuits immediately.
 #[must_use]
 pub fn detections_ts_view_sql(exclude_imports: bool) -> String {
-    if !exclude_imports {
-        return CREATE_DETECTIONS_TS_VIEW.to_string();
+    let kept = "review_verdict IS DISTINCT FROM 'rejected'";
+    if exclude_imports {
+        CREATE_DETECTIONS_TS_VIEW.replace(kept, &format!("{kept} AND import_batch_id IS NULL"))
+    } else {
+        CREATE_DETECTIONS_TS_VIEW.to_string()
     }
-    "
-CREATE OR REPLACE VIEW detections_ts AS
-SELECT *,
-    TRY_CAST(Date || ' ' || Time AS TIMESTAMP) AS detection_timestamp,
-    make_timestamp(detected_at_utc * 1000000) AS detection_instant,
-    TRY_CAST(Date AS DATE) AS detection_date
-FROM detections
-WHERE review_verdict IS DISTINCT FROM 'rejected'
-  AND import_batch_id IS NULL;
-"
-    .to_string()
 }
 
 /// The settings key both engines read to decide whether imported detections
@@ -877,9 +911,10 @@ fn adjacent_species_sql(
 /// Render an ordered list of `(Com_Name = '…' OR Sci_Name = '…')` boolean
 /// conditions, escaping embedded quotes, joined for use as variadic arguments.
 ///
-/// Matching both columns ensures scientific names (e.g. `Turdus merula`) and
-/// common names across model vocabularies (V2.4 `Eurasian Blackbird` vs V3.0.1
-/// `Common Blackbird`) resolve consistently.
+/// Matching both columns lets a step be a scientific name (`Turdus merula`). A
+/// common name has to be the view's own: one another model used (V2.4
+/// `Eurasian Blackbird`, V3.0.1 `Common Blackbird`) matches nothing here until
+/// [`CURRENT_NAME`] has turned it into that.
 fn species_conditions(species: &[String]) -> String {
     species
         .iter()

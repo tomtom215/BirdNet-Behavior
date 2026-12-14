@@ -206,7 +206,7 @@ fn seeded_dates(rows: &[(&str, &str)]) -> (AnalyticsDb, TempDir) {
         .iter()
         .map(|(date, com)| {
             format!(
-                "('{date}','06:30:00','Sci name','{com}',0.85,\
+                "('{date}','06:30:00','{com}','{com}',0.85,\
                   NULL,NULL,NULL,NULL,NULL,NULL,'rec.wav',NULL,NULL)"
             )
         })

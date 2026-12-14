@@ -4,6 +4,8 @@
 //! relinking bundled `libduckdb` and `libonnxruntime` hundreds of times.
 
 #[cfg(feature = "analytics")]
+mod a_renamed_species_is_one_species;
+#[cfg(feature = "analytics")]
 mod an_outage_has_no_richness;
 #[cfg(feature = "analytics")]
 mod an_outage_is_not_a_quiet_day;

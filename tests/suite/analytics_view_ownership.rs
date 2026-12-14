@@ -43,6 +43,11 @@ fn both_crates_define_the_same_detections_ts_view() {
          same connection with CREATE OR REPLACE, so the last one to run decides what \
          every analytic in both crates sees. They must be one statement."
     );
+    assert_eq!(
+        birdnet_behavioral::queries::CURRENT_NAME,
+        birdnet_timeseries::queries::CURRENT_NAME,
+        "both crates turn a species' old name into its current one; they must agree on it"
+    );
 }
 
 /// A station with three detections of three species on one day, synced.

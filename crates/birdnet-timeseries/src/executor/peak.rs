@@ -70,7 +70,7 @@ impl super::TimeSeriesDb<'_> {
     ) -> Result<Vec<PeakWindowRow>, TimeSeriesError> {
         let q = SpeciesPeak {
             lookback_days,
-            ..SpeciesPeak::hourly(species.to_string())
+            ..SpeciesPeak::hourly(self.current_name(species)?)
         };
         let sql = q.sql();
         let mut stmt = self.conn.prepare(&sql)?;
