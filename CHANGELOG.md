@@ -216,6 +216,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **The bundled `behavioral` extension moves to v0.12.0, and a station now runs the build it was shipped.**
+  The registry replaced v0.11.0 under the `v2.0.1` path on 2026-12-14, so every build that embeds refused the
+  download until `extension_pins.rs` named the new one. The loader also tried the copy cached in
+  `duckdb-extensions/` and then the network before the embedded build, so a station that had once installed
+  v0.11.0 kept running it after an upgrade (observed live on a Raspberry Pi 4B with a cached v0.11.0). It now
+  loads the embedded build first, staged once per process as ICU already did, and `--refresh-extension` says so.
+  Both `linux_amd64` and `linux_arm64` builds were signature-verified in DuckDB 2.0.1 with unsigned extensions
+  disallowed, and every query's output was byte-identical across v0.11.0 and v0.12.0 on both synthetic
+  detections (up to 500,000 rows) and a live Pi station's 4,448-row `analytics.duckdb`. `AnalyticsDb::behavioral_version()`
+  and live tests now cover v0.12.0's native timestamp overloads (`DATE`, `TIMESTAMP_S`, `TIMESTAMP_MS`,
+  `TIMESTAMP_NS`, `TIMESTAMPTZ_NS`) and correctness fixes (`CORR-1`/`CORR-2`/`CORR-3`).
 - **Perch v2 has a second origin (MDL-12).** `--install-model perch-v2`, the install panel and the station's
   own repair fetch `perch-v2.onnx` from this project's `models-perch-v2` release first and from Hugging Face
   after it, each held to the same sha256 and size. The release carries the Apache License 2.0 text and a notice

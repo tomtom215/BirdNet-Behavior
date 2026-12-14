@@ -954,14 +954,191 @@ fn live_previous_and_next_species_skip_birds_heard_together() {
     );
 }
 
-/// The loaded extension answers every self-test check the way v0.10.0 does.
+/// The loaded extension answers every self-test check with the expected semantics.
 #[test]
 fn live_the_functional_self_test_passes_on_the_bundled_extension() {
     let Some((db, _tmp)) = loaded_db() else {
         return;
     };
     db.verify_behavioral_functions()
-        .expect("every behavioural function answers as v0.10.0 does");
+        .expect("every behavioural function answers as expected");
+}
+
+/// `behavioral_version()` compiled into the shared library agrees with the
+/// version recorded in `DuckDB`'s extension metadata footer.
+#[test]
+fn live_behavioral_version_agrees_with_extension_footer() {
+    let Some((db, _tmp)) = loaded_db() else {
+        return;
+    };
+    let footer = db
+        .extension_version()
+        .expect("extension_version must be present after load");
+    let compiled = db
+        .behavioral_version()
+        .expect("behavioral_version() must be callable after load");
+    assert_eq!(
+        footer.strip_prefix('v').unwrap_or(&footer),
+        compiled,
+        "footer ({footer}) and behavioral_version() ({compiled}) must name the same release"
+    );
+    if let Some(embedded) = AnalyticsDb::embedded_extension_version() {
+        assert_eq!(footer, embedded);
+    }
+}
+
+/// v0.12.0 native timestamp overloads: `DATE`, `TIMESTAMP_S`, `TIMESTAMP_MS`,
+/// `TIMESTAMP_NS`, `TIMESTAMPTZ`, and DuckDB 2.0+'s dynamic `TIMESTAMPTZ_NS`
+/// all bind and preserve nanosecond ordering where supported.
+#[test]
+fn live_v012_native_timestamp_overloads() {
+    let Some((db, _tmp)) = loaded_db() else {
+        return;
+    };
+    let conn = db.conn();
+
+    // Sub-microsecond ordering on TIMESTAMP_NS and TIMESTAMPTZ_NS: two events
+    // 399 ns apart are strictly increasing under `strict_increase` (whereas
+    // truncation/rounding to microseconds would treat them as tied or fail to
+    // bind TIMESTAMPTZ_NS on v0.11.0).
+    for ty in ["TIMESTAMP_NS", "TIMESTAMPTZ_NS"] {
+        let steps: i32 = conn
+            .query_row(
+                &format!(
+                    "SELECT window_funnel(INTERVAL '1 second', 'strict_increase', ts, s = 'A', s = 'B')
+                     FROM (VALUES
+                         (CAST('2026-05-01 05:00:00.000000000' AS {ty}), 'A'),
+                         (CAST('2026-05-01 05:00:00.000000399' AS {ty}), 'B')) t(ts, s)"
+                ),
+                [],
+                |r| r.get(0),
+            )
+            .unwrap_or_else(|e| panic!("window_funnel on {ty}: {e}"));
+        assert_eq!(steps, 2, "{ty} must preserve sub-microsecond order");
+
+        let matched: bool = conn
+            .query_row(
+                &format!(
+                    "SELECT sequence_match('(?1)(?2)', ts, s = 'A', s = 'B')
+                     FROM (VALUES
+                         (CAST('2026-05-01 05:00:00.000000000' AS {ty}), 'A'),
+                         (CAST('2026-05-01 05:00:00.000000399' AS {ty}), 'B')) t(ts, s)"
+                ),
+                [],
+                |r| r.get(0),
+            )
+            .unwrap_or_else(|e| panic!("sequence_match on {ty}: {e}"));
+        assert!(matched, "sequence_match on {ty}");
+    }
+
+    // Coarse types (DATE, TIMESTAMP_S, TIMESTAMP_MS) bind natively without
+    // implicit-cast routing to TIMESTAMP_NS and return TIMESTAMP[] on *_events.
+    let date_sessions: i64 = conn
+        .query_row(
+            "SELECT MAX(sid) FROM (
+                SELECT sessionize(d, INTERVAL '2 days') OVER (ORDER BY d) AS sid
+                FROM (VALUES (DATE '2026-05-01'), (DATE '2026-05-02'), (DATE '2026-05-10')) t(d)
+             )",
+            [],
+            |r| r.get(0),
+        )
+        .expect("sessionize on DATE");
+    assert_eq!(date_sessions, 2);
+
+    for (ty, a, b) in [
+        ("TIMESTAMP_S", "2026-05-01 05:00:00", "2026-05-01 05:00:10"),
+        (
+            "TIMESTAMP_MS",
+            "2026-05-01 05:00:00.100",
+            "2026-05-01 05:00:00.250",
+        ),
+    ] {
+        let next: Option<String> = conn
+            .query_row(
+                &format!(
+                    "SELECT sequence_next_node('forward', 'first_match', ts, s, s = 'A', TRUE)
+                     FROM (VALUES
+                         (CAST('{a}' AS {ty}), 'A'),
+                         (CAST('{b}' AS {ty}), 'B')) t(ts, s)"
+                ),
+                [],
+                |r| r.get(0),
+            )
+            .unwrap_or_else(|e| panic!("sequence_next_node on {ty}: {e}"));
+        assert_eq!(next.as_deref(), Some("B"), "sequence_next_node on {ty}");
+    }
+}
+
+/// Regression gates for `behavioral` v0.12.0's three core correctness fixes:
+/// - `CORR-1`: `sessionize` across DuckDB's 528-row `WindowSegmentTree` leaf
+///   with an embedded `NULL` gap emits `NULL` for the gap row without flipping.
+/// - `CORR-2`: 1-step `window_funnel_events` returns the *first* matching
+///   timestamp, not the last.
+/// - `CORR-3`: invalid configuration on a `NULL`-timestamp row raises a SQL
+///   error instead of being silently skipped.
+#[test]
+fn live_v012_correctness_fixes() {
+    let Some((db, _tmp)) = loaded_db() else {
+        return;
+    };
+    let conn = db.conn();
+
+    // CORR-1: 600 rows crossing DuckDB's 528-row segment-tree boundary, with a
+    // NULL gap at row 550 (past the leaf boundary). Row 550 must yield NULL,
+    // and rows 549 & 551 must remain in session 1.
+    let (before_gap, at_gap, after_gap): (Option<i64>, Option<i64>, Option<i64>) = conn
+        .query_row(
+            "WITH s AS (
+                SELECT i,
+                       sessionize(
+                           TIMESTAMP '2026-05-01 00:00:00' + INTERVAL (i) SECOND,
+                           CASE WHEN i = 550 THEN NULL ELSE INTERVAL '30 MINUTE' END
+                       ) OVER (ORDER BY i) AS sid
+                FROM range(600) t(i)
+             )
+             SELECT
+                MAX(sid) FILTER (WHERE i = 549),
+                MAX(sid) FILTER (WHERE i = 550),
+                MAX(sid) FILTER (WHERE i = 551)
+             FROM s",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .expect("CORR-1 query");
+    assert_eq!(before_gap, Some(1), "row before NULL gap");
+    assert_eq!(
+        at_gap, None,
+        "NULL-gap row past 528-row boundary must be NULL"
+    );
+    assert_eq!(after_gap, Some(1), "row after NULL gap stays in session 1");
+
+    // CORR-2: 1-step window_funnel_events stops at the first matching event.
+    let first_only: String = conn
+        .query_row(
+            "SELECT CAST(window_funnel_events(INTERVAL '1 hour', ts, s = 'A') AS VARCHAR)
+             FROM (VALUES
+                 (TIMESTAMP '2026-05-01 05:00:00', 'A'),
+                 (TIMESTAMP '2026-05-01 05:05:00', 'A')) t(ts, s)",
+            [],
+            |r| r.get(0),
+        )
+        .expect("CORR-2 query");
+    assert_eq!(
+        first_only, "['2026-05-01 05:00:00']",
+        "1-step window_funnel_events must return the first match, not the last"
+    );
+
+    // CORR-3: invalid mode on a NULL-timestamp row must raise an error.
+    let bad_mode = conn.query_row(
+        "SELECT window_funnel(INTERVAL '1 hour', 'not_a_real_mode', ts, true)
+         FROM (VALUES (CAST(NULL AS TIMESTAMP))) t(ts)",
+        [],
+        |r| r.get::<_, i32>(0),
+    );
+    assert!(
+        bad_mode.is_err(),
+        "invalid mode on a NULL-timestamp row must be rejected, got {bad_mode:?}"
+    );
 }
 
 /// How fast the chorus comes together, against the real extension. Each morning is built so one

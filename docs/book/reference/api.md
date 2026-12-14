@@ -329,10 +329,10 @@ broken. The `store` object is the part that differs:
     "detections": 412903,
     "unplaceable_detections": 3,
     "detections_placeable": 412900,
-    "engine_duckdb_version": "v2.0.0",
+    "engine_duckdb_version": "v2.0.1",
     "engine_platform": "linux_arm64",
     "embedded_extension": {
-      "version": "v0.10.1",
+      "version": "v0.12.0",
       "duckdb_version": "v1.2.0",
       "abi": "C_STRUCT",
       "platform": "linux_arm64",

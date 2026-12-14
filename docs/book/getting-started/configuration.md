@@ -122,11 +122,11 @@ configuration:
 | `api.github.com` | Once 60 s after start and every 24 h after: checks whether a newer release exists and logs the answer. It never installs anything; an update is applied with `sudo bash install.sh update` (a systemd station cannot replace its own binary, so the admin panel does not try). | `--no-update-check` / `BIRDNET_NO_UPDATE_CHECK=1` |
 | `en.wikipedia.org`, `upload.wikimedia.org` | Downloads a photo the first time a species is detected, then serves it from the local cache for ever. | `--image-cache-dir ""` |
 
-One more can happen **once, on a first run**: if the bundled
-`duckdb-behavioral` extension cannot be loaded from the local cache or the
-copy embedded in the binary, DuckDB tries the community registry
-(`extensions.duckdb.org`). Release binaries carry the extension, so this
-normally never fires.
+One more can happen **once, on a first run**: if the binary has no embedded
+`duckdb-behavioral` extension (or it cannot load) and the local extension cache
+has no copy, DuckDB tries the community registry
+(`community-extensions.duckdb.org`). Release binaries carry the extension and
+load it first, so this normally never fires.
 
 Everything else is off until you configure it, and configuring it is the
 consent: Apprise, BirdWeather, MQTT, SMTP e-mail, the heartbeat ping, and the

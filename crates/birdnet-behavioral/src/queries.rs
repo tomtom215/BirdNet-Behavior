@@ -169,9 +169,9 @@ pub const COUNT_UNPLACEABLE_DETECTIONS: &str =
 
 /// SQL to load the behavioral extension (offline-safe).
 ///
-/// Tries `LOAD` first — this succeeds if the extension was previously installed
-/// and cached locally, avoiding a network round-trip on every startup.
-/// Only falls back to `INSTALL FROM community` when the extension is not yet cached.
+/// Succeeds if the extension was previously installed and cached locally,
+/// avoiding a network round-trip on every startup. Tried after the embedded
+/// copy and before `INSTALL FROM community`.
 pub const LOAD_BEHAVIORAL_CACHED: &str = "LOAD behavioral;";
 
 /// SQL to install and load the behavioral extension from the community registry.

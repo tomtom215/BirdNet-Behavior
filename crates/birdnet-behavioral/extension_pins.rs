@@ -84,6 +84,24 @@
 //! * `linux_arm64` (`behavioral`, `icu`) and `osx_arm64` (`icu`): wrong
 //!   platform for local signature load; footers checked (`C_STRUCT / v0.11.0 /
 //!   v1.2.0` and `CPP / v2.0.1 / v2.0.1`), digests pinned trust-on-first-use.
+//!
+//! # Moved to `behavioral` v0.12.0 (2026-12-14)
+//!
+//! The registry began serving v0.12.0 under the `v2.0.1` path, and every build
+//! that embeds then refused it until these rows changed. Both Linux platforms
+//! were verified natively with unsigned extensions disallowed in DuckDB 2.0.1:
+//! * `linux_amd64` `behavioral` v0.12.0: installed and loaded via
+//!   `INSTALL behavioral FROM community; LOAD behavioral`; installed bytes match
+//!   the digest below.
+//! * `linux_arm64` `behavioral` v0.12.0 and `icu` v2.0.1: installed and loaded
+//!   natively on a Raspberry Pi 4B (`aarch64`) in DuckDB 2.0.1 with unsigned
+//!   extensions disallowed (`behavioral_version() = '0.12.0'`, 1,810 registered
+//!   overloads; `icu` 1-bit tamper refused); installed bytes match the digests
+//!   below. Both `behavioral` footers read `C_STRUCT / v0.12.0 / v1.2.0`.
+//! * Before the move, every query builder gave byte-identical output on the
+//!   pinned v0.11.0 and on v0.12.0, on both synthetic detections (20,000 to
+//!   500,000 rows, x86_64) and a live Raspberry Pi station's 4,448-row
+//!   `analytics.duckdb` (`aarch64`).
 
 /// One extension build the workspace may embed.
 pub struct Pin {
@@ -106,17 +124,17 @@ pub struct Pin {
 pub const PINS: &[Pin] = &[
     Pin {
         name: "behavioral",
-        extension_version: "v0.11.0",
+        extension_version: "v0.12.0",
         version_target: "v1.2.0",
         platform: "linux_amd64",
-        sha256: "9c84c28c27ca5610cf12a249eebdadfd978a7f74a5a30b6dc23fe37cda87247f",
+        sha256: "cfe1ba209e520f481371388f138a2cfec93bb55f66736d7e5a10ff1e105284fa",
     },
     Pin {
         name: "behavioral",
-        extension_version: "v0.11.0",
+        extension_version: "v0.12.0",
         version_target: "v1.2.0",
         platform: "linux_arm64",
-        sha256: "8b87194d151ae8a77785a8107bee720f114d4acd5953020919c877cfda6e328f",
+        sha256: "a8ae2f5a66da64fe7ec15f0355e3c4f75ad839d1a44d7bbb3e9958965359c87d",
     },
     Pin {
         name: "icu",

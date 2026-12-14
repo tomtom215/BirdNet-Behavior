@@ -435,6 +435,8 @@ pub struct Cli {
     /// Force-downloads the latest `behavioral` build for the bundled `DuckDB`
     /// version from the community registry, loads it to verify, then exits.
     /// Requires `--analytics-db` (or `ANALYTICS_DB_PATH`) and network access.
+    /// For builds from source: a release binary carries its own tested build and
+    /// loads that one first, so there upgrading is what changes the extension.
     #[arg(long)]
     pub refresh_extension: bool,
 

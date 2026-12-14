@@ -134,7 +134,7 @@ const EXTENSION_DIR_NAME: &str = "duckdb-extensions";
 ///
 /// and every dashboard had been empty for days with the health endpoint green.
 /// Two separate things attempt that write: `icu` autoinstalling on the first
-/// query that mentions `CURRENT_DATE`, and stage 2 of
+/// query that mentions `CURRENT_DATE`, and stage 3 of
 /// [`AnalyticsDb::load_extension`] (`INSTALL behavioral FROM community`).
 /// Redirecting the directory fixes both at once, because the replacement sits
 /// beside the database file — which is inside `DATA_DIR`, and therefore inside
@@ -707,7 +707,8 @@ impl AnalyticsDb {
     /// cannot be created.
     pub fn open(path: &Path) -> Result<Self, AnalyticsError> {
         // Open with `allow_unsigned_extensions=true` so the embedded-extension
-        // fallback in `load_extension()` can `LOAD '<path>'` from a temp file.
+        // loader in `load_extension()` and `load_icu()` can `LOAD '<path>'`
+        // from a temp file.
         // DuckDB rejects changes to this setting once the connection is open,
         // so it must be a connection config at open time.
         let config = duckdb::Config::default()
@@ -992,17 +993,21 @@ impl AnalyticsDb {
 
     /// Load the `duckdb-behavioral` extension.
     ///
-    /// Three-stage fallback so the station works fully out of the box:
-    ///   1. `LOAD behavioral` from DuckDB's local extension cache — offline,
-    ///      succeeds when a prior install (or a previous run) already cached
-    ///      the binary.
-    ///   2. `INSTALL behavioral FROM community; LOAD behavioral` — fetches
-    ///      from the community registry on first run when network is up.
-    ///   3. A build-time-embedded copy of the extension binary, staged into a
-    ///      temp file and loaded by path — the offline guarantee on a fresh
-    ///      install whose Pi cannot reach the registry. Only available when
+    /// Three stages, the same order `load_icu` uses:
+    ///   1. The build-time-embedded copy, staged into a temp file and loaded by
+    ///      path. These are the bytes `extension_pins.rs` pins and the release
+    ///      was tested with, and they need no network. Only available when
     ///      `build.rs` was given a binary (via `BIRDNET_BUNDLED_EXTENSION_FILE`
     ///      or `crates/birdnet-behavioral/vendor/behavioral.duckdb_extension`).
+    ///   2. `LOAD behavioral` from the extension directory, where an earlier
+    ///      stage 3 left it.
+    ///   3. `INSTALL behavioral FROM community; LOAD behavioral`, which needs
+    ///      the network.
+    ///
+    /// The embedded copy used to come last. `DuckDB` never replaces a cached
+    /// build by itself, so a station that had once installed v0.11.0 went on
+    /// running it under a binary that embedded v0.12.0 (measured), and a new
+    /// station with network ran whatever the registry served that day.
     ///
     /// Non-fatal at the caller: basic DuckDB queries still work without the
     /// extension; only the behavioural-specific functions (`sessionize`,
@@ -1013,7 +1018,7 @@ impl AnalyticsDb {
     /// Returns an error only when all three stages fail.
     pub fn load_extension(&mut self) -> Result<(), AnalyticsError> {
         // Report a build-time/engine mismatch *before* trying anything,
-        // so it is visible even when stage 2 masks it. A station with network
+        // so it is visible even when stage 3 masks it. A station with network
         // will happily INSTALL the correct build from the community registry
         // and look healthy, while the embedded copy it would need offline is
         // unusable — which is precisely how the v1.5.3-into-v1.5.5 defect
@@ -1033,7 +1038,18 @@ impl AnalyticsDb {
             );
         }
 
-        // 1) Try the locally-cached LOAD (offline-safe).
+        // 1) The pinned build this binary carries.
+        if let Some(bytes) = EMBEDDED_EXTENSION {
+            match self.load_embedded(bytes) {
+                Ok(()) => return Ok(()),
+                Err(e) => tracing::warn!(
+                    error = %e,
+                    "the behavioral extension embedded at build time would not load; falling \
+                     back to a cached or registry build"
+                ),
+            }
+        }
+        // 2) Try the locally-cached LOAD (offline-safe).
         if self
             .conn
             .execute_batch(queries::LOAD_BEHAVIORAL_CACHED)
@@ -1042,25 +1058,34 @@ impl AnalyticsDb {
             self.extension_loaded = true;
             return Ok(());
         }
-        // 2) Try INSTALL FROM community (needs network on first run).
+        // 3) Try INSTALL FROM community (needs network on first run).
         if self.conn.execute_batch(queries::INSTALL_BEHAVIORAL).is_ok() {
             self.extension_loaded = true;
             return Ok(());
         }
-        // 3) Final fallback: embedded binary from build.rs.
-        if let Some(bytes) = EMBEDDED_EXTENSION {
-            return self.load_embedded(bytes);
-        }
-        Err(AnalyticsError::ExtensionLoad(
-            "behavioral extension not loaded: LOAD from cache failed, \
-             INSTALL FROM community failed, and no embedded extension was bundled"
-                .to_string(),
-        ))
+        Err(AnalyticsError::ExtensionLoad(format!(
+            "behavioral extension not loaded: {}, LOAD from cache failed, \
+             and INSTALL FROM community failed",
+            if EMBEDDED_EXTENSION.is_some() {
+                "the embedded copy would not load"
+            } else {
+                "no embedded extension was bundled"
+            }
+        )))
     }
 
-    /// Stage embedded extension bytes to a temp file and `LOAD '<path>'`.
+    /// Stage embedded extension bytes once per process and `LOAD '<path>'`.
     fn load_embedded(&mut self, bytes: &[u8]) -> Result<(), AnalyticsError> {
-        let path = stage_extension(bytes, "behavioral.duckdb_extension")
+        /// Staged once per process, matching `load_icu`'s `ICU_STAGED`: the
+        /// embedded bytes never change for the life of the process, so now that
+        /// stage 1 loads them first, re-writing ~900 KiB on every open would be
+        /// unnecessary SD-card and test-suite churn.
+        static BEHAVIORAL_STAGED: std::sync::OnceLock<Result<PathBuf, String>> =
+            std::sync::OnceLock::new();
+
+        let path = BEHAVIORAL_STAGED
+            .get_or_init(|| stage_extension(bytes, "behavioral.duckdb_extension"))
+            .clone()
             .map_err(AnalyticsError::ExtensionLoad)?;
         load_by_path(&self.conn, &path)
             .map_err(|e| AnalyticsError::ExtensionLoad(format!("load embedded: {e}")))?;
@@ -1177,7 +1202,8 @@ impl AnalyticsDb {
             .ok()
     }
 
-    /// The loaded `behavioral` extension version (e.g. `v0.10.0`).
+    /// The loaded `behavioral` extension version from `DuckDB`'s metadata
+    /// footer (e.g. `v0.12.0`).
     ///
     /// Returns `None` when the extension is not loaded in this connection or its
     /// version is unavailable. Best-effort — any query error maps to `None` — so
@@ -1191,12 +1217,29 @@ impl AnalyticsDb {
             .flatten()
     }
 
+    /// The compiled-in semantic version reported by the extension's own
+    /// `behavioral_version()` scalar function (e.g. `0.12.0`).
+    ///
+    /// Unlike [`Self::extension_version`], which reads `DuckDB`'s metadata
+    /// footer, this calls directly into the loaded shared library. Returns
+    /// `None` when the extension is not loaded or does not expose the function.
+    pub fn behavioral_version(&self) -> Option<String> {
+        self.conn
+            .query_row("SELECT behavioral_version()", [], |r| {
+                r.get::<_, Option<String>>(0)
+            })
+            .ok()
+            .flatten()
+    }
+
     /// Force-reinstall the `behavioral` extension from the community registry
     /// and load it.
     ///
     /// Always re-downloads the latest build for the bundled `DuckDB` version,
     /// even when a cached copy exists. Backs the `--refresh-extension`
-    /// maintenance command. Requires network access.
+    /// maintenance command. Requires network access. A binary that embeds a
+    /// build keeps loading that one ([`Self::load_extension`]); this replaces
+    /// the copy used when there is none, or when it will not load.
     ///
     /// # Errors
     ///
@@ -1500,6 +1543,53 @@ mod tests {
         assert!(
             db.extension_version().is_some(),
             "extension_version should report a version after the embedded load"
+        );
+    }
+
+    /// A build left in the extension directory by an earlier release must not
+    /// win over the one this binary was pinned and tested with.
+    ///
+    /// The cached copy is the embedded bytes with the version in the footer
+    /// (`build.rs` has the layout) changed to `v0.0.1`, so the version `DuckDB`
+    /// reports says which file it loaded. `duckdb_extensions().install_path`
+    /// does not: it names the cached file whichever one is loaded.
+    #[test]
+    fn the_embedded_build_wins_over_a_cached_one() {
+        let Some(bytes) = EMBEDDED_EXTENSION else {
+            crate::gating::skip_or_fail(
+                "an embedded behavioral extension",
+                "the build embedded none (BIRDNET_BUNDLED_EXTENSION_FILE unset)",
+            );
+            return;
+        };
+        let (mut db, tmp) = make_db();
+        let cache = tmp
+            .path()
+            .join(EXTENSION_DIR_NAME)
+            .join(db.duckdb_version().unwrap())
+            .join(db.engine_platform().unwrap());
+        std::fs::create_dir_all(&cache).unwrap();
+        let mut older = bytes.to_vec();
+        let version = older.len() - 512 + 128;
+        older[version..version + 32].fill(0);
+        older[version..version + 6].copy_from_slice(b"v0.0.1");
+        std::fs::write(cache.join("behavioral.duckdb_extension"), older).unwrap();
+
+        // Precondition: `DuckDB` would load the cached copy, and says so.
+        let (cached, _tmp2) = make_db();
+        cached
+            .conn
+            .execute_batch(&format!(
+                "SET extension_directory='{}'; LOAD behavioral;",
+                tmp.path().join(EXTENSION_DIR_NAME).display()
+            ))
+            .unwrap();
+        assert_eq!(cached.extension_version().as_deref(), Some("v0.0.1"));
+
+        db.load_extension().unwrap();
+        assert_eq!(
+            db.extension_version().as_deref(),
+            AnalyticsDb::embedded_extension_version()
         );
     }
 

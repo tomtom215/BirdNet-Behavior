@@ -73,6 +73,9 @@ permissions:
 
 jobs:
   build:
+    # Non-semver asset releases (such as `models-*` or `duckdb-extensions`) are
+    # not BirdNet-Behavior app releases and must not rebuild or fail Docs.
+    if: github.event_name != 'release' || startsWith(github.event.release.tag_name, 'v')
     runs-on: ubuntu-24.04
     # Every non-PR build shares one group, whatever its ref: each builds the
     # *whole* site, so a `main` push that started before a release tag was

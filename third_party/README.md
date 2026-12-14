@@ -60,6 +60,7 @@ taken from. SHA-256 of each file as vendored:
 | `duckdb-2.0.1/hyperloglog.LICENSE` | https://raw.githubusercontent.com/duckdb/duckdb/v1.5.6/third_party/hyperloglog/LICENSE | `3a3fcdbaecbeb1e7dea97843961100c637766e59de4674fed809760283b716e1` |
 | `duckdb-2.0.1/icu.LICENSE` | https://raw.githubusercontent.com/duckdb/duckdb/v1.5.6/extension/icu/third_party/icu/LICENSE | `f0e4446e54a2cee165d69e007f4787183d497c709664e79d6955691bfeb3f837` |
 | `duckdb-2.0.1/jaro_winkler.LICENSE` | https://raw.githubusercontent.com/duckdb/duckdb/v1.5.6/third_party/jaro_winkler/LICENSE | `077815ffd10f0677d060e9d5c0059592d28c41d1e9985c848435e0ea17ea06c3` |
+| `duckdb-2.0.1/jemalloc.LICENSE` | https://raw.githubusercontent.com/duckdb/duckdb/v2.0.1/third_party/jemalloc/LICENSE (linked by DuckDB's Linux `icu` extension builds) | `94aa2caa98c25d942f58b956c71dba6a99ff98fc3a31cbc669fe2a4cd0268b53` |
 | `duckdb-2.0.1/lz4.LICENSE` | https://raw.githubusercontent.com/duckdb/duckdb/v1.5.6/third_party/lz4/LICENSE | `99b8d2d8011d1ce548c5aaf3270c6bee014507fa821c4f9a7e300a9e11015db7` |
 | `duckdb-2.0.1/mbedtls.LICENSE` | https://raw.githubusercontent.com/duckdb/duckdb/v1.5.6/third_party/mbedtls/LICENSE | `9b405ef4c89342f5eae1dd828882f931747f71001cfba7d114801039b52ad09b` |
 | `duckdb-2.0.1/miniz.LICENSE` | https://raw.githubusercontent.com/duckdb/duckdb/v1.5.6/third_party/miniz/LICENSE (CRLF upstream; stored with LF, as `.gitattributes` requires) | `6f20fa7672b00e2e975c291df737cf227addf3ad32e36fef3fe0f416e4664d3d` |

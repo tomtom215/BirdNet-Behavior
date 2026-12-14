@@ -603,6 +603,13 @@ pub fn run_refresh_extension(
         extension = adb.extension_version().as_deref().unwrap_or("unknown"),
         "behavioral extension reinstalled and loaded"
     );
+    if let Some(embedded) = AnalyticsDb::embedded_extension_version() {
+        tracing::warn!(
+            embedded,
+            "this binary carries its own build of the extension and the station loads that one; \
+             the copy just installed is used only if the embedded one will not load"
+        );
+    }
     Ok(())
 }
 

@@ -20,8 +20,13 @@ const SELF_TEST_EVENTS: &str = "(VALUES \
     (TIMESTAMP '2024-05-01 05:00:06', 'T'), \
     (TIMESTAMP '2024-05-01 06:00:00', 'R')) ev(ts, s)";
 
-/// `(check, query over {EVENTS} yielding one VARCHAR, v0.10.0's answer)`.
-const SELF_TEST: [(&str, &str, &str); 11] = [
+/// `(check, query over {EVENTS} yielding one VARCHAR, expected answer)`.
+const SELF_TEST: [(&str, &str, &str); 12] = [
+    (
+        "behavioral_version",
+        "SELECT CASE WHEN length(behavioral_version()) > 0 THEN 'ok' ELSE 'empty' END",
+        "ok",
+    ),
     (
         "sessionize",
         "SELECT CAST(list(sid ORDER BY ts, s) AS VARCHAR) FROM (SELECT ts, s, \
@@ -633,20 +638,20 @@ impl AnalyticsDb {
 
     /// Run every behavioural function the station uses on fixed literal
     /// events, in the shapes the query builders use, and compare each answer
-    /// with the one `behavioral` v0.10.0 gives.
+    /// with the semantics this build was written for (`behavioral` v0.10.0–v0.12.0).
     ///
-    /// `extension_loaded` and `behavioral_version()` only say a library is
-    /// present. A build that loads cleanly and answers differently — v0.10.0
-    /// itself replaced `window_funnel`'s algorithm and changed what
-    /// `sequence_match` returns on a group without timestamps — would leave
-    /// every dashboard rendering plausible, wrong numbers. This is the check
-    /// that notices. It reads no station data.
+    /// `extension_loaded` alone only says a library is present. A build that
+    /// loads cleanly and answers differently — v0.10.0 itself replaced
+    /// `window_funnel`'s algorithm and changed what `sequence_match` returns on
+    /// a group without timestamps — would leave every dashboard rendering
+    /// plausible, wrong numbers. This is the check that notices. It reads no
+    /// station data.
     ///
-    /// The expected values were measured against the published v0.10.0 build
-    /// (DuckDB 1.5.6), not derived, and the tests that run this check still pass
-    /// against v0.10.1 on DuckDB 2.0.0. The two "same instant" checks pin the
-    /// ordering contract the builders rely on (`'strict_increase'`, `(?t>0)`):
-    /// two species heard in one chunk are not an order.
+    /// The expected values were measured against published `behavioral` builds
+    /// (v0.10.0 on DuckDB 1.5.6 through v0.12.0 on DuckDB 2.0.1), not derived.
+    /// The two "same instant" checks pin the ordering contract the builders
+    /// rely on (`'strict_increase'`, `(?t>0)`): two species heard in one chunk
+    /// are not an order.
     ///
     /// # Errors
     ///
@@ -663,7 +668,7 @@ impl AnalyticsDb {
                 .map_err(|e| AnalyticsError::InvalidData(format!("{name}: {e}")))?;
             if got.as_deref() != Some(expected) {
                 return Err(AnalyticsError::InvalidData(format!(
-                    "{name} answered {got:?} where behavioral v0.10.0 answers {expected:?}: \
+                    "{name} answered {got:?} where expected {expected:?}: \
                      the loaded extension's semantics differ from the ones this build's \
                      queries were written for"
                 )));

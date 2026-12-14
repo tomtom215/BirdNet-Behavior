@@ -236,7 +236,7 @@ Options:
       --refresh-extension
           Reinstall the behavioral `DuckDB` extension and exit.
 
-          Force-downloads the latest `behavioral` build for the bundled `DuckDB` version from the community registry, loads it to verify, then exits. Requires `--analytics-db` (or `ANALYTICS_DB_PATH`) and network access.
+          Force-downloads the latest `behavioral` build for the bundled `DuckDB` version from the community registry, loads it to verify, then exits. Requires `--analytics-db` (or `ANALYTICS_DB_PATH`) and network access. For builds from source: a release binary carries its own tested build and loads that one first, so there upgrading is what changes the extension.
 
       --verify-extension
           Verify the behavioral `DuckDB` extension actually loads, and exit.

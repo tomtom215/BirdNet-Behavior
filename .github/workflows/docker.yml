@@ -99,6 +99,9 @@ jobs:
   # ---------------------------------------------------------------------------
   build:
     name: Build ${{ matrix.platform.arch }}
+    # Non-semver asset releases (such as `models-*` or `duckdb-extensions`) are
+    # not BirdNet-Behavior app releases and must not build or fail the workflow.
+    if: github.event_name != 'release' || startsWith(github.event.release.tag_name, 'v')
     runs-on: ${{ matrix.platform.runner }}
     timeout-minutes: 90
     permissions:
@@ -363,7 +366,7 @@ jobs:
     name: Merge multi-arch manifest
     runs-on: ubuntu-24.04
     needs: build
-    if: github.event_name == 'push' || github.event_name == 'release' || (github.event_name == 'workflow_dispatch' && inputs.push)
+    if: github.event_name == 'push' || (github.event_name == 'release' && startsWith(github.event.release.tag_name, 'v')) || (github.event_name == 'workflow_dispatch' && inputs.push)
     timeout-minutes: 15  # observed 21s
     permissions:
       contents: read
