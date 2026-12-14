@@ -157,24 +157,11 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
 COPY . .
 # Optionally fetch the matching `behavioral` DuckDB community extension and
 # embed it into the binary via build.rs, so the released station loads the
-<<<<<<< HEAD
-# extension out of the box without needing network at first run. The DuckDB
-# version is the one libduckdb-sys bundles (kept in sync with the duckdb crate
-# pin in Cargo.toml). If the download fails the build fails, unless
-# BEHAVIORAL_EXTENSION_OPTIONAL is set (below); with it, the variable stays
-# unset and the image falls back to the runtime LOAD / INSTALL FROM community
-# path.
-# MUST equal the DuckDB version libduckdb-sys bundles — the `duckdb = "~1.20001"`
-# pin in the root Cargo.toml, where `20001` encodes DuckDB 2.0.1. `behavioral`
-# (v0.10.1 to v0.12.0) is a stable-C-API build (`C_STRUCT / v1.2.0`), published
-# under the paths of engines it was built for, so this path still has to name
-# the bundled engine. DuckDB's `icu` extension is not needed or embedded.
-=======
 # extension out of the box without needing network at first run. If the download
 # fails the build fails, unless BEHAVIORAL_EXTENSION_OPTIONAL is set (below);
 # with it, the variable stays unset and the image falls back to the runtime
-# LOAD / INSTALL FROM community path.
->>>>>>> 72020533 (Fetch the pinned DuckDB extensions from this repository's own release)
+# LOAD / INSTALL FROM community path. DuckDB's `icu` extension is not needed
+# or embedded.
 #
 # Which builds, and from where, is not decided here: tools/ci/fetch-duckdb-extension.sh
 # reads `crates/birdnet-behavioral/extension_pins.rs` and fetches those exact files
