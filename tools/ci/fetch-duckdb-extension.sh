@@ -44,8 +44,12 @@ sha256_of() {
 # fetch <name> <version> <platform> <sha256>: leaves the verified file at ${work}/ext
 fetch() {
     local url got
+    local -a curl_opts=(-fsSL --retry 3 --retry-delay 2 --max-time 180)
+    case "${mirror}" in
+        https://*) curl_opts+=(--proto "=https" --proto-redir "=https" --tlsv1.2) ;;
+    esac
     url="${mirror}/$1-$2-$3-${4:0:12}.duckdb_extension.gz"
-    if ! curl -fsSL --retry 3 --retry-delay 2 --max-time 180 -o "${work}/ext.gz" "${url}"; then
+    if ! curl "${curl_opts[@]}" -o "${work}/ext.gz" "${url}"; then
         echo "ERROR: could not fetch ${url}" >&2
         echo "If the pin is new, its file must be uploaded first: see extension_pins.rs." >&2
         return 1

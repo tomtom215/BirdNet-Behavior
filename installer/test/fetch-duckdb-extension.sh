@@ -80,6 +80,40 @@ echo "=== so is a file that is not there ==="
 rm -f "${ASSET}"
 refused "a missing file" "could not fetch"
 
+echo "=== https mirrors enforce https-only and TLS 1.2+ ==="
+mkdir -p "${SANDBOX}/bin"
+ARGS_LOG="${SANDBOX}/curl-args.txt"
+cat >"${SANDBOX}/bin/curl" <<'STUB'
+#!/usr/bin/env bash
+set -euo pipefail
+printf '%s\n' "$@" >"${STUB_ARGS_LOG}"
+out=""
+url=""
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+        -o) out="$2"; shift 2 ;;
+        *) url="$1"; shift ;;
+    esac
+done
+cp "${STUB_MIRROR}/$(basename "${url}")" "${out}"
+STUB
+chmod +x "${SANDBOX}/bin/curl"
+out="$(PATH="${SANDBOX}/bin:${PATH}" \
+    STUB_ARGS_LOG="${ARGS_LOG}" \
+    STUB_MIRROR="${SANDBOX}/mirror" \
+    DUCKDB_EXTENSION_MIRROR="https://example.invalid/duckdb-extensions" \
+    run icu linux_amd64 "${OUT}")"; rc=$?
+args_flat="$(tr '\n' ' ' <"${ARGS_LOG}" 2>/dev/null || true)"
+if [ "${rc}" -eq 0 ] \
+    && grep -q -- '--proto =https' <<<"${args_flat}" \
+    && grep -q -- '--proto-redir =https' <<<"${args_flat}" \
+    && grep -q -- '--tlsv1.2' <<<"${args_flat}"; then
+    pass "https mirror passes --proto =https --proto-redir =https --tlsv1.2"
+else
+    fail "https mirror flags missing (exit ${rc}): args='${args_flat}' out='${out}'"
+fi
+rm -f "${OUT}"
+
 if [ "${FAILED}" -ne 0 ]; then
     echo "fetch-duckdb-extension: FAILED"
     exit 1
