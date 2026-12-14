@@ -149,6 +149,17 @@ pub fn start_disk_manager(
 
     let mut handles = Vec::new();
 
+    // `AppState::recording_dir` is deliberately the source of truth here: it is
+    // the exact directory the detection daemon extracts clips into and the web
+    // serves them from. Keying off the config's `RECS_DIR` instead would
+    // monitor a directory nothing necessarily writes to.
+    let recordings_dir = state.recording_dir();
+    let already_monitored = cli
+        .watch_dir
+        .as_ref()
+        .is_some_and(|w| same_directory(w, &recordings_dir));
+    let holds_clips = already_monitored;
+
     // ── Transient stream dir: drain by age and size ────────────────────────
     if let Some(stream_dir) = cli.watch_dir.clone() {
         let retention = if cli.stream_retention_secs > 0 {
@@ -178,15 +189,15 @@ pub fn start_disk_manager(
                 check_interval_secs: 60,
                 exclude_paths: cli.disk_exclude.clone(),
                 locked_file_names: Vec::new(),
-                // The segments the pipeline is reading right now (PR-1 / S-3):
-                // the drain, the size cap and the disk-full purge all skip
-                // them. The database's locked clips live in the recordings
-                // dir and never name a raw segment, so they are not consulted
-                // here.
-                locked_provider: Some({
-                    let in_flight = in_flight.clone();
-                    std::sync::Arc::new(move || Some(in_flight.names()))
-                }),
+                // The segments the pipeline is reading right now (PR-1 / S-3),
+                // plus the clips the database keeps back (locked/reviewed) when
+                // this directory is also the recordings directory (N25-11).
+                locked_provider: Some(stream_protected(
+                    in_flight,
+                    state,
+                    cli.retain_reviewed_audio,
+                    holds_clips,
+                )),
                 // Not the recordings manager's `purge_ineffective_flag` (N25-10):
                 // the ephemeral stream directory is usually a RAM disk far below
                 // the threshold and would otherwise overwrite the recordings
@@ -213,13 +224,6 @@ pub fn start_disk_manager(
     }
 
     // ── Persistent recordings dir: disk-full backstop only ─────────────────
-    //
-    // `AppState::recording_dir` is deliberately the source of truth here: it is
-    // the exact directory the detection daemon extracts clips into and the web
-    // serves them from. Keying off the config's `RECS_DIR` instead would
-    // monitor a directory nothing necessarily writes to.
-    let recordings_dir = state.recording_dir();
-    let already_monitored = cli.watch_dir.as_ref().is_some_and(|w| *w == recordings_dir);
     if let Some(notice) =
         super::startup_notices::keep_overridden_by_watch_dir(full_disk_action, already_monitored)
     {
@@ -300,6 +304,58 @@ pub fn resolve_full_disk_action(
             FullDiskAction::Purge
         }
     }
+}
+
+/// Canonicalize `path`, or — when the leaf does not exist yet on disk (such as
+/// a fresh station's lazily-created `recordings/` directory) — canonicalize its
+/// parent directory and rejoin the leaf name.
+fn canonicalize_or_parent(path: &std::path::Path) -> Option<PathBuf> {
+    if let Ok(canon) = std::fs::canonicalize(path) {
+        return Some(canon);
+    }
+    let name = path.file_name()?;
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| std::path::Path::new("."));
+    Some(std::fs::canonicalize(parent).ok()?.join(name))
+}
+
+/// True when `a` and `b` refer to the same directory (either literally equal,
+/// or resolving to the same canonical path — including via a symlinked parent
+/// before a lazily-created leaf directory exists on disk).
+fn same_directory(a: &std::path::Path, b: &std::path::Path) -> bool {
+    a == b
+        || canonicalize_or_parent(a)
+            .zip(canonicalize_or_parent(b))
+            .is_some_and(|(ca, cb)| ca == cb)
+}
+
+/// What the stream manager may not delete: the segments the pipeline is
+/// reading now and, when its directory is the recordings directory
+/// (`holds_clips`), the clips the database keeps back too (N25-11).
+///
+/// Without the second half a station run with `--watch-dir` equal to its
+/// recordings directory had every locked and reviewed clip drained once it was
+/// older than `STREAM_RETENTION_SECS`, and the disk-full purge took the oldest
+/// with no regard for locks. A failed database read protects nothing it can
+/// name, so the cycle deletes nothing (`None`), as the recordings manager's
+/// own provider does.
+fn stream_protected(
+    in_flight: &birdnet_core::detection::daemon::InFlight,
+    state: &birdnet_web::state::AppState,
+    retain_reviewed: bool,
+    holds_clips: bool,
+) -> birdnet_core::audio::capture::LockedFilesProvider {
+    let in_flight = in_flight.clone();
+    let state = state.clone();
+    std::sync::Arc::new(move || {
+        let mut names = in_flight.names();
+        if holds_clips {
+            names.extend(locked_clips(&state, retain_reviewed)?);
+        }
+        Some(names)
+    })
 }
 
 /// Spawn one disk-manager thread for `config`, logging what it will do.
@@ -507,7 +563,7 @@ mod tests {
     use super::{
         DEFAULT_PURGE_THRESHOLD, DEFAULT_STREAM_MAX_MB, DEFAULT_STREAM_RETENTION_SECS,
         avahi_written_message, locked_clips, maybe_install_avahi_service, resolve_full_disk_action,
-        start_disk_manager,
+        same_directory, start_disk_manager, stream_protected,
     };
     use crate::helpers::test_support::{config_with, default_cli, test_state_in};
     use birdnet_core::audio::capture::FullDiskAction;
@@ -536,6 +592,283 @@ mod tests {
         assert_eq!(resolve_full_disk_action(Some(&cfg)), FullDiskAction::Purge);
         let cfg = config_with(&[("FULL_DISK", "")]);
         assert_eq!(resolve_full_disk_action(Some(&cfg)), FullDiskAction::Purge);
+    }
+
+    /// N25-11: with the watch directory equal to the recordings directory,
+    /// the stream manager's drain and purge skip the clips the database keeps
+    /// back (locked, and reviewed when `retain_reviewed` is on), and a failed
+    /// read of them deletes nothing that cycle.
+    /// Counterpart: with the two apart it protects only what is in flight.
+    #[test]
+    fn a_stream_dir_that_holds_clips_protects_the_locked_ones() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let state = test_state_in(dir.path());
+        state
+            .with_db(|conn| {
+                conn.execute_batch(
+                    "INSERT INTO detections (Date, Time, Sci_Name, Com_Name, Confidence, File_Name, is_locked, review_verdict)
+                     VALUES ('2026-05-19', '09:00:00', 'Pica pica', 'Magpie', 0.9, 'kept.wav', 1, NULL),
+                            ('2026-05-19', '09:00:02', 'Pica pica', 'Magpie', 0.9, 'reviewed.wav', 0, 'confirmed'),
+                            ('2026-05-19', '09:00:05', 'Pica pica', 'Magpie', 0.9, 'free.wav', 0, NULL);",
+                )
+            })
+            .expect("seed");
+        let in_flight = birdnet_core::detection::daemon::InFlight::default();
+        let _reading = in_flight.claim(std::path::Path::new("/stream/segment.wav"));
+
+        let holds_with_reviewed =
+            stream_protected(&in_flight, &state, true, true)().expect("readable");
+        assert!(
+            holds_with_reviewed.iter().any(|n| n == "kept.wav"),
+            "locked clip must be protected: {holds_with_reviewed:?}"
+        );
+        assert!(
+            holds_with_reviewed.iter().any(|n| n == "reviewed.wav"),
+            "reviewed clip must be protected when retain_reviewed=true: {holds_with_reviewed:?}"
+        );
+        assert!(
+            holds_with_reviewed
+                .iter()
+                .any(|n| n.ends_with("segment.wav")),
+            "{holds_with_reviewed:?}"
+        );
+        assert!(
+            !holds_with_reviewed.iter().any(|n| n == "free.wav"),
+            "{holds_with_reviewed:?}"
+        );
+
+        let holds_locked_only =
+            stream_protected(&in_flight, &state, false, true)().expect("readable");
+        assert!(holds_locked_only.iter().any(|n| n == "kept.wav"));
+        assert!(!holds_locked_only.iter().any(|n| n == "reviewed.wav"));
+
+        let apart = stream_protected(&in_flight, &state, true, false)().expect("readable");
+        assert!(!apart.iter().any(|n| n == "kept.wav"), "{apart:?}");
+        assert!(!apart.iter().any(|n| n == "reviewed.wav"), "{apart:?}");
+
+        state
+            .with_db(|conn| conn.execute_batch("DROP TABLE detections;"))
+            .expect("break the database");
+        assert_eq!(
+            stream_protected(&in_flight, &state, true, true)(),
+            None,
+            "a failed read of the locked clips must delete nothing, not everything"
+        );
+    }
+
+    /// N25-11 end-to-end: drive a real `DiskManager` configured as the stream
+    /// manager when `--watch-dir == recordings_dir`, proving that:
+    /// 1. age drain (`STREAM_RETENTION_SECS`) keeps aged locked, reviewed, and
+    ///    in-flight flat clips while draining aged unlocked clips;
+    /// 2. disk-full purge (`PurgePolicy::OldestFirst`) keeps locked and
+    ///    reviewed clips both flat in `recordings_dir` and nested under
+    ///    `By_Date/<date>/<species>/` (whether `File_Name` is bare or a
+    ///    relative subpath) while purging unlocked siblings;
+    /// 3. a failed database read deletes nothing at all in either pass.
+    #[test]
+    fn stream_manager_on_recordings_dir_preserves_locked_and_reviewed_clips_across_drain_and_purge()
+    {
+        use birdnet_core::audio::capture::{DiskManager, DiskManagerConfig, PurgePolicy};
+        use std::time::{Duration, SystemTime};
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let recs = tmp.path().join("recordings");
+        let nested_dir = recs.join("By_Date").join("2026-05-19").join("Magpie");
+        std::fs::create_dir_all(&nested_dir).expect("mkdir By_Date");
+        let state = test_state_in(tmp.path());
+
+        let write_aged = |path: &std::path::Path, age_secs: u64| {
+            std::fs::write(path, b"RIFF....").expect("write clip");
+            let old = SystemTime::now() - Duration::from_secs(age_secs);
+            std::fs::File::options()
+                .write(true)
+                .open(path)
+                .expect("open")
+                .set_modified(old)
+                .expect("set mtime");
+        };
+
+        state
+            .with_db(|conn| {
+                conn.execute_batch(
+                    "INSERT INTO detections (Date, Time, Sci_Name, Com_Name, Confidence, File_Name, is_locked, review_verdict)
+                     VALUES ('2026-05-19', '09:00:00', 'Pica pica', 'Magpie', 0.9, 'flat_locked.wav', 1, NULL),
+                            ('2026-05-19', '09:00:01', 'Pica pica', 'Magpie', 0.9, 'flat_reviewed.wav', 0, 'confirmed'),
+                            ('2026-05-19', '09:00:02', 'Pica pica', 'Magpie', 0.9, 'flat_unlocked.wav', 0, NULL),
+                            ('2026-05-19', '09:00:03', 'Pica pica', 'Magpie', 0.9, 'nested_locked_bare.wav', 1, NULL),
+                            ('2026-05-19', '09:00:04', 'Pica pica', 'Magpie', 0.9, 'By_Date/2026-05-19/Magpie/nested_reviewed_subpath.wav', 0, 'confirmed'),
+                            ('2026-05-19', '09:00:05', 'Pica pica', 'Magpie', 0.9, 'nested_unlocked.wav', 0, NULL);",
+                )
+            })
+            .expect("seed detections");
+
+        // Flat clips (all older than 60 s, with locked/reviewed oldest so they
+        // would be taken first if unprotected).
+        write_aged(&recs.join("flat_locked.wav"), 3600);
+        write_aged(&recs.join("flat_reviewed.wav"), 3500);
+        write_aged(&recs.join("in_flight.wav"), 3400);
+        write_aged(&recs.join("flat_unlocked.wav"), 3300);
+
+        // Nested By_Date clips (locked/reviewed oldest so disk-full purge sees
+        // them first and must skip them to remove `nested_unlocked.wav`).
+        write_aged(&nested_dir.join("nested_locked_bare.wav"), 3600);
+        write_aged(&nested_dir.join("nested_reviewed_subpath.wav"), 3500);
+        write_aged(&nested_dir.join("nested_unlocked.wav"), 3000);
+
+        let in_flight = birdnet_core::detection::daemon::InFlight::default();
+        let _claim = in_flight.claim(&recs.join("in_flight.wav"));
+
+        // 1. Age drain only (purge_threshold = 100 avoids disk-full purge).
+        let age_mgr = DiskManager::new(DiskManagerConfig {
+            monitored_dir: recs.clone(),
+            purge_threshold: 100,
+            full_disk_action: FullDiskAction::Purge,
+            purge_policy: PurgePolicy::OldestFirst,
+            stream_retention_secs: 60,
+            locked_provider: Some(stream_protected(&in_flight, &state, true, true)),
+            ..DiskManagerConfig::default()
+        });
+        assert!(age_mgr.run_once(), "age drain cycle runs");
+        assert!(
+            recs.join("flat_locked.wav").exists(),
+            "aged locked flat clip kept"
+        );
+        assert!(
+            recs.join("flat_reviewed.wav").exists(),
+            "aged reviewed flat clip kept"
+        );
+        assert!(
+            recs.join("in_flight.wav").exists(),
+            "aged in-flight segment kept"
+        );
+        assert!(
+            !recs.join("flat_unlocked.wav").exists(),
+            "aged unlocked flat clip must be drained by STREAM_RETENTION_SECS"
+        );
+        assert!(
+            nested_dir.join("nested_unlocked.wav").exists(),
+            "flat age drain never descends into By_Date/"
+        );
+
+        // 1b. Size-cap drain (`stream_max_bytes`) also preserves locked,
+        //     reviewed, and in-flight flat clips while removing unlocked ones.
+        write_aged(&recs.join("flat_over_cap.wav"), 10);
+        let cap_mgr = DiskManager::new(DiskManagerConfig {
+            monitored_dir: recs.clone(),
+            purge_threshold: 100,
+            full_disk_action: FullDiskAction::Purge,
+            purge_policy: PurgePolicy::OldestFirst,
+            stream_retention_secs: 0,
+            stream_max_bytes: 1,
+            locked_provider: Some(stream_protected(&in_flight, &state, true, true)),
+            ..DiskManagerConfig::default()
+        });
+        assert!(cap_mgr.run_once(), "size-cap drain cycle runs");
+        assert!(
+            recs.join("flat_locked.wav").exists(),
+            "locked flat clip survives stream_max_bytes"
+        );
+        assert!(
+            recs.join("flat_reviewed.wav").exists(),
+            "reviewed flat clip survives stream_max_bytes"
+        );
+        assert!(
+            recs.join("in_flight.wav").exists(),
+            "in-flight flat clip survives stream_max_bytes"
+        );
+        assert!(
+            !recs.join("flat_over_cap.wav").exists(),
+            "unlocked flat clip is trimmed by stream_max_bytes"
+        );
+
+        // 2. Disk-full purge (`purge_threshold = 0`, `PurgePolicy::OldestFirst`):
+        //    add a fresh unlocked flat clip so both flat and By_Date purges
+        //    have an expendable candidate alongside the older locked/reviewed ones.
+        write_aged(&recs.join("flat_purgeable.wav"), 10);
+        let full_mgr = DiskManager::new(DiskManagerConfig {
+            monitored_dir: recs.clone(),
+            purge_threshold: 0,
+            full_disk_action: FullDiskAction::Purge,
+            purge_policy: PurgePolicy::OldestFirst,
+            stream_retention_secs: 0,
+            locked_provider: Some(stream_protected(&in_flight, &state, true, true)),
+            ..DiskManagerConfig::default()
+        });
+        assert!(full_mgr.run_once(), "disk-full purge cycle runs");
+        assert!(
+            recs.join("flat_locked.wav").exists(),
+            "locked flat clip survives full disk"
+        );
+        assert!(
+            recs.join("flat_reviewed.wav").exists(),
+            "reviewed flat clip survives full disk"
+        );
+        assert!(
+            recs.join("in_flight.wav").exists(),
+            "in-flight clip survives full disk"
+        );
+        assert!(
+            !recs.join("flat_purgeable.wav").exists(),
+            "unlocked flat clip is purged on a full disk"
+        );
+        assert!(
+            nested_dir.join("nested_locked_bare.wav").exists(),
+            "nested locked clip (bare File_Name) survives full disk"
+        );
+        assert!(
+            nested_dir.join("nested_reviewed_subpath.wav").exists(),
+            "nested reviewed clip (subpath File_Name) survives full disk"
+        );
+        assert!(
+            !nested_dir.join("nested_unlocked.wav").exists(),
+            "nested unlocked clip is purged on a full disk"
+        );
+
+        // 3. Failed DB read: even aged unlocked files must not be touched.
+        write_aged(&recs.join("survivor_on_db_err.wav"), 3600);
+        state
+            .with_db(|conn| conn.execute_batch("DROP TABLE detections;"))
+            .expect("break detections table");
+        let broken_mgr = DiskManager::new(DiskManagerConfig {
+            monitored_dir: recs.clone(),
+            purge_threshold: 0,
+            full_disk_action: FullDiskAction::Purge,
+            purge_policy: PurgePolicy::OldestFirst,
+            stream_retention_secs: 60,
+            locked_provider: Some(stream_protected(&in_flight, &state, true, true)),
+            ..DiskManagerConfig::default()
+        });
+        assert!(
+            !broken_mgr.run_once(),
+            "cycle must abort without deleting when locked_provider returns None"
+        );
+        assert!(
+            recs.join("survivor_on_db_err.wav").exists(),
+            "nothing may be deleted when locked clips cannot be read"
+        );
+    }
+
+    #[test]
+    fn same_directory_recognises_identical_and_canonical_paths() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let real = dir.path().join("recordings");
+        std::fs::create_dir_all(&real).expect("mkdir");
+        assert!(same_directory(&real, &real.join(".")));
+        assert!(!same_directory(&real, dir.path()));
+
+        // Symlinked parent where the leaf `recordings/` does not exist yet
+        // (fresh station before first clip extraction).
+        #[cfg(unix)]
+        {
+            let real_parent = dir.path().join("real_data");
+            std::fs::create_dir_all(&real_parent).expect("mkdir real_data");
+            let link_parent = dir.path().join("link_data");
+            std::os::unix::fs::symlink(&real_parent, &link_parent).expect("symlink");
+            assert!(same_directory(
+                &link_parent.join("recordings"),
+                &real_parent.join("recordings"),
+            ));
+        }
     }
 
     #[test]

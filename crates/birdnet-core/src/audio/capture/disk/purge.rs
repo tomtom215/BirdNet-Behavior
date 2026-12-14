@@ -7,10 +7,40 @@ use std::path::{Path, PathBuf};
 
 use crate::audio::capture::process::is_audio_file;
 
+/// Check whether a single `locked_file_names` entry matches `path` (whose
+/// basename is `file_name`).
+///
+/// Supports bare filenames (`clip.wav`), relative subpaths (`By_Date/.../clip.wav`),
+/// `./`-prefixed entries, and Windows-style backslash separators even on Unix.
+/// Empty or `.`-only entries never match.
+fn locked_entry_matches(path: &Path, file_name: &str, entry: &str) -> bool {
+    if !entry.contains('/') && !entry.contains('\\') {
+        return !entry.is_empty() && entry != "." && entry == file_name;
+    }
+    let normalized: std::borrow::Cow<'_, str> = if entry.contains('\\') {
+        std::borrow::Cow::Owned(entry.replace('\\', "/"))
+    } else {
+        std::borrow::Cow::Borrowed(entry)
+    };
+    let mut trimmed = normalized.as_ref();
+    while let Some(rest) = trimmed.strip_prefix("./") {
+        trimmed = rest;
+    }
+    if trimmed.is_empty() || trimmed == "." {
+        return false;
+    }
+    if trimmed.contains('/') {
+        path.ends_with(Path::new(trimmed))
+    } else {
+        trimmed == file_name
+    }
+}
+
 /// Check whether a file is protected from purge.
 ///
 /// A file is protected if its path starts with any of `exclude_paths`,
-/// or its filename appears in `locked_file_names`.
+/// its filename appears in `locked_file_names`, or a relative subpath entry
+/// in `locked_file_names` matches the tail of `path`.
 pub(super) fn is_protected(
     path: &Path,
     exclude_paths: &[PathBuf],
@@ -22,7 +52,9 @@ pub(super) fn is_protected(
         }
     }
     if let Some(name) = path.file_name().map(|n| n.to_string_lossy())
-        && locked_file_names.iter().any(|l| l == name.as_ref())
+        && locked_file_names
+            .iter()
+            .any(|l| locked_entry_matches(path, name.as_ref(), l))
     {
         return true;
     }
@@ -630,9 +662,44 @@ mod tests {
 
     #[test]
     fn is_protected_by_locked_name() {
-        let locked = vec!["important.wav".to_string()];
+        let locked = vec![
+            "important.wav".to_string(),
+            "By_Date/2026-05-19/Magpie/nested.wav".to_string(),
+            "./By_Date/2026-05-19/Robin/dot_rel.wav".to_string(),
+            "./dot_flat.wav".to_string(),
+            r"By_Date\2026-05-19\Wren\win_sep.wav".to_string(),
+            String::new(),
+            "./".to_string(),
+            ".".to_string(),
+        ];
         assert!(is_protected(
             Path::new("/any/dir/important.wav"),
+            &[],
+            &locked
+        ));
+        assert!(is_protected(
+            Path::new("/recs/By_Date/2026-05-19/Magpie/important.wav"),
+            &[],
+            &locked
+        ));
+        assert!(is_protected(
+            Path::new("/recs/By_Date/2026-05-19/Magpie/nested.wav"),
+            &[],
+            &locked
+        ));
+        assert!(is_protected(
+            Path::new("/recs/By_Date/2026-05-19/Robin/dot_rel.wav"),
+            &[],
+            &locked
+        ));
+        assert!(is_protected(Path::new("/recs/dot_flat.wav"), &[], &locked));
+        assert!(is_protected(
+            Path::new("/recs/By_Date/2026-05-19/Wren/win_sep.wav"),
+            &[],
+            &locked
+        ));
+        assert!(!is_protected(
+            Path::new("/recs/By_Date/2026-05-19/Other/nested.wav"),
             &[],
             &locked
         ));
