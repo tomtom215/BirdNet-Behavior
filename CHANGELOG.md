@@ -7,6 +7,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.20.0] - 2026-12-15
+
+> **Downgrade / Rollback Note (`<= v0.19.0`):** Upgrading from `v0.19.0` or earlier is forward-compatible in place,
+> but rolling back to `<= v0.19.0` after `v0.20.0` has opened your databases is **not** a binary-only swap:
+> - **DuckDB (`analytics.duckdb`):** DuckDB `2.0.0` (`v0.19.0`) and `2.0.1` (`v0.20.0`) share storage
+>   `VERSION_NUMBER = 69`, while `v0.20.0` adds `Source TEXT` to `detections` (17 columns vs `v0.19.0`'s 16).
+>   Because the storage version matches, `v0.19.0` opens the file without triggering an automatic rebuild and
+>   subsequent 16-column writes fail with a column-count mismatch.
+> - **SQLite (`birds.db`):** Migrations 59, 61, and 68 alter `UNIQUE` constraints referenced by `v0.19.0`'s
+>   `ON CONFLICT` clauses (review verdicts, notification rules, and per-species thresholds).
+> - **How to roll back cleanly:** Stop the service, restore the pre-upgrade `birds.db` snapshot (taken
+>   automatically by `install.sh update` or your own backup), delete `analytics.duckdb` (and any `.wal` beside it —
+>   `v0.19.0` rebuilds it automatically from SQLite on startup), restore the `v0.19.0` binary, and start the service.
+
 ### Security
 
 - **HLS control and alert-rule import deserialization limits (`#322`).** Enforced explicit 4 KiB body and
@@ -36,9 +50,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 
 - **BirdNET+ V3.0.1 Global 12K + Geomodel V4.0 Global 17K as the default classifier and occurrence filter
-  (`#318`).** Fresh installs and default catalogues now run BirdNET+ V3.0.1 Global 12K FP16 (~174 MB, 11 725
+  (`#318`, `#327`).** Fresh installs and default catalogues now run BirdNET+ V3.0.1 Global 12K FP16 (~174 MB, 11 725
   classes, 3.0 s @ 32 kHz windows) paired with BirdNET+ Geomodel V4.0 Global 17K FP16 (~19 MB, deterministic
-  `birdnet_id` join over 11 655 classes). Low-RAM `birdnet-v3-pruned` (~72 MB, ~324 MiB peak RSS) and
+  `birdnet_id` join over 11 655 classes), with first-party GitHub Release mirror URLs (`models-v3.0.1`) in the
+  model catalogue ahead of Zenodo. Low-RAM `birdnet-v3-pruned` (~72 MB, ~324 MiB peak RSS) and
   `birdnet-v3-geomodel-int8` (~9.9 MB) entries are available in the catalogue for 1 GB boards. Model-family-aware
   defaults apply when unset (`CONFIDENCE=0.50`, `SENSITIVITY=1.0`, `SF_THRESH=0.10` on V3.0.1; V2.4 keeps
   `0.70 / 1.25 / 0.03`), with upstream BirdNET sensitivity parity on probability outputs.
@@ -276,11 +291,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   restored `birdnet.conf` to mode `0600` when `config_path` is unset, or saves it beside `birds.db` (mode
   `0600`) with `sudo birdnet-behavior --apply-config` guidance when `config_path` is root-owned or read-only
   (such as `/etc/birdnet/birdnet.conf` under systemd).
-- **DuckDB v2.0.1, lockfile, and CI Actions refresh (`#322`, `#316`, pre-release).** Upgraded `duckdb` /
-  `libduckdb-sys` to `1.20001.0` (DuckDB v2.0.1), updated 12 locked crates (`aws-lc-rs 1.20.0`, `rustls 0.23.49`,
-  `tokio 1.54.2`, `tracing 0.1.45`, `tar 0.4.47`, dropping unused `fs_extra 1.3.0`) with
+- **DuckDB v2.0.1, lockfile, and CI Actions refresh (`#322`, `#316`, `#328`, pre-release).** Upgraded `duckdb` /
+  `libduckdb-sys` to `1.20001.0` (DuckDB v2.0.1), updated locked crates (`aws-lc-rs 1.20.0`, `rustls 0.23.49`,
+  `tokio 1.54.2`, `tracing 0.1.45`, `tar 0.4.47`, `hyper-rustls 0.27.11`, `jni` / `jni-macros 0.22.5`,
+  `tracing-serde 0.2.1`, `zlib-rs 0.6.10`, dropping unused `fs_extra` and `combine`) with
   `THIRD_PARTY_LICENSES.txt` verified up to date, and refreshed GitHub Actions pins (`taiki-e/install-action`
-  2.90.19, `github/codeql-action` 4.39.6, `marocchino/sticky-pull-request-comment` 4.0.0).
+  2.91.0, `github/codeql-action` 4.39.6, `marocchino/sticky-pull-request-comment` 4.0.0).
 - **DuckDB's `icu` extension is no longer embedded, loaded, or required.** Time-series look-back queries
   previously emitted `CURRENT_DATE` and `CURRENT_TIMESTAMP` in SQL, which was the only reason builds embedded
   a ~17–20 MB C++ ABI-locked `icu` extension per platform. Those queries now anchor on station-local
@@ -438,6 +454,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **Release workflow triggers, Docker V3.0-preview3 upgrade preservation, macOS installer safety, operator drift, and
+  analytics/CLI fixes (`#329`).**
+  - Restored `push: tags:` triggers in `.github/workflows/docker.yml` and `.github/workflows/docs.yml` (stable tags
+    only for `docs.yml`, excluding pre-releases) because `release.yml`'s `GITHUB_TOKEN`-created releases suppress
+    downstream `on: release: published` triggers; added Incident 13 guard in `scripts/check-ci-config.py`.
+  - Preserved existing `v0.17.1`–`v0.19.0` BirdNET+ V3.0-preview3 Docker volumes (`BirdNET+_V3.0-preview3_Global_11K_FP32.onnx`,
+    `_Labels.csv`, and Geomodel V3.0.2) in `docker/entrypoint.sh` without silently downloading or orphaning 541 MB,
+    and ensured explicit `BIRDNET_MODEL=...preview3...` resolves its preview3 labels CSV.
+  - Corrected commented `PRIVACY_THRESHOLD=0.25` → `0.04` and swept stale V2.4-default / V3.0-preview guidance across
+    `README.md`, `CITATION.cff`, `RELEASING.md`, `STABILITY.md`, `Dockerfile`, `docker-compose*.yml`, `.env.example`,
+    `quickstart.sh`, `install.sh`, `src/cli.rs` (`cli-help.txt`), and 20 `docs/book/` pages.
+  - Removed hardcoded `BNB_STATION_LAT=0.0` / `BNB_STATION_LON=0.0` from the macOS LaunchAgent plist (which overrode
+    `birdnet.conf` to Null Island) and added `SHA256SUMS` verification for macOS release tarballs in `installer/lib/85-macos.sh`.
+  - Mirrored `POST /admin/species/manage/detections` to `AnalyticsDb` (preserving locked rows in both stores),
+    cleaned up `/tmp/bnb-ext-<pid>-*` on `--verify-extension` exit, made `tracing` optional under
+    `birdnet-behavioral/analytics` to silence `--no-default-features` warnings, and fixed migration 68's downgrade
+    version comment (`<= 0.19.0`).
 - **SQLite WAL POSIX lock preservation, single-tx WAL checkpointing, and live `/admin/doctor` OOM fix (`#318`,
   `#321`).** Replaced `File::open` in `has_sqlite_header` with `stat(2)` so scheduled integrity checks and
   `--doctor` never cancel SQLite's process-wide POSIX `fcntl` advisory locks (SQLite §2.2.1), preventing external
@@ -12251,7 +12284,8 @@ x86_64 Linux.
 - systemd installer script with ALSA microphone auto-detection and
   automatic BirdNET+ model download from Zenodo.
 
-[Unreleased]: https://github.com/tomtom215/BirdNet-Behavior/compare/v0.19.0...HEAD
+[Unreleased]: https://github.com/tomtom215/BirdNet-Behavior/compare/v0.20.0...HEAD
+[0.20.0]: https://github.com/tomtom215/BirdNet-Behavior/compare/v0.19.0...v0.20.0
 [0.19.0]: https://github.com/tomtom215/BirdNet-Behavior/compare/v0.18.1...v0.19.0
 [0.18.1]: https://github.com/tomtom215/BirdNet-Behavior/compare/v0.18.0...v0.18.1
 [0.18.0]: https://github.com/tomtom215/BirdNet-Behavior/compare/v0.17.1...v0.18.0

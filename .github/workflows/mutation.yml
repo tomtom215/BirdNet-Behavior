@@ -231,7 +231,7 @@ jobs:
     needs: scope
     if: needs.scope.outputs.active_pkgs != '[]'
     runs-on: ubuntu-24.04
-    timeout-minutes: 45  # observed 2m58s
+    timeout-minutes: 45  # observed 10m24s
     strategy:
       fail-fast: false
       matrix:
