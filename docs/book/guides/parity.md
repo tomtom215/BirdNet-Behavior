@@ -12,11 +12,13 @@ birdnet-go.** They run the same BirdNET V2.4 network and differ in how a score
 becomes a stored row (the table below). This project is held to BirdNET-Pi,
 because that is where its users and its settings file come from.
 
-## What you get out of the box
+## What you get out of the box (and how to match BirdNET-Pi)
 
-A new install runs **BirdNET V2.4** with its **range (occurrence) filter v2**, and the three settings that decide what becomes a stored row default to BirdNET-Pi's own values:
+A new install runs **BirdNET+ V3.0.1 Global 12K** with **Geomodel V4.0** (3.0 s windows at 32 kHz, calibrated probabilities, 11 725 classes, Apache-2.0; defaults `CONFIDENCE=0.50`, `SENSITIVITY=1.0`, `SF_THRESH=0.10`, `PRIVACY_THRESHOLD=0.04`, `PRIVACY_RANK=0`). Its detections are newer than BirdNET-Pi's V2.4 network and differ by design.
 
-| | BirdNET-Pi | A new install here |
+To match **BirdNET-Pi** out of the box, install with `--classifier birdnet-v24` (or `BIRDNET_CLASSIFIER=birdnet-v24` in Docker): that selects **BirdNET V2.4** with its **range (occurrence) filter v2**, and the settings that decide what becomes a stored row automatically default to BirdNET-Pi's own values:
+
+| | BirdNET-Pi | BirdNet-Behavior (`--classifier birdnet-v24`) |
 |---|---|---|
 | Classifier | BirdNET V2.4 | BirdNET V2.4 (`birdnet-v24.onnx`, FP32 where BirdNET-Pi runs FP16) |
 | Occurrence filter | MData v1 by default | MData v2 (`birdnet-v24-range-v2.onnx`); v1 is not hosted as ONNX |
@@ -24,12 +26,10 @@ A new install runs **BirdNET V2.4** with its **range (occurrence) filter v2**, a
 | `SENSITIVITY` | 1.25 | 1.25, with BirdNET-Pi's meaning |
 | Human-sound rule | on: a human class in the top 10 masks the window | on: `PRIVACY_RANK` 10, the same rule |
 
-BirdNET+ V3.0 preview, which releases up to v0.17.1 installed for everyone, is a different network: it listens to 4.5 s windows (V2.4: 3 s), reports calibrated probabilities (V2.4: raw scores that `SENSITIVITY` reshapes), and names about 11 500 species (V2.4: 6 522). Its detections are not BirdNET-Pi's and are not meant to be. Choose it with `--classifier birdnet-v3` (see [Installation](../getting-started/installation.md#which-classifier-a-new-install-runs)) if you want the newer model. Two defaults here are tuned to V2.4 and say less on V3.0: `SENSITIVITY` is ignored (V3.0 reports calibrated probabilities), and the human-sound rule hardly fires (measured below: 0 of 31 windows of read speech).
-
 Two things to know if you are upgrading rather than installing:
 
-- **The classifier is not changed.** A station that has a configuration keeps the classifier that configuration names, and a Docker volume that holds the V3.0 model keeps V3.0.
-- **Two defaults move with the binary.** A station that never set `CONFIDENCE` (not in `birdnet.conf`, not saved on the Settings page or in the onboarding wizard) now records at 0.70, not 0.75. A station that sets neither `PRIVACY_RANK` nor `PRIVACY_THRESHOLD` now has the human-sound rule **on**, where before nothing was suppressed: a window in which a human class ranks in the model's top 10 classes, and the windows either side, are not recorded. Set `PRIVACY_RANK=0` to switch it off.
+- **The classifier is not changed.** A station that has a configuration keeps the classifier that configuration names, and an existing Docker volume (V2.4, legacy V3.0-preview3, or V3.0.1) keeps its model.
+- **Model-family defaults follow the active classifier.** On BirdNET+ V3.0.1, unset settings default to `CONFIDENCE=0.50`, `SF_THRESH=0.10`, `PRIVACY_THRESHOLD=0.04` (calibrated human-voice probability) and `PRIVACY_RANK=0`. On BirdNET V2.4, unset settings default to `CONFIDENCE=0.70`, `SENSITIVITY=1.25`, `SF_THRESH=0.03`, `PRIVACY_THRESHOLD=0.0` and `PRIVACY_RANK=10` (BirdNET-Pi's top-10 rule; set `PRIVACY_RANK=0` to switch it off).
 
 ## Moving an existing station to BirdNET-Pi's results
 
@@ -113,13 +113,13 @@ The decomposition below runs BirdNET-Pi's FP16 TFLite model and this project's F
 - **The resampler (fixed).** The earlier version of this page called the 28 % input difference on the 44.1 kHz clip "the model's sensitivity to a nearly silent input, not a fault in either resampler". It was a fault in this project's: the resampling library delays its output by `128 x ratio - 1` samples, the code removed only the whole-sample part, and every recording whose rate is not 48 kHz arrived early by 0.69 sample at 44.1 kHz (0.38 at 22.05 kHz, 0.67 at 48 to 32 kHz, 1.0 at 32 to 48 kHz). Shifting this project's chunk by the measured 0.689 sample moved the raw score from 0.863 back to 1.201 (BirdNET-Pi: 1.202). The delay is now made a whole number and removed; the remaining 0.005 to 0.017 sample is the library's own interpolation grid. BirdNET-Pi's recorders write 48 kHz, so most stations never resample; RTSP streams, uploaded files and 32 kHz (V3.0) analysis do.
 - **Fractional `OVERLAP` (not fixed, tiny).** BirdNET-Pi computes the step as `int((3 - overlap) x 48000)` in 64-bit floats; this project as `3 x 48000 - int(overlap x 48000)` in 32-bit. For 14 of 59 overlaps in steps of 0.05 the step differs by one or two samples (0.7: 110 399 against 110 400), which cannot matter, except that when the last window would hold exactly the 1.5 s minimum the extra sample decides whether it exists: 48 of 9 145 combinations, never at `OVERLAP=0`, and for a 15 s segment only at 2.10.
 
-## The default V3.0 path, against an independent reference
+## The legacy V3.0-preview3 path, against an independent reference
 
-There is no BirdNET-Pi to compare V3.0 with, so `tools/parity/v3_reference.py` is a reference that shares no code with the pipeline: soundfile, a plain-mean mono mix, **soxr** (not rubato) for the resample to 32 kHz, slicing into 4.5 s windows, onnxruntime. It was run on all 120 recordings of both sets and compared with `tests/parity_dump.rs` on the V3.0 model: 119 recordings give a comparison (the digital-silence clip makes the model output NaN in the reference; this project treats a non-finite score as 0), 655 windows, the same window count on every recording. **The top species is the same in 650 of 655 windows**; the five that are not are every window of the pure 1 kHz tone, where two species tie at 0.026. On the 650 windows with the same top species the probabilities differ by a median 0.00003, a 99th percentile 0.0003 and at most 0.0040; the 200 of them that score 0.7 or more differ by at most 0.0040. This checks the front end (decode, resample, window) and the confidence mapping of the default model; it does not say V3.0 identifies birds better or worse than V2.4.
+There is no BirdNET-Pi to compare BirdNET+ V3.0 with, so `tools/parity/v3_reference.py` is a reference that shares no code with the pipeline: soundfile, a plain-mean mono mix, **soxr** (not rubato) for the resample to 32 kHz, slicing into 4.5 s windows (for the V3.0-preview3 model tested here), onnxruntime. It was run on all 120 recordings of both sets and compared with `tests/parity_dump.rs` on V3.0-preview3: 119 recordings give a comparison (the digital-silence clip makes preview3 output NaN in the reference; this project treats a non-finite score as 0), 655 windows, the same window count on every recording. **The top species is the same in 650 of 655 windows**; the five that are not are every window of the pure 1 kHz tone, where two species tie at 0.026. On the 650 windows with the same top species the probabilities differ by a median 0.00003, a 99th percentile 0.0003 and at most 0.0040; the 200 of them that score 0.7 or more differ by at most 0.0040. This checks the front end (decode, resample, window) and the confidence mapping; it does not say V3.0 identifies birds better or worse than V2.4.
 
 ### What the human-sound rule does on V3.0
 
-The rule is BirdNET-Pi's, written for V2.4, where a window of speech puts a human class among the model's ten best. On the same 91 clips the rule masks **246 of 665 windows (37.0 %) on V2.4 and 18 of 459 (3.9 %) on V3.0**. On the five LibriVox speech clips it masks 26 of 44 windows on V2.4 and **0 of 31 on V3.0**, on three ESC-50 laughing, coughing and crying clips 6 of 6 and 0 of 3, on five crowd recordings 41 of 50 and 7 of 35. On one of those speech clips V3.0 gives its human classes a probability of 0.002 or less in all seven windows (rank 12 to 55 of 11 560 classes), so a confidence threshold would not catch it either (`PRIVACY_THRESHOLD` 0.01 to 0.03 is below that). **On a V3.0 station the default does not keep conversation out of the table, and a station that opted into V3.0 should not rely on it for privacy.** Nothing in this project measured a setting that does.
+BirdNET-Pi's `PRIVACY_RANK=10` rule was written for V2.4, where a window of speech puts a human class among the model's ten best. Measured on V3.0-preview3 across 91 clips, that rank rule masked only 18 of 459 windows (3.9 %, vs 37.0 % on V2.4) and 0 of 31 LibriVox speech windows; meanwhile on BirdNET+ V3.0.1 live outdoor audio, `Homo sapiens` carries a low ambient prior (~0.004–0.012) that lands inside ranks 4–9 whenever few birds sing, so `PRIVACY_RANK=10` would over-mask outdoor audio. For BirdNET+ V3.0.1, BirdNet-Behavior therefore turns `PRIVACY_RANK` off (`0`) and defaults to **`PRIVACY_THRESHOLD=0.04`** (empirically calibrated on Raspberry Pi 4B outdoor audio: `0.00%` false-positive rate across 460 pure-bird/ambient chunks where `max = 0.0104`, while genuine speech reaches `0.044–0.080` and suppresses the window and its neighbours).
 
 ## What is not the same, whatever you do
 
@@ -127,14 +127,14 @@ With the defaults above, a default station still differs from BirdNET-Pi's in th
 
 | | BirdNET-Pi | birdnet-go (from its source, not run) | This project |
 |---|---|---|---|
-| **Default model** | V2.4 | V2.4 | V2.4 for a new install; BirdNET+ V3.0 preview is a choice (`--classifier birdnet-v3`) and an older station keeps the model it has |
-| **`SENSITIVITY`** | sigmoid slope `clamp(2 - S, 0.5, 1.5)`; default 1.25 gives 0.75 | the slope itself; default 1.0 | BirdNET-Pi's, on V2.4; ignored by V3.0 |
-| **Confidence threshold** | 0.7, `>=` | 0.8 in code (0.7 in its shipped config file), strictly `>` | 0.70, `>=` |
+| **Default model** | V2.4 | V2.4 | BirdNET+ V3.0.1 + Geomodel V4.0 for a new install; BirdNET V2.4 is an opt-in choice (`--classifier birdnet-v24`) and an existing station keeps the model it has |
+| **`SENSITIVITY`** | sigmoid slope `clamp(2 - S, 0.5, 1.5)`; default 1.25 gives 0.75 | the slope itself; default 1.0 | BirdNET-Pi's (`1.25`) on V2.4; ignored by V3.0.1 (`1.0`) |
+| **Confidence threshold** | 0.7, `>=` | 0.8 in code (0.7 in its shipped config file), strictly `>` | `0.50` on V3.0.1, `0.70` on V2.4, `>=` |
 | **Overlap** | 0.0 | 0.0 in code, 1.5 in its shipped config file | 0.0 |
-| **Range filter** | MData v1 (v2 optional) | its own latest model, threshold 0.01 | v2 with V2.4 (v1 is not hosted as ONNX); V3.0 has its own geomodel; threshold 0.03 |
+| **Range filter** | MData v1 (v2 optional) | its own latest model, threshold 0.01 | Geomodel V4.0 (threshold `0.10`) with V3.0.1; MData v2 (threshold `0.03`) with V2.4 (v1 is not hosted as ONNX) |
 | **Week asked of the range filter** | ISO week 1 to 53, raw | 48-week year (four per month) | 48-week year |
 | **No location set** | passes 0.0, 0.0 (or -1, -1) to the model | filter skipped | filter off; every species passes. An explicit 0.0, 0.0 is used as given: the magpie recording stores nothing, as in BirdNET-Pi |
-| **Human sounds** | any human class in the top 10 masks the window and its neighbours | the human detection alone is dropped; filter on | BirdNET-Pi's rule, on by default (`PRIVACY_RANK` 10) |
+| **Human sounds** | any human class in the top 10 masks the window and its neighbours | the human detection alone is dropped; filter on | `PRIVACY_THRESHOLD=0.04` on V3.0.1 (`PRIVACY_RANK=0`); BirdNET-Pi's `PRIVACY_RANK=10` on V2.4 |
 | **Sound labels** (`Dog`, `Engine`, `Human vocal`, …) | stored like a species | not checked (its human classes are dropped, row above) | not stored as species; still read by the noise and human-sound rules |
 | **Rows** | every window that clears the bar | merged over 15 s, adaptive threshold on by default | every window that clears the bar; the duplicate, corroboration and adaptive-threshold features are off by default |
 | **Stored confidence / week** | 4 decimals / ISO week | 2 decimals / none | full precision / 48-week-year week |

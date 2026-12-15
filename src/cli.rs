@@ -760,7 +760,9 @@ pub struct Cli {
     /// human sounds) at or above which an analysis window is suppressed, along
     /// with the windows either side of it. Read from the model's output before
     /// the detection threshold applies, so this value binds on its own: lower
-    /// suppresses more. Typical values: 0.01-0.03.
+    /// suppresses more. When omitted, defaults to 0.04 for BirdNET+ V3.0.1
+    /// (calibrated human-sound probability) and 0.0 for BirdNET V2.4 (which
+    /// uses `--privacy-rank 10`). Set `0.0` explicitly to disable.
     #[arg(
         long,
         default_value = "0.0",
@@ -775,12 +777,13 @@ pub struct Cli {
     /// (0 = off).
     ///
     /// Read from the model's output before the detection threshold applies, as
-    /// BirdNET-Pi reads it. The default, 10, is BirdNET-Pi's own at its own
-    /// default (`PRIVACY_THRESHOLD=0` gives `human_cutoff = max(10, …)`), so a
-    /// station nobody has customised does not keep a clip of a conversation
-    /// near its microphone. For a BirdNET-Pi `PRIVACY_THRESHOLD` of `p`, set
-    /// this to `max(10, 60 × p)`. It works beside `--privacy-threshold`;
-    /// either rule suppresses a window. Config key: `PRIVACY_RANK`.
+    /// BirdNET-Pi reads it. When omitted, defaults to 0 (off) on BirdNET+
+    /// V3.0.1 (which uses `--privacy-threshold 0.04` instead) and 10 on
+    /// BirdNET V2.4 (BirdNET-Pi's own default at `PRIVACY_THRESHOLD=0`, where
+    /// `human_cutoff = max(10, …)`). For a BirdNET-Pi `PRIVACY_THRESHOLD` of
+    /// `p`, set this to `max(10, 60 × p)`. It works beside
+    /// `--privacy-threshold`; either rule suppresses a window. Config key:
+    /// `PRIVACY_RANK`.
     #[arg(
         long,
         default_value = "10",

@@ -17,9 +17,10 @@
 curl --proto '=https' --tlsv1.2 -fsSL https://github.com/tomtom215/BirdNet-Behavior/releases/latest/download/install.sh | bash
 ```
 
-When the release it resolves publishes an `aarch64-apple-darwin` build (v0.17.1
-does), this downloads and installs it, installs the classifier (BirdNET V2.4 and
-its range filter by default, `--classifier birdnet-v3` for the V3.0 preview; see
+When the release it resolves publishes an `aarch64-apple-darwin` build, this
+downloads and SHA-256-verifies it against `SHA256SUMS`, installs the classifier
+(BirdNET+ V3.0.1 + Geomodel V4.0 by default, `--classifier birdnet-v24` for
+BirdNET V2.4; see
 [Installation](../getting-started/installation.md#which-classifier-a-new-install-runs)),
 writes a starter config under `~/Library/Application Support/birdnet-behavior/`,
 and writes a ready-to-load LaunchAgent. If that asset is missing for the version
@@ -54,13 +55,15 @@ cargo build --release    # analytics is a default feature; ONNX Runtime download
 
 The binary lands at `target/release/birdnet-behavior`. It does not download a
 model on its own: install one into a folder you own and point the config at it
-(`MODEL_PATH`, `LABELS_PATH` and, for the occurrence filter, `METADATA_MODEL_PATH`;
+(`MODEL_PATH`, `LABELS_PATH`, `METADATA_MODEL_PATH`, and `METADATA_LABELS_PATH`;
 the command prints the paths):
 
 ```bash
-BIRDNET_MODEL_DIR=~/models target/release/birdnet-behavior --install-model birdnet-v24
-BIRDNET_MODEL_DIR=~/models target/release/birdnet-behavior --install-model birdnet-v24-range-v2
+BIRDNET_MODEL_DIR=~/models target/release/birdnet-behavior --install-model birdnet-v3
+BIRDNET_MODEL_DIR=~/models target/release/birdnet-behavior --install-model birdnet-v3-geomodel
 ```
+
+(Or install `birdnet-v24` and `birdnet-v24-range-v2` for BirdNET-Pi V2.4 parity.)
 
 ### One-shot verification
 
@@ -107,8 +110,9 @@ target/release/birdnet-behavior -c birdnet.conf --analytics-db analytics.duckdb
 
 A ready-to-edit LaunchAgent lives at
 [`packaging/macos/com.tomtom215.birdnet-behavior.plist`](https://github.com/tomtom215/BirdNet-Behavior/blob/main/packaging/macos/com.tomtom215.birdnet-behavior.plist).
-Copy it to `~/Library/LaunchAgents/`, edit the paths and station coordinates,
-then `launchctl load -w` it. See the comments in the plist for details.
+Copy it to `~/Library/LaunchAgents/`, edit the paths to match your install
+(station coordinates come from `LATITUDE`/`LONGITUDE` in `birdnet.conf`), then
+`launchctl load -w` it. See the comments in the plist for details.
 
 ## What is *not* used on macOS
 

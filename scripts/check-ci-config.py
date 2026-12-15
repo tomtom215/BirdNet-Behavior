@@ -118,6 +118,16 @@ they get their own gate.
      being worked out (not a merge commit, no base in the checkout) checks
      every row, the direction that over-reports.
 
+ 13. A downstream release workflow triggered on `on: release:` while
+     `release.yml` creates GitHub Releases with `github.token` (`GITHUB_TOKEN`).
+     GitHub Actions suppresses workflow runs triggered by `GITHUB_TOKEN` to
+     prevent recursive runs, so switching `docker.yml` and `docs.yml` from
+     `push: tags:` to `release: types: [published]` silently prevented tagged
+     releases from publishing container images or versioned documentation —
+     and switching `docs.yml`'s filter to `startsWith(tag_name, 'v')` also let
+     pre-release tags (`vX.Y.Z-rc.1`) through. Both workflows must trigger on
+     `push: tags:` (and `docs.yml` must match stable `vX.Y.Z` tags only).
+
 Run from the repository root. Requires PyYAML, and cargo-mutants for the
 mutant-enumeration checks (`--list` builds nothing; it costs ~0.2 s per row).
 Checks 4 and 5 additionally need `GITHUB_TOKEN` with `actions: read`; outside
@@ -149,6 +159,7 @@ import yaml
 MUTATION_WORKFLOW = ".github/workflows/mutation.yml"
 CI_WORKFLOW = ".github/workflows/ci.yml"
 RELEASE_WORKFLOW = ".github/workflows/release.yml"
+DOCKER_WORKFLOW = ".github/workflows/docker.yml"
 DOCS_WORKFLOW = ".github/workflows/docs.yml"
 
 # Matrix rows may omit `package`; the workflow falls back to this.
@@ -1297,6 +1308,130 @@ def check_docs_publish_main_as_dev(docs_path: str = DOCS_WORKFLOW) -> None:
           f"{docs_path} runs the script's self-test before the real build")
 
 
+def workflow_triggers(spec: dict) -> object:
+    """Return the workflow's `on:` mapping/list/string (PyYAML parses `on` as True)."""
+    return spec.get(True, spec.get("on"))
+
+
+def has_release_event_trigger(spec: dict) -> bool:
+    """Whether a workflow listens to GitHub's `release` event."""
+    on = workflow_triggers(spec)
+    if isinstance(on, dict):
+        return "release" in on
+    if isinstance(on, list):
+        return "release" in on
+    return on == "release"
+
+
+def push_tag_globs(spec: dict) -> list[str]:
+    """Return `on.push.tags` patterns declared by a workflow."""
+    on = workflow_triggers(spec)
+    if not isinstance(on, dict):
+        return []
+    push = on.get("push")
+    if not isinstance(push, dict):
+        return []
+    tags = push.get("tags")
+    if isinstance(tags, str):
+        return [tags]
+    if isinstance(tags, list):
+        return [str(t) for t in tags]
+    return []
+
+
+def github_tag_glob_matches(pattern: str, tag: str) -> bool:
+    """Match a GitHub Actions tag filter glob (supports `*`, `?`, `+`, `[...]`)."""
+    regex = ["^"]
+    i = 0
+    while i < len(pattern):
+        ch = pattern[i]
+        if ch == "*":
+            regex.append(".*")
+        elif ch == "?":
+            regex.append(".")
+        elif ch == "+":
+            # GitHub Actions filter patterns treat `+` as "one or more of the preceding token".
+            regex.append("+")
+        elif ch == "[":
+            end = pattern.find("]", i + 1)
+            if end == -1:
+                regex.append(re.escape(ch))
+            else:
+                regex.append(pattern[i:end + 1])
+                i = end
+        else:
+            regex.append(re.escape(ch))
+        i += 1
+    regex.append("$")
+    return re.match("".join(regex), tag) is not None
+
+
+def check_release_triggers_not_suppressed(
+    workflows_glob: str = ".github/workflows/*.yml",
+    release_path: str = RELEASE_WORKFLOW,
+    docker_path: str = DOCKER_WORKFLOW,
+    docs_path: str = DOCS_WORKFLOW,
+) -> None:
+    """Downstream release workflows use `push: tags:`, never `GITHUB_TOKEN`-suppressed `release:` (incident 13)."""
+    print("\nRelease-publishing workflows trigger on tag push, not GITHUB_TOKEN-suppressed `release` (incident 13)")
+
+    # Self-tests on synthetic fixtures so the detector itself cannot silently go blind.
+    check(has_release_event_trigger({True: {"release": {"types": ["published"]}}}),
+          "fixture: detects mapping `on: {release: {types: [published]}}`")
+    check(has_release_event_trigger({True: ["push", "release"]}),
+          "fixture: detects list `on: [push, release]`")
+    check(has_release_event_trigger({True: "release"}),
+          "fixture: detects scalar `on: release`")
+    check(not has_release_event_trigger({True: {"push": {"tags": ["v[0-9]+.[0-9]+.[0-9]+"]}}}),
+          "fixture: accepts `on: {push: {tags: [...]}}`")
+    check(github_tag_glob_matches("v[0-9]+.[0-9]+.[0-9]+", "v0.20.0")
+          and not github_tag_glob_matches("v[0-9]+.[0-9]+.[0-9]+", "v0.20.0-rc.1")
+          and not github_tag_glob_matches("v[0-9]+.[0-9]+.[0-9]+", "models-v3.0.1"),
+          "fixture: stable tag glob matches v0.20.0 and rejects v0.20.0-rc.1 and models-v3.0.1")
+    check(github_tag_glob_matches("v[0-9]+.[0-9]+.[0-9]*", "v0.20.0-rc.1"),
+          "fixture: wildcard tag glob matches pre-release tags (must be refused for docs.yml)")
+
+    # Confirm release.yml creates releases with GITHUB_TOKEN / github.token.
+    release_text = open(release_path, encoding="utf-8").read()
+    uses_default_token = (
+        "gh release create" in release_text
+        and ("github.token" in release_text or "secrets.GITHUB_TOKEN" in release_text)
+    )
+    check(uses_default_token,
+          f"{release_path} creates GitHub Releases with GITHUB_TOKEN (suppresses downstream `on: release:`)")
+
+    # No workflow may rely on `on: release:` while release.yml uses GITHUB_TOKEN.
+    offenders = []
+    for path in sorted(glob.glob(workflows_glob)):
+        spec = yaml.safe_load(open(path, encoding="utf-8"))
+        if has_release_event_trigger(spec):
+            offenders.append(path)
+    check(not offenders,
+          f"no workflow triggers on `on: release:` (suppressed by GITHUB_TOKEN; found: {', '.join(offenders) or 'none'})")
+
+    # docker.yml must trigger on stable + pre-release semver tags via `push.tags`.
+    docker_spec = yaml.safe_load(open(docker_path, encoding="utf-8"))
+    docker_tags = push_tag_globs(docker_spec)
+    check(bool(docker_tags), f"{docker_path} declares `on.push.tags` ({docker_tags})")
+    check(
+        any(github_tag_glob_matches(p, "v0.20.0") for p in docker_tags)
+        and any(github_tag_glob_matches(p, "v0.20.0-rc.1") for p in docker_tags)
+        and not any(github_tag_glob_matches(p, "models-v3.0.1") for p in docker_tags),
+        f"{docker_path} `on.push.tags` matches v0.20.0 and v0.20.0-rc.1, and ignores models-v3.0.1",
+    )
+
+    # docs.yml must trigger on stable semver tags ONLY via `push.tags` (no pre-releases).
+    docs_spec = yaml.safe_load(open(docs_path, encoding="utf-8"))
+    docs_tags = push_tag_globs(docs_spec)
+    check(bool(docs_tags), f"{docs_path} declares `on.push.tags` ({docs_tags})")
+    check(
+        any(github_tag_glob_matches(p, "v0.20.0") for p in docs_tags)
+        and not any(github_tag_glob_matches(p, "v0.20.0-rc.1") for p in docs_tags)
+        and not any(github_tag_glob_matches(p, "models-v3.0.1") for p in docs_tags),
+        f"{docs_path} `on.push.tags` matches stable v0.20.0 only (excludes v0.20.0-rc.1 and models-v3.0.1)",
+    )
+
+
 def check_release_notes_link_the_versions_manual(release_path: str = RELEASE_WORKFLOW) -> None:
     """A stable release's body links the manual built from that tag.
 
@@ -1819,6 +1954,7 @@ def main(argv: list[str] | None = None) -> int:
     check_fuzz_targets_are_run()
     check_workflows_readme()
     check_docs_publish_main_as_dev()
+    check_release_triggers_not_suppressed()
     check_release_notes_link_the_versions_manual()
     check_runners_are_pinned()
     check_and_or_never_selects_a_falsy_value()

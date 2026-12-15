@@ -16,8 +16,8 @@
 #   curl --proto '=https' --tlsv1.2 -fsSL https://github.com/tomtom215/BirdNet-Behavior/releases/latest/download/install.sh | sudo bash -s -- --version 0.5.1
 #   # from a saved copy:
 #   sudo bash install.sh [--version 0.5.1]
-#   # choose the classifier of a NEW install (default: BirdNET V2.4):
-#   sudo bash install.sh --classifier birdnet-v3
+#   # choose the classifier of a NEW install (default: BirdNET+ V3.0.1):
+#   sudo bash install.sh --classifier birdnet-v24
 #
 # When an existing install is detected the script offers update / repair /
 # reinstall / uninstall. You can also pick one explicitly:
@@ -44,12 +44,12 @@
 #
 # Offline / air-gapped install (no internet on the target):
 #   BIRDNET_BINARY_TARBALL=/path/to/birdnet-behavior-<ver>-<target>.tar.gz \
-#     BIRDNET_LOCAL_MODEL=/path/to/birdnet-v24.onnx sudo -E bash install.sh
+#     BIRDNET_LOCAL_MODEL=/path/to/birdnet-v3.onnx sudo -E bash install.sh
 #   Installs the binary from a tarball you already downloaded (skips the GitHub
 #   fetch + checksum round-trip — you vouch for the local file), and the
 #   classifier from a model file you already downloaded, which IS checked: it
 #   must have the sha256 and size this release pins, exactly as a download must.
-#   BIRDNET_SKIP_MODEL=1 instead skips the model altogether (~193 MB for BirdNET+
+#   BIRDNET_SKIP_MODEL=1 instead skips the model altogether (~202 MB for BirdNET+
 #   V3.0.1 + Geomodel V4.0, ~85 MB for BirdNET V2.4): place the files in <data>/models and
 #   restart afterwards.
 #
@@ -141,12 +141,12 @@ REQUIRED_GLIBC="2.39"
 # Rough free-space floor for a fresh install: the model download + binary + DB
 # headroom. Below this we warn (model download would otherwise fail mid-way
 # with a less obvious error). It depends on the classifier, so
-# select_classifier (52-classifier.sh) sets it: 600 for BirdNET V2.4 and 900
-# for the BirdNET+ V3.0 preview (~541 MB). V2.4's is not about its ~85 MB of
-# files: the binary that installs them refuses unless the model's size PLUS a
-# 512 MiB margin is free (FREE_SPACE_MARGIN in model_catalog.rs), 564 MiB for
-# the 54 MB model.
-REQUIRED_FREE_MB=900
+# select_classifier (52-classifier.sh) sets it: 600 for BirdNET V2.4 and 750
+# for BirdNET+ V3.0.1 (~174 MB model + 8 MB labels + 19 MB geomodel, plus the
+# binary's 512 MiB free-space margin in model_catalog.rs). V2.4's is not about
+# its ~85 MB of files: the binary refuses unless the model's size PLUS that
+# 512 MiB margin is free (564 MiB for the 54 MB model).
+REQUIRED_FREE_MB=750
 
 # Set to 1 by main() when an already-running service is stopped for an upgrade,
 # so we know to restart it afterwards rather than leave it down.
@@ -197,7 +197,7 @@ DEFAULT_CLASSIFIER="${CLASSIFIER_V3}"
 # is already installed, into CLASSIFIER.
 CLASSIFIER_REQUEST="${BIRDNET_CLASSIFIER:-}"
 
-# BirdNET V2.4 (the default): FP32 ONNX (~54 MB), labels the binary carries
+# BirdNET V2.4 (opt-in for BirdNET-Pi parity): FP32 ONNX (~54 MB), labels the binary carries
 # (BirdNET-Pi's English names on V2.4's class order — the file birdnet-go
 # publishes names 460 of 6 522 classes differently, which would split a species
 # in two the day a BirdNET-Pi history is imported), and the range filter v2
@@ -1546,8 +1546,8 @@ select_classifier "${DEFAULT_CLASSIFIER}"
 # ---------------------------------------------------------------------------
 # Installing the models: the binary does it (MDL-09).
 #
-# Every model file a station runs — BirdNET V2.4 and its range filter, the
-# BirdNET+ V3.0 preview and its geomodel — is installed by
+# Every model file a station runs — BirdNET+ V3.0.1 and Geomodel V4.0,
+# BirdNET V2.4 and its range filter — is installed by
 # `birdnet-behavior --install-model <id>`. The binary fetches each file from its
 # origins in order (this project's release first, then the publisher's), resumes
 # a transfer that dropped, gives up on one that stalls, tries the origins again a
@@ -2017,7 +2017,7 @@ write_config() {
 #                          # it records every window as a detection.
 # SENSITIVITY=1.0          # 0.5–1.5, default 1.0 for V3.0.1 (1.0 = calibrated scores untouched; >1.0 more detections)
 # OVERLAP=0.0              # seconds of overlap between analysis windows
-# PRIVACY_THRESHOLD=0.25   # calibrated human-sound probability cutoff for V3.0.1 (replaces V2.4\'s top-10 rank rule; 0.0 = off)
+# PRIVACY_THRESHOLD=0.04   # calibrated human-sound probability cutoff for V3.0.1 (replaces V2.4\'s top-10 rank rule; 0.0 = off)
 # PRIVACY_RANK=0           # top-N rank rule (off by default on V3.0.1; 10 on V2.4)
 # DATABASE_LANG=en'
     fi
@@ -3521,7 +3521,7 @@ remove_data_or_keep() {
     if [ "${BIRDNET_PURGE:-0}" = "1" ]; then
         do_purge=1
     elif [ "${INTERACTIVE}" = 1 ] \
-        && yesno "  Also delete ALL data — database, recordings, models (up to ~560 MB), config?" n; then
+        && yesno "  Also delete ALL data — database, recordings, models (~202 MB for V3.0.1, ~85 MB for V2.4), config?" n; then
         do_purge=1
     fi
 
@@ -3948,9 +3948,10 @@ mac_brew_dep() { # $1=formula  $2=why
 # ${MAC_DATA_DIR}/models by asking the binary to install them (`--install-model`)
 # — the one install mechanism every installer uses (55-model.sh says what it
 # does). The files land under the names the binary gives them
-# (birdnet-v24.onnx, birdnet-v24_labels.txt, birdnet-v24-range-v2.onnx; for the
-# V3.0 preview birdnet-v3.onnx, birdnet-v3_labels.csv, birdnet-v3-geomodel.onnx
-# and birdnet-v3-geomodel_labels.txt), which is what the config below names.
+# (birdnet-v24.onnx, birdnet-v24_labels.txt, birdnet-v24-range-v2.onnx; for
+# BirdNET+ V3.0.1: birdnet-v3.onnx, birdnet-v3_labels.csv,
+# birdnet-v3-geomodel.onnx and birdnet-v3-geomodel_labels.txt), which is what
+# the config below names.
 #
 # Run on every install, also over a config that is kept, so a re-run retries
 # what failed and replaces what does not verify. A failed classifier is
@@ -4054,7 +4055,7 @@ macos_setup_config_and_agent() { # $1=binary path
         # request, else the default. (An existing config below is left as it is,
         # and so is the model it names.)
         if [ -n "${CLASSIFIER_REQUEST}" ] && ! valid_classifier_id "${CLASSIFIER_REQUEST}"; then
-            fatal "Unknown classifier '${CLASSIFIER_REQUEST}'. Choose ${CLASSIFIER_V24} (the default) or ${CLASSIFIER_V3}."
+            fatal "Unknown classifier '${CLASSIFIER_REQUEST}'. Choose ${CLASSIFIER_V3} (the default) or ${CLASSIFIER_V24}."
         fi
         local mac_classifier="${CLASSIFIER_REQUEST:-${DEFAULT_CLASSIFIER}}"
         local mac_models="${MAC_DATA_DIR}/models"
@@ -4128,11 +4129,6 @@ CONF
   <key>KeepAlive</key><true/>
   <key>StandardOutPath</key><string>${HOME}/Library/Logs/birdnet-behavior.log</string>
   <key>StandardErrorPath</key><string>${HOME}/Library/Logs/birdnet-behavior.err.log</string>
-  <key>EnvironmentVariables</key>
-  <dict>
-    <key>BNB_STATION_LAT</key><string>0.0</string>
-    <key>BNB_STATION_LON</key><string>0.0</string>
-  </dict>
 </dict>
 </plist>
 PLIST
@@ -4140,7 +4136,6 @@ PLIST
     echo
     echo -e "${BOLD}Next steps (macOS):${RESET}"
     echo "  1. Edit your coordinates:  ${MAC_DATA_DIR}/birdnet.conf  (LATITUDE/LONGITUDE)"
-    echo "     and BNB_STATION_LAT/LON in ${MAC_PLIST}"
     echo "  2. Start it:  launchctl load -w \"${MAC_PLIST}\""
     echo "  3. The first microphone access shows a permission prompt — approve it under"
     echo "     System Settings → Privacy & Security → Microphone."
@@ -4148,6 +4143,52 @@ PLIST
     echo "     The classifier's files are in ${MAC_DATA_DIR}/models; MODEL_PATH in the config names them."
     echo "     New installs take --classifier birdnet-v3 (default) or birdnet-v24; an existing config is kept."
     echo "  Uninstall any time with:  ./uninstall.sh   (or --purge to remove data too)"
+}
+
+# Verify a downloaded macOS release archive against the release's SHA256SUMS,
+# matching Linux's verification standard in 50-binary.sh: a missing, unreachable,
+# duplicate, malformed, or mismatched checksum aborts via `fatal` before
+# anything is extracted or installed.
+macos_verify_archive_sha256() { # $1=version  $2=asset  $3=workdir
+    local version="$1" asset="$2" workdir="$3"
+    local sums_url="https://github.com/${REPO}/releases/download/v${version}/SHA256SUMS"
+    local sums_line expected actual
+
+    info "Downloading SHA256SUMS for verification…"
+    if ! download "${sums_url}" "${workdir}/SHA256SUMS"; then
+        fatal "SHA256SUMS could not be downloaded from ${sums_url}, so ${asset} cannot be verified. Refusing to install an unverified binary."
+    fi
+
+    sums_line="$(awk -v want="${asset}" '
+        { name = $2; sub(/^\*/, "", name); sub(/^.*\//, "", name)
+          if (name == want) printf "%s  %s\n", $1, name }
+    ' "${workdir}/SHA256SUMS")"
+
+    if [ -z "${sums_line}" ]; then
+        fatal "The published SHA256SUMS for v${version} has no entry for ${asset}, so it cannot be verified. Refusing to install."
+    fi
+    if [ "$(printf '%s\n' "${sums_line}" | wc -l)" -ne 1 ]; then
+        fatal "The published SHA256SUMS for v${version} lists ${asset} more than once. Refusing to guess which digest is authoritative."
+    fi
+
+    expected="$(printf '%s\n' "${sums_line}" | awk '{print tolower($1)}')"
+    if ! [[ "${expected}" =~ ^[0-9a-f]{64}$ ]]; then
+        fatal "The published SHA256SUMS entry for ${asset} has a malformed digest. Refusing to install."
+    fi
+
+    if command -v shasum >/dev/null 2>&1; then
+        actual="$(shasum -a 256 "${workdir}/${asset}" | awk '{print tolower($1)}')"
+    elif command -v sha256sum >/dev/null 2>&1; then
+        actual="$(sha256sum "${workdir}/${asset}" | awk '{print tolower($1)}')"
+    else
+        fatal "Neither shasum nor sha256sum is available to verify ${asset}. Refusing to install an unverified binary."
+    fi
+
+    if [ "${actual}" = "${expected}" ]; then
+        success "Checksum verified against SHA256SUMS (${asset})"
+    else
+        fatal "Checksum mismatch for ${asset} against published SHA256SUMS. The download is corrupt or tampered. Aborting install."
+    fi
 }
 
 macos_install() {
@@ -4176,6 +4217,7 @@ macos_install() {
         tmp="$(mktemp -d)"
         track_tmpdir "${tmp}"
         download_large "${url}" "${tmp}/${asset}" "${asset}"
+        macos_verify_archive_sha256 "${version}" "${asset}" "${tmp}"
         tar -xzf "${tmp}/${asset}" -C "${tmp}"
         inner="${tmp}/${BINARY_NAME}-${version}-aarch64-apple-darwin/${BINARY_NAME}"
         if [ -w "/opt/homebrew/bin" ]; then bindst="/opt/homebrew/bin"; else bindst="${HOME}/.local/bin"; mkdir -p "${bindst}"; fi

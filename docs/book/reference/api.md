@@ -250,7 +250,7 @@ The rest of the export family (`detections/export/raven`, the per-clip Raven and
 
 ### Why isn't a bird heard here?
 
-`GET /api/v2/species/occurrence` answers it with the number behind it. The station asks a range model which species occur around its location in a week of the model's 48-week year (four weeks to a month) and admits a species when the model scores it at or above the threshold (`SF_THRESH`, default 0.03), or you put it on the Always allowed list, and your include and exclude lists allow it. The response is every species the model scores, most likely first, each with that decision:
+`GET /api/v2/species/occurrence` answers it with the number behind it. The station asks a range model which species occur around its location in a week of the model's 48-week year (four weeks to a month) and admits a species when the model scores it at or above the threshold (`SF_THRESH`, default `0.10` for Geomodel V4.0 or `0.03` for BirdNET V2.4's range filter), or you put it on the Always allowed list, and your include and exclude lists allow it. The response is every species the model scores, most likely first, each with that decision:
 
 ```json
 {

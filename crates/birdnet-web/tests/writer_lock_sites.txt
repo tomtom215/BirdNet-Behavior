@@ -44,7 +44,6 @@ routes/admin/species/handler.rs :: delete_threshold  1  POST /admin/species/thre
 routes/admin/species/handler.rs :: modify_list  1  POST /admin/species/{exclude,include,whitelist}/{add,remove}
 routes/admin/species/handler.rs :: set_interval  1  POST /admin/species/intervals/set
 routes/admin/species/handler.rs :: delete_interval  1  POST /admin/species/intervals/delete
-routes/admin/species/manage.rs :: delete_detections  1  POST /admin/species/manage/detections
 routes/admin/species/manage.rs :: delete_clips  1  POST /admin/species/manage/clips
 routes/admin/system_controls/data.rs :: clear_detections  1  POST /admin/system/clear-detections
 routes/admin/today_layout.rs :: change  1  POST /admin/today-layout/{block}/{action}
@@ -70,6 +69,7 @@ state.rs :: relabel_detection  1  POST /pages/today-relabel
 state.rs :: set_detection_lock  1  POST /api/v2/detections/lock|unlock
 state.rs :: approve_quarantine_by  1  POST /pages/quarantine-approve
 state.rs :: clear_detections  1  POST /admin/system/clear-detections
+state.rs :: delete_species_detections  1  POST /admin/species/manage/detections
 state.rs :: set_detection_review_by  1  POST /pages/search-bulk
 state.rs :: clear_detection_review_by  1  POST /pages/detection-review-clear
 state.rs :: with_ingest_db  1  the capture daemon's detection insert path (src/daemon/processor.rs)

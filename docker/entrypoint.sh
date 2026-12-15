@@ -136,6 +136,13 @@ V3_LEGACY_MODEL_FILE="BirdNET+_V3.0_Global_12K_FP16.onnx"
 V3_LEGACY_LABELS_FILE="BirdNET+_V3.0_Global_12K_Labels.csv"
 GEOMODEL_LEGACY_FILE="BirdNET+_Geomodel_V4.0_Global_17K_FP16.onnx"
 GEOMODEL_LEGACY_LABELS_FILE="BirdNET+_Geomodel_V4.0_Global_17K_Labels.txt"
+# Pre-v0.20.0 BirdNET+ V3.0-preview3 filenames (v0.17.1–v0.19.0 volumes).
+# Kept in place on upgrade so an existing preview3 station never silently
+# switches networks under its history or orphans the 541 MB preview3 file.
+V3_PREVIEW3_MODEL_FILE="BirdNET+_V3.0-preview3_Global_11K_FP32.onnx"
+V3_PREVIEW3_LABELS_FILE="BirdNET+_V3.0-preview3_Global_11K_Labels.csv"
+V3_PREVIEW3_GEOMODEL_FILE="BirdNET+_Geomodel_V3.0.2_Global_12K_FP32.onnx"
+V3_PREVIEW3_GEOMODEL_LABELS_FILE="BirdNET+_Geomodel_V3.0.2_Global_12K_Labels.txt"
 
 # A variable pointed at an old V3.0 name this script used to manage now names
 # the file under its new one: the binary adopts the file, and the old name is
@@ -177,17 +184,21 @@ done
 #      operator's own, which keeps the V3.0 defaults it always had for labels
 #      and the geomodel (they are matched by name, so they suit any classifier)
 #      rather than losing them on upgrade.
-#   3. A volume that already holds the V3.0 model file (under either name)
-#      keeps running V3.0. An upgrade must never switch the model under a
+#   3. A volume that already holds a classifier (BirdNET+ V3.0.1 under either
+#      name, BirdNET+ V3.0-preview3 from v0.17.1–v0.19.0, or BirdNET V2.4)
+#      keeps running it. An upgrade must never switch the model under a
 #      running station: its history would be rows two different networks
 #      scored. One log line says so and says how to change it.
-#   4. Otherwise a new volume gets BirdNET V2.4, the network BirdNET-Pi and
-#      birdnet-go run.
+#   4. Otherwise a new volume gets BirdNET+ V3.0.1 + Geomodel V4.0 (Apache-2.0,
+#      12K species). Set BIRDNET_CLASSIFIER=birdnet-v24 for BirdNET-Pi parity.
 #
 # Sets CLASSIFIER and what the rest of the script reads for it (MODEL_FILE,
 # LABELS_FILE, FILTER_ID), and logs one "Classifier:" line. Needs MODEL_DIR;
 # must run before BIRDNET_MODEL is defaulted below, which would hide whether the
 # operator set it.
+PREVIEW3_PRESERVED=0
+PREVIEW3_MODEL_EXPLICIT=0
+PREVIEW3_GEOMODEL_PRESERVED=0
 select_classifier() {
     requested="${BIRDNET_CLASSIFIER:-}"
     case "$requested" in
@@ -206,12 +217,25 @@ select_classifier() {
             CLASSIFIER="birdnet-v3"
             how="model-v3"
         else
-            CLASSIFIER="birdnet-v3"
-            how="model-own"
+            case "${BIRDNET_MODEL}" in
+                "${V3_PREVIEW3_MODEL_FILE}" | *"/${V3_PREVIEW3_MODEL_FILE}")
+                    CLASSIFIER="birdnet-v3"
+                    how="model-v3-preview3"
+                    PREVIEW3_MODEL_EXPLICIT=1
+                    ;;
+                *)
+                    CLASSIFIER="birdnet-v3"
+                    how="model-own"
+                    ;;
+            esac
         fi
     elif [ -f "${MODEL_DIR}/${V3_MODEL_FILE}" ] || [ -f "${MODEL_DIR}/${V3_LEGACY_MODEL_FILE}" ]; then
         CLASSIFIER="birdnet-v3"
         how="volume-v3"
+    elif [ -f "${MODEL_DIR}/${V3_PREVIEW3_MODEL_FILE}" ]; then
+        CLASSIFIER="birdnet-v3"
+        how="volume-v3-preview3"
+        PREVIEW3_PRESERVED=1
     elif [ -f "${MODEL_DIR}/${V24_MODEL_FILE}" ]; then
         CLASSIFIER="birdnet-v24"
         how="volume-v24"
@@ -242,10 +266,14 @@ select_classifier() {
             log "Classifier: BirdNET V2.4 (BIRDNET_MODEL is the V2.4 file). Set BIRDNET_CLASSIFIER to be explicit." ;;
         model-v3)
             log "Classifier: BirdNET+ V3.0.1 (BIRDNET_MODEL is the V3.0 file). Set BIRDNET_CLASSIFIER to be explicit." ;;
+        model-v3-preview3)
+            log "Classifier: BirdNET+ V3.0-preview3 (BIRDNET_MODEL=${BIRDNET_MODEL}); using it as supplied with its preview3 labels. Set BIRDNET_CLASSIFIER=birdnet-v3 (without BIRDNET_MODEL) to upgrade to BirdNET+ V3.0.1." ;;
         model-own)
             log "Classifier: your own model (BIRDNET_MODEL=${BIRDNET_MODEL}); labels and the occurrence filter default to BirdNET+ V3.0.1 / Geomodel V4.0. Set BIRDNET_CLASSIFIER=birdnet-v24 to use V2.4's instead." ;;
         volume-v3)
             log "Classifier: BirdNET+ V3.0.1 — this volume already holds its model, so it keeps running it." ;;
+        volume-v3-preview3)
+            log "Classifier: BirdNET+ V3.0-preview3 — this volume already holds its model, so it keeps running it (an upgrade never switches a station's model). New volumes default to BirdNET+ V3.0.1; set BIRDNET_CLASSIFIER=birdnet-v3 to upgrade to V3.0.1, or birdnet-v24 for V2.4." ;;
         volume-v24)
             log "Classifier: BirdNET V2.4 — this volume already holds its model, so it keeps running it (an upgrade never switches a station's model). New volumes default to BirdNET+ V3.0.1; set BIRDNET_CLASSIFIER=birdnet-v3 to move this one, or birdnet-v24 to silence this." ;;
         *)
@@ -287,20 +315,49 @@ classifier_not_installed() {
     warn "================================================================"
 }
 
+# Deliberately NOT defaulted here. An operator who set this keeps it; one who
+# did not gets it only once the filter is on the volume and verifies, because a
+# path pointing at a file that never arrived makes the daemon refuse the model
+# on every start and --doctor report FAIL on a container that merely declined
+# an optional download.
+LABELS_USER_SET=0
+[ -n "${BIRDNET_LABELS:-}" ] && LABELS_USER_SET=1
+GEOMODEL_USER_SET=0
+[ -n "${BIRDNET_METADATA_MODEL:-}" ] && GEOMODEL_USER_SET=1
+
+# Preserve pre-v0.20.0 V3.0-preview3 volumes in place and pair an explicit
+# preview3 BIRDNET_MODEL with its own preview3 labels (never mis-pairing an
+# 11K preview3 model with V3.0.1's 12K labels CSV).
+if [ "${PREVIEW3_PRESERVED}" = "1" ]; then
+    BIRDNET_MODEL="${MODEL_DIR}/${V3_PREVIEW3_MODEL_FILE}"
+    if [ "${LABELS_USER_SET}" = "0" ] && [ -f "${MODEL_DIR}/${V3_PREVIEW3_LABELS_FILE}" ]; then
+        BIRDNET_LABELS="${MODEL_DIR}/${V3_PREVIEW3_LABELS_FILE}"
+    fi
+elif [ "${PREVIEW3_MODEL_EXPLICIT}" = "1" ] && [ "${LABELS_USER_SET}" = "0" ]; then
+    p3_dir=$(dirname "${BIRDNET_MODEL}")
+    if [ -f "${p3_dir}/${V3_PREVIEW3_LABELS_FILE}" ]; then
+        BIRDNET_LABELS="${p3_dir}/${V3_PREVIEW3_LABELS_FILE}"
+    elif [ -f "${MODEL_DIR}/${V3_PREVIEW3_LABELS_FILE}" ]; then
+        BIRDNET_LABELS="${MODEL_DIR}/${V3_PREVIEW3_LABELS_FILE}"
+    fi
+fi
+
+if { [ "${PREVIEW3_PRESERVED}" = "1" ] || [ "${PREVIEW3_MODEL_EXPLICIT}" = "1" ]; } \
+    && [ "${GEOMODEL_USER_SET}" = "0" ] \
+    && [ -f "${MODEL_DIR}/${V3_PREVIEW3_GEOMODEL_FILE}" ] \
+    && [ -f "${MODEL_DIR}/${V3_PREVIEW3_GEOMODEL_LABELS_FILE}" ]; then
+    BIRDNET_METADATA_MODEL="${MODEL_DIR}/${V3_PREVIEW3_GEOMODEL_FILE}"
+    BIRDNET_METADATA_LABELS="${BIRDNET_METADATA_LABELS:-${MODEL_DIR}/${V3_PREVIEW3_GEOMODEL_LABELS_FILE}}"
+    export BIRDNET_METADATA_MODEL BIRDNET_METADATA_LABELS
+    PREVIEW3_GEOMODEL_PRESERVED=1
+fi
+
 # Respect explicit overrides; otherwise use the default paths under MODEL_DIR.
 MODEL_DEFAULT="${MODEL_DIR}/${MODEL_FILE}"
 LABELS_DEFAULT="${MODEL_DIR}/${LABELS_FILE}"
 : "${BIRDNET_MODEL:=${MODEL_DEFAULT}}"
 : "${BIRDNET_LABELS:=${LABELS_DEFAULT}}"
 export BIRDNET_MODEL BIRDNET_LABELS
-
-# Deliberately NOT defaulted here. An operator who set this keeps it; one who
-# did not gets it only once the filter is on the volume and verifies, because a
-# path pointing at a file that never arrived makes the daemon refuse the model
-# on every start and --doctor report FAIL on a container that merely declined
-# an optional download.
-GEOMODEL_USER_SET=0
-[ -n "${BIRDNET_METADATA_MODEL:-}" ] && GEOMODEL_USER_SET=1
 
 # Run `birdnet-behavior --install-model ID` into ${MODEL_DIR}. Its output goes
 # to the container log as it comes: what it fetches, from where, how far it has
@@ -345,10 +402,14 @@ acquire_classifier_models() {
     if [ "${BIRDNET_MODEL}" != "${MODEL_DEFAULT}" ]; then
         log "BIRDNET_MODEL=${BIRDNET_MODEL} is not the ${CLASSIFIER_NAME} model this image manages — using it as supplied (not verified, never replaced)."
         [ -f "${BIRDNET_MODEL}" ] || warn "Model not found at ${BIRDNET_MODEL}"
-        if [ "${BIRDNET_LABELS}" = "${LABELS_DEFAULT}" ] && [ ! -f "${BIRDNET_LABELS}" ] \
-            && [ -f "${MODEL_DIR}/${V3_LEGACY_LABELS_FILE}" ]; then
-            BIRDNET_LABELS="${MODEL_DIR}/${V3_LEGACY_LABELS_FILE}"
-            export BIRDNET_LABELS
+        if [ "${BIRDNET_LABELS}" = "${LABELS_DEFAULT}" ] && [ ! -f "${BIRDNET_LABELS}" ]; then
+            if [ -f "${MODEL_DIR}/${V3_LEGACY_LABELS_FILE}" ]; then
+                BIRDNET_LABELS="${MODEL_DIR}/${V3_LEGACY_LABELS_FILE}"
+                export BIRDNET_LABELS
+            elif [ -f "${MODEL_DIR}/${V3_PREVIEW3_LABELS_FILE}" ]; then
+                BIRDNET_LABELS="${MODEL_DIR}/${V3_PREVIEW3_LABELS_FILE}"
+                export BIRDNET_LABELS
+            fi
         fi
         [ -f "${BIRDNET_LABELS}" ] || warn "Labels not found at ${BIRDNET_LABELS}; set BIRDNET_LABELS to your model's labels."
         return 0
@@ -398,6 +459,10 @@ acquire_classifier_models
 setup_occurrence_filter() {
     if [ "${GEOMODEL_USER_SET}" = "1" ]; then
         log "BIRDNET_METADATA_MODEL is set explicitly — leaving the occurrence filter alone."
+        return 0
+    fi
+    if [ "${PREVIEW3_GEOMODEL_PRESERVED}" = "1" ]; then
+        log "Species occurrence filtering: ON (existing BirdNET+ Geomodel V3.0.2 preserved on volume)."
         return 0
     fi
     if [ "${BIRDNET_SKIP_MODEL_DOWNLOAD:-}" = "1" ]; then

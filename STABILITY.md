@@ -111,16 +111,16 @@ Windows. Dropping a supported row (not the preview) is a breaking change.
 
 ## 7. Models
 
-Every model file is pinned by SHA-256 and refused on mismatch. BirdNET V2.4 and
-its range filter (the default for a new install) are pinned in
-`crates/birdnet-integrations/src/model_catalog.rs`, which is what
-`birdnet-behavior --install-model` checks; the BirdNET+ V3.0 preview and the
-geomodel are pinned in `installer/lib/10-config.sh` and `docker/entrypoint.sh`.
+Every model file is pinned by SHA-256 and refused on mismatch. All catalogue
+models — BirdNET+ V3.0.1 and Geomodel V4.0 (the default for a new install),
+BirdNET V2.4 and its range filter v2, the low-RAM pruned/INT8 variants, and
+Perch v2 — are pinned in `crates/birdnet-integrations/src/model_catalog.rs`,
+which is what `birdnet-behavior --install-model` checks.
 Changing the default classifier changes what a station detects and how its
 confidences read, so it is a minor release, announced in the changelog with what
 was measured before and after. An existing station is never moved to another
-classifier by an install, update or repair; the same holds for a Docker volume
-that already holds the V3.0 model.
+classifier by an install, update or repair; the same holds for an existing
+Docker volume (whether it runs V2.4, V3.0-preview3, or V3.0.1).
 
 ## 8. Security fixes
 

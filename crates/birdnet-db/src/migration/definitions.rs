@@ -2898,7 +2898,7 @@ pub const MIGRATIONS: &[Migration] = &[
         //
         // ## Downgrade
         //
-        // An older binary (< 0.19.0) continues reading `species_thresholds` and
+        // An older binary (<= 0.19.0) continues reading `species_thresholds` and
         // `dynamic_thresholds` and writing `dynamic_thresholds` (which uses
         // DELETE + INSERT with no `ON CONFLICT`), while writing a new manual
         // per-species override from a rolled-back binary requires the pre-68

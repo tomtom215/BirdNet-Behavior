@@ -22,7 +22,7 @@
 #   --remove-db            delete the database (birds.db + analytics + backups)
 #   --remove-recordings    delete the saved birdsong audio (recordings/)
 #   --remove-config        delete /etc/birdnet (your settings)
-#   --remove-models        delete the downloaded BirdNET model (~85 MB for V2.4, ~560 MB for the V3.0 preview)
+#   --remove-models        delete the downloaded BirdNET model (~202 MB for V3.0.1, ~85 MB for V2.4)
 #   --remove-image-cache   delete cached species images
 #   --remove-zram          remove the zram-swap service install.sh may have added
 #   --purge                shorthand for all of the above + logs

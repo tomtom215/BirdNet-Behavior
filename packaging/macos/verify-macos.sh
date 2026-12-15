@@ -169,20 +169,14 @@ if [ -x "$BIN" ]; then
   <key>KeepAlive</key><true/>
   <key>StandardOutPath</key><string>$HOME/Library/Logs/birdnet-behavior.log</string>
   <key>StandardErrorPath</key><string>$HOME/Library/Logs/birdnet-behavior.err.log</string>
-  <key>EnvironmentVariables</key>
-  <dict>
-    <key>BNB_STATION_LAT</key><string>0.0</string>
-    <key>BNB_STATION_LON</key><string>0.0</string>
-  </dict>
 </dict>
 </plist>
 PLIST
   ok "wrote $GEN"
   echo "  The binary path is already filled in. Before loading:"
   echo "    1. mkdir -p \"$CONF_DIR\" && cp .env.example \"$CONF_DIR/birdnet.conf\"   # then set LATITUDE/LONGITUDE"
-  echo "    2. edit BNB_STATION_LAT/LON in the plist to your station coordinates"
-  echo "    3. cp \"$GEN\" ~/Library/LaunchAgents/com.tomtom215.birdnet-behavior.plist"
-  echo "    4. launchctl load -w ~/Library/LaunchAgents/com.tomtom215.birdnet-behavior.plist"
+  echo "    2. cp \"$GEN\" ~/Library/LaunchAgents/com.tomtom215.birdnet-behavior.plist"
+  echo "    3. launchctl load -w ~/Library/LaunchAgents/com.tomtom215.birdnet-behavior.plist"
 else
   warn "no binary yet — skipping LaunchAgent generation"
 fi

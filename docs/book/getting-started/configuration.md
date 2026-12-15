@@ -42,9 +42,9 @@ A key the station does not read is reported rather than ignored: a `birdnet.conf
 | — | — | `EBIRD_REGION` | — (empty ⇒ the station's own `LATITUDE`/`LONGITUDE` are used, which is usually better) |
 | — | — | `EBIRD_DIST_KM` | `25` (0–50; the radius asked about when using coordinates) |
 | — | — | `EBIRD_BACK_DAYS` | `14` (1–30; days of eBird history to ask about) |
-| `BIRDNET_SF_THRESH` | `--sf-thresh` | `SF_THRESH` | `0.03` (no effect without a metadata model) |
-| `BIRDNET_PRIVACY_THRESHOLD` | `--privacy-threshold` | `PRIVACY_THRESHOLD` | `0.0` (off). The model's confidence for a human sound at or above which a window is suppressed (typically 0.01–0.03). **Not** BirdNET-Pi's `PRIVACY_THRESHOLD`, which is a percentage: use `PRIVACY_RANK` below for BirdNET-Pi's rule |
-| `BIRDNET_PRIVACY_RANK` | `--privacy-rank` | `PRIVACY_RANK` | `10` (`0` = off, up to 12000). BirdNET-Pi's human-sound rule: a window, and the windows either side of it, are suppressed when a human class ranks in the model's top *N* classes, read before the detection threshold. **On by default, including on a station that never set it.** Either this rule or `PRIVACY_THRESHOLD` suppresses a window. A field on the Settings page (*Privacy Rank*, Detection); a flag or variable other than `10` beats it, while one left at `10` is the default and yields to the page. For a BirdNET-Pi `PRIVACY_THRESHOLD` of `p`, use `max(10, 60 × p)` here and `0` there — see [Same audio, same detections](../guides/parity.md#moving-an-existing-station-to-birdnet-pis-results) |
+| `BIRDNET_SF_THRESH` | `--sf-thresh` | `SF_THRESH` | `0.10` for BirdNET+ Geomodel V4.0, `0.03` for BirdNET V2.4's range filter (no effect without a metadata model) |
+| `BIRDNET_PRIVACY_THRESHOLD` | `--privacy-threshold` | `PRIVACY_THRESHOLD` | `0.04` on BirdNET+ V3.0.1 (calibrated human-sound probability), `0.0` (off) on BirdNET V2.4. The model's confidence for a human sound at or above which a window (and its neighbours) is suppressed. **Not** BirdNET-Pi's `PRIVACY_THRESHOLD`, which is a percentage: use `PRIVACY_RANK` below for BirdNET-Pi's rule |
+| `BIRDNET_PRIVACY_RANK` | `--privacy-rank` | `PRIVACY_RANK` | `0` (off) on BirdNET+ V3.0.1 (which uses `PRIVACY_THRESHOLD=0.04` instead); `10` on BirdNET V2.4 (`0` = off, up to 12000). BirdNET-Pi's human-sound rule: a window, and the windows either side of it, are suppressed when a human class ranks in the model's top *N* classes, read before the detection threshold. Either this rule or `PRIVACY_THRESHOLD` suppresses a window. A field on the Settings page (*Privacy Rank*, Detection). For a BirdNET-Pi `PRIVACY_THRESHOLD` of `p`, use `max(10, 60 × p)` here and `0` there — see [Same audio, same detections](../guides/parity.md#moving-an-existing-station-to-birdnet-pis-results) |
 | `BIRDNET_NOISE_THRESHOLD` | `--noise-threshold` | `NOISE_THRESHOLD` | `0.0` |
 | `BIRDNET_NOISE_CLASSES` | `--noise-classes` | `NOISE_CLASSES` | `Dog` |
 | — | — | `NOISE_REMEMBER_SECS` | `0.0` (off; keeps suppressing the species a bark produced for this long after it — see [tuning](../guides/tuning.md#7-barking-dogs-and-other-non-birds)) |
@@ -162,8 +162,8 @@ These are stored in the SQLite settings table and have no environment variable o
 
 | Setting | Where | Note |
 |---|---|---|
-| Detection confidence threshold | Detection | Also `CONFIDENCE` in `birdnet.conf`; default `0.70` (BirdNET-Pi's; it was 0.75 up to v0.17.1). Per-species overrides also live here |
-| Detection sensitivity (0.5–1.5) | Detection | Also `SENSITIVITY` in `birdnet.conf`; default `1.25`. It means what it means in BirdNET-Pi on a V2.4 model and is ignored by V3.0 — see [Settings](../admin/settings.md) |
+| Detection confidence threshold | Detection | Also `CONFIDENCE` in `birdnet.conf`; default `0.50` for BirdNET+ V3.0.1, `0.70` for BirdNET V2.4 (BirdNET-Pi's; 0.75 up to v0.17.1). Per-species overrides also live here |
+| Detection sensitivity (0.5–1.5) | Detection | Also `SENSITIVITY` in `birdnet.conf`; default `1.0` for BirdNET+ V3.0.1 (calibrated probabilities untouched), `1.25` for BirdNET V2.4 (BirdNET-Pi's) — see [Settings](../admin/settings.md) |
 | Email / SMTP notifications | Notifications | |
 | Rare-bird quarantine rules | Species | |
 | BirdWeather station details | BirdWeather | Token can also be set via env var |

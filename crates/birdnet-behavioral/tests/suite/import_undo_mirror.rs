@@ -171,3 +171,63 @@ fn a_keyed_delete_removes_only_the_row_it_names() {
         "the seeded rec.wav row at 00:00 is untouched"
     );
 }
+
+/// Deleting a species' detections mirrors `SQLite`'s bulk delete, which keeps
+/// locked rows. Locked rows (both with a clip and with `NULL` `File_Name`) and
+/// unrelated species must survive in both `detections` and `detections_ts`.
+#[test]
+fn deleting_a_species_keeps_the_rows_sqlite_kept() {
+    let (db, _dir) = seeded();
+    db.conn()
+        .execute_batch(
+            "INSERT INTO detections (Date, Time, Sci_Name, Com_Name, Confidence, File_Name)
+             VALUES ('2026-06-15','01:00:00','Erithacus rubecula','European Robin',0.9,NULL);",
+        )
+        .unwrap();
+    // Seeded has 17 robin rows + 1 NULL-clip robin row = 18 robins, and 4 nightingales.
+    let keep = vec![
+        (
+            "2026-06-15".to_owned(),
+            "00:03:00".to_owned(),
+            Some("rec.wav".to_owned()),
+        ),
+        ("2026-06-15".to_owned(), "01:00:00".to_owned(), None),
+    ];
+    let removed = db
+        .delete_species_detections_keeping("Erithacus rubecula", &keep)
+        .unwrap();
+    assert_eq!(removed, 16);
+    assert_eq!(count(&db, "Sci_Name = 'Erithacus rubecula'"), 2);
+    assert_eq!(
+        count(
+            &db,
+            "Sci_Name = 'Erithacus rubecula' AND Time = '00:03:00' AND File_Name = 'rec.wav'"
+        ),
+        1
+    );
+    assert_eq!(
+        count(
+            &db,
+            "Sci_Name = 'Erithacus rubecula' AND Time = '01:00:00' AND File_Name IS NULL"
+        ),
+        1
+    );
+    assert_eq!(
+        count(&db, "Sci_Name = 'Luscinia megarhynchos'"),
+        4,
+        "other species must be untouched"
+    );
+    let via_view: i64 = db
+        .conn()
+        .query_row("SELECT COUNT(*) FROM detections_ts", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(via_view, 6);
+
+    // Empty keep list removes the entire species.
+    assert_eq!(
+        db.delete_species_detections_keeping("Luscinia megarhynchos", &[])
+            .unwrap(),
+        4
+    );
+    assert_eq!(count(&db, "Sci_Name = 'Luscinia megarhynchos'"), 0);
+}

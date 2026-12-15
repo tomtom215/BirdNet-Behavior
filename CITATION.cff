@@ -9,7 +9,7 @@ title: "BirdNet-Behavior"
 abstract: >-
   Real-time acoustic bird classification with DuckDB behavioral analytics.
   A ground-up Rust rewrite of BirdNET-Pi that runs a BirdNET neural network
-  (BirdNET V2.4, or the BirdNET+ V3.0 preview) on a Raspberry Pi or x86_64
+  (BirdNET+ V3.0.1 Global 12K by default, or BirdNET V2.4) on a Raspberry Pi or x86_64
   Linux host as a single self-contained
   binary, with sessionization, retention, funnel, and sequence analytics
   over detected bird activity. BirdNET is developed by the K. Lisa Yang

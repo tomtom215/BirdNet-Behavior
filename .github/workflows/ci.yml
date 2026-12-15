@@ -253,7 +253,7 @@ jobs:
   inference:
     name: Inference against the real model
     runs-on: ubuntu-24.04
-    timeout-minutes: 30  # observed 2m28s
+    timeout-minutes: 30  # observed 4m08s
     env:
       BNB_SKIP_DOCS: "1"
       CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: -C link-arg=-fuse-ld=mold

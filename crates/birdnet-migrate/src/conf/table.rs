@@ -188,9 +188,10 @@ pub const RULES: &[Rule] = &[
     note(
         "MODEL",
         "which classifier runs: BirdNET V1, V2.4 FP16 (the default), Perch v2 or a BirdNET-Go classifier (`utils/models.py`)",
-        "The classifier is chosen on the Classifier page, not copied: a new install here runs \
-         BirdNET V2.4, the same network BirdNET-Pi runs by default (32-bit floats where \
-         BirdNET-Pi uses 16-bit).",
+        "The classifier is chosen on the Classifier page (or via `--classifier`), not copied: \
+         a new install here defaults to BirdNET+ V3.0.1 Global 12K + Geomodel V4.0, while \
+         `--classifier birdnet-v24` runs BirdNET V2.4 for exact BirdNET-Pi score parity \
+         (32-bit floats where BirdNET-Pi uses 16-bit).",
     ),
     set(
         "SF_THRESH",
@@ -1021,13 +1022,14 @@ pub fn decide(
     match (rule.pi_key, raw) {
         ("MODEL", "BirdNET_GLOBAL_6K_V2.4_Model_FP16") => {
             row.verdict = Verdict::Left;
-            "BirdNET V2.4, which a new install here runs too (32-bit floats where \
-                       BirdNET-Pi uses 16-bit)."
+            "BirdNET V2.4 (available here via `--classifier birdnet-v24`, 32-bit floats where \
+             BirdNET-Pi uses 16-bit; new installs default to BirdNET+ V3.0.1)."
                 .clone_into(&mut row.why);
         }
         ("MODEL", "BirdNET_6K_GLOBAL_MODEL") => {
-            "BirdNET V1: this station does not offer it. It runs V2.4, a newer \
-                       network with many more species; detections will differ."
+            "BirdNET V1: this station does not offer it. It runs BirdNET+ V3.0.1 by default \
+             (or V2.4 via `--classifier birdnet-v24`), newer networks with many more species; \
+             detections will differ."
                 .clone_into(&mut row.why);
         }
         ("MODEL", "Perch_v2") => {

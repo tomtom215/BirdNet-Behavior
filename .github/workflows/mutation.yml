@@ -210,7 +210,7 @@ jobs:
     needs: scope
     if: needs.scope.outputs.need_core == 'true'
     runs-on: ubuntu-24.04
-    timeout-minutes: 30  # observed 10s
+    timeout-minutes: 30  # observed 4m07s
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Restore the cached ffmpeg
@@ -231,7 +231,7 @@ jobs:
     needs: scope
     if: needs.scope.outputs.active_pkgs != '[]'
     runs-on: ubuntu-24.04
-    timeout-minutes: 45
+    timeout-minutes: 45  # observed 2m58s
     strategy:
       fail-fast: false
       matrix:

@@ -40,14 +40,14 @@ COMPOSE_FILES="docker-compose.yml docker-compose.alsa.yml docker-compose.pulse.y
 DEFAULT_DIR="${HOME}/birdnet-behavior"
 WEB_PORT=8502
 # Which classifier the container runs. Unset (the usual case) means the
-# entrypoint decides: BirdNET V2.4 for a new data volume, and the BirdNET+ V3.0
-# preview for a volume that already runs it (an upgrade never swaps a running
-# station's model). `BIRDNET_CLASSIFIER=birdnet-v3 bash quickstart.sh` writes the
-# choice into .env.
+# entrypoint decides: BirdNET+ V3.0.1 + Geomodel V4.0 for a new data volume,
+# and any existing volume (V2.4, V3.0-preview3, or V3.0.1) keeps running its
+# model (an upgrade never swaps a running station's model).
+# `BIRDNET_CLASSIFIER=birdnet-v24 bash quickstart.sh` writes the choice into .env.
 CLASSIFIER_CHOICE="${BIRDNET_CLASSIFIER:-}"
 case "${CLASSIFIER_CHOICE}" in
-    birdnet-v3) MODEL_SIZE_HINT="about 560 MB"; CLASSIFIER_LABEL="the BirdNET+ V3.0 preview" ;;
-    *)          MODEL_SIZE_HINT="about 85 MB";  CLASSIFIER_LABEL="BirdNET V2.4" ;;
+    birdnet-v24) MODEL_SIZE_HINT="about 85 MB";  CLASSIFIER_LABEL="BirdNET V2.4" ;;
+    *)           MODEL_SIZE_HINT="about 202 MB"; CLASSIFIER_LABEL="BirdNET+ V3.0.1 + Geomodel V4.0" ;;
 esac
 
 # ---------------------------------------------------------------------------
@@ -69,7 +69,7 @@ hdr()   { printf '\n%s=== %s ===%s\n\n' "$BLD" "$*" "$RST"; }
 
 case "${CLASSIFIER_CHOICE}" in
     "" | birdnet-v24 | birdnet-v3) ;;
-    *) fail "BIRDNET_CLASSIFIER=${CLASSIFIER_CHOICE} is not a classifier. Use birdnet-v24 (the default) or birdnet-v3." ;;
+    *) fail "BIRDNET_CLASSIFIER=${CLASSIFIER_CHOICE} is not a classifier. Use birdnet-v3 (the default) or birdnet-v24." ;;
 esac
 
 # Prompt for a value with a default. Reads from /dev/tty so it works when
@@ -512,7 +512,7 @@ umask 077
     printf 'BIRDNET_IMAGE_TAG=%s\n' "$IMAGE_TAG"
     if [ -n "${CLASSIFIER_CHOICE:-}" ]; then
         printf '\n'
-        printf '# --- Classifier: birdnet-v24 (BirdNET V2.4, the BirdNET-Pi network) or birdnet-v3 (BirdNET+ V3.0 preview) ---\n'
+        printf '# --- Classifier: birdnet-v3 (BirdNET+ V3.0.1, default) or birdnet-v24 (BirdNET V2.4, BirdNET-Pi parity) ---\n'
         printf 'BIRDNET_CLASSIFIER=%s\n' "$CLASSIFIER_CHOICE"
     fi
 } > .env
@@ -551,8 +551,8 @@ ok "Container started"
 hdr "Waiting for the web server to come up"
 say "On first run, the container installs its classifier (${CLASSIFIER_LABEL};"
 say "${MODEL_SIZE_HINT}, sha256-verified). That takes:"
-say "    • fibre:           under a minute for BirdNET V2.4, ~1-3 min for the V3.0 preview"
-say "    • home broadband:  a few minutes for BirdNET V2.4, 5-15 min for the V3.0 preview"
+say "    • fibre:           under a minute for BirdNET+ V3.0.1 (~202 MB) or BirdNET V2.4 (~85 MB)"
+say "    • home broadband:  a few minutes for BirdNET+ V3.0.1 (~202 MB) or BirdNET V2.4 (~85 MB)"
 say ""
 say "Streaming the container logs below — press Ctrl+C at any time to detach."
 say "(The container keeps running in the background either way.)"
@@ -636,8 +636,8 @@ say "  ${BLD}Doctor:${RST}   cd $(pwd) && docker compose exec birdnet birdnet-be
 say "  ${BLD}Stop:${RST}     cd $(pwd) && docker compose ${COMPOSE_ARGS[*]} down"
 say "  ${BLD}Update:${RST}   cd $(pwd) && docker compose ${COMPOSE_ARGS[*]} pull && docker compose ${COMPOSE_ARGS[*]} up -d"
 say ""
-say "  ${BLD}Classifier:${RST}  ${CLASSIFIER_LABEL}$([ -z "${CLASSIFIER_CHOICE}" ] && printf ' on a new data volume; a volume that already runs the V3.0 preview keeps it')."
-say "               Switch with BIRDNET_CLASSIFIER=birdnet-v24 or birdnet-v3 in $(pwd)/.env, then:"
+say "  ${BLD}Classifier:${RST}  ${CLASSIFIER_LABEL}$([ -z "${CLASSIFIER_CHOICE}" ] && printf ' on a new data volume; an existing volume keeps its current model')."
+say "               Switch with BIRDNET_CLASSIFIER=birdnet-v3 or birdnet-v24 in $(pwd)/.env, then:"
 say "               docker compose ${COMPOSE_ARGS[*]} up -d    (the container log says which it chose)"
 say ""
 say "Open the URL in a browser — detections appear as soon as the first bird"

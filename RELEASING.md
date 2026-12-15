@@ -193,7 +193,12 @@ build takes `--build-arg BEHAVIORAL_EXTENSION_OPTIONAL=1` to build without it.
 ## What each workflow emits
 
 Pushing a `vX.Y.Z` tag triggers **three** workflows in parallel (two for a
-pre-release tag: `docs.yml` builds stable tags only):
+pre-release tag: `docs.yml` matches stable `v[0-9]+.[0-9]+.[0-9]+` tags only).
+Both `docker.yml` and `docs.yml` deliberately trigger on `push: tags:` rather
+than `release: types: [published]`: `release.yml` creates the GitHub Release
+using `github.token` (`GITHUB_TOKEN`), and GitHub Actions suppresses downstream
+`release` workflow runs from actions taken with `GITHUB_TOKEN` (guarded by
+`scripts/check-ci-config.py`):
 
 ### `release.yml` — binaries, SBOM, attestation, GitHub Release
 

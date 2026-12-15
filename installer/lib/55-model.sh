@@ -1,8 +1,8 @@
 # ---------------------------------------------------------------------------
 # Installing the models: the binary does it (MDL-09).
 #
-# Every model file a station runs — BirdNET V2.4 and its range filter, the
-# BirdNET+ V3.0 preview and its geomodel — is installed by
+# Every model file a station runs — BirdNET+ V3.0.1 and Geomodel V4.0,
+# BirdNET V2.4 and its range filter — is installed by
 # `birdnet-behavior --install-model <id>`. The binary fetches each file from its
 # origins in order (this project's release first, then the publisher's), resumes
 # a transfer that dropped, gives up on one that stalls, tries the origins again a

@@ -230,7 +230,7 @@ remove_data_or_keep() {
     if [ "${BIRDNET_PURGE:-0}" = "1" ]; then
         do_purge=1
     elif [ "${INTERACTIVE}" = 1 ] \
-        && yesno "  Also delete ALL data — database, recordings, models (up to ~560 MB), config?" n; then
+        && yesno "  Also delete ALL data — database, recordings, models (~202 MB for V3.0.1, ~85 MB for V2.4), config?" n; then
         do_purge=1
     fi
 

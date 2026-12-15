@@ -45,7 +45,7 @@ Before the card fails, keep these somewhere that is not the station:
 
 ## Putting a station back on a new card
 
-1. **Install the station as if it were new**, following [Installation](../getting-started/installation.md). If the old station ran the BirdNET+ V3.0 preview, install with `--classifier birdnet-v3`, because a new install runs BirdNET V2.4. The location and microphone questions can be skipped: the restored database brings its own settings.
+1. **Install the station as if it were new**, following [Installation](../getting-started/installation.md). If the old station ran BirdNET V2.4, install with `--classifier birdnet-v24`, because a new install runs BirdNET+ V3.0.1. The location and microphone questions can be skipped: the restored database brings its own settings.
 2. **Sign in** at `/login` with the password the installer printed (username `admin`).
 3. **If you have a full backup:** open **Settings → Data** (`/station/data`), choose the archive under **Upload a full backup**, press **Restore from archive** and confirm. The station checks that the disk can hold the archive, unpacks it beside the database, checks the database copy, swaps it in and merges the recordings, then restarts itself under systemd to load it. [Restoring](./backups.md#restoring) has the detail.
 4. **If you have only an offsite copy:** download the newest `birds.db.backup.<timestamp>.bnb` from your bucket or server to the new station, then, in a shell on the station, in the folder you downloaded it to:

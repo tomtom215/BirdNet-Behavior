@@ -3,11 +3,12 @@
 # and how does it get its models?
 #
 # The same decision as the bare-metal installer, made by docker/entrypoint.sh:
-# a new data volume gets BirdNET V2.4 and its range filter; the BirdNET+ V3.0
-# preview is `BIRDNET_CLASSIFIER=birdnet-v3`; and a volume that already holds the
-# V3.0 model and has no BIRDNET_CLASSIFIER set keeps running V3.0, with one log
-# line saying so and how to change it — because an image upgrade must never swap
-# the network under a running station's history.
+# a new data volume gets BirdNET+ V3.0.1 and Geomodel V4.0; BirdNET V2.4 is
+# `BIRDNET_CLASSIFIER=birdnet-v24`; and a volume that already holds a model
+# (V3.0.1, V3.0-preview3 from v0.17.1–v0.19.0, or V2.4) and has no
+# BIRDNET_CLASSIFIER set keeps running it, with one log line saying so and how
+# to change it — because an image upgrade must never swap the network under a
+# running station's history.
 #
 # Every model is installed by the binary (`birdnet-behavior --install-model`,
 # MDL-09), which owns the digests, the origins, the retries and the labels file
@@ -51,6 +52,10 @@ OLD_V3_MODEL="BirdNET+_V3.0_Global_12K_FP16.onnx"
 OLD_V3_LABELS="BirdNET+_V3.0_Global_12K_Labels.csv"
 OLD_GEO_MODEL="BirdNET+_Geomodel_V4.0_Global_17K_FP16.onnx"
 OLD_GEO_LABELS="BirdNET+_Geomodel_V4.0_Global_17K_Labels.txt"
+P3_MODEL="BirdNET+_V3.0-preview3_Global_11K_FP32.onnx"
+P3_LABELS="BirdNET+_V3.0-preview3_Global_11K_Labels.csv"
+P3_GEO_MODEL="BirdNET+_Geomodel_V3.0.2_Global_12K_FP32.onnx"
+P3_GEO_LABELS="BirdNET+_Geomodel_V3.0.2_Global_12K_Labels.txt"
 
 STUB="${WORK}/binary-stub"
 cat >"${STUB}" <<'SH'
@@ -130,6 +135,9 @@ old_v3_volume() { # the four V3.0 files as an earlier image left them
     seed "$1" "${OLD_V3_MODEL}:${V3_MODEL}" "${OLD_V3_LABELS}:${V3_LABELS}" \
         "${OLD_GEO_MODEL}:${GEO_MODEL}" "${OLD_GEO_LABELS}:${GEO_LABELS}"
 }
+preview3_volume() { # a v0.17.1–v0.19.0 V3.0-preview3 + Geomodel V3.0.2 volume
+    seed "$1" "${P3_MODEL}" "${P3_LABELS}" "${P3_GEO_MODEL}" "${P3_GEO_LABELS}"
+}
 
 run_entrypoint() { # volume dir, then extra env as NAME=VALUE...
     local vol="$1"; shift
@@ -166,7 +174,7 @@ assert_unmixed() { # $1 label
     esac
 }
 
-echo "=== 1. a new volume runs BirdNET V2.4 and its range filter, both installed by the binary ==="
+echo "=== 1. a new volume runs BirdNET+ V3.0.1 and Geomodel V4.0, both installed by the binary ==="
 vol="${WORK}/new"
 run_entrypoint "${vol}"; rc=$?
 [ "${rc}" -eq 0 ] && started && pass "the entrypoint ran on to the daemon" || { fail "exit ${rc}"; sed 's/^/        /' "${WORK}/e2e.out"; }
@@ -258,6 +266,81 @@ run_entrypoint "${vol}" BIRDNET_MODEL="${vol}/${OLD_V3_MODEL}" BIRDNET_METADATA_
     && [ -e "${vol}/${V3_MODEL}" ] && [ ! -e "${vol}/${OLD_V3_MODEL}" ] \
     && pass "BIRDNET_MODEL and BIRDNET_METADATA_MODEL name the adopted files, and the old names are gone" \
     || fail "model '$(denv BIRDNET_MODEL)' filter '$(denv BIRDNET_METADATA_MODEL)'; $(ls "${vol}" | tr '\n' ' ')"
+
+echo "=== 2c. a v0.17.1–v0.19.0 V3.0-preview3 volume keeps running preview3 without switching or orphaning 541 MB ==="
+vol="${WORK}/preview3-upgrade"
+preview3_volume "${vol}"
+p3_inode="$(stat -c %i "${vol}/${P3_MODEL}")"
+run_entrypoint "${vol}"; rc=$?
+[ "${rc}" -eq 0 ] && started && pass "preview3 volume: entrypoint ran on to the daemon" \
+    || { fail "preview3 volume: exit ${rc}"; sed 's/^/        /' "${WORK}/e2e.out" | tail -8; }
+[ "$(asked)" = "" ] && [ "$(wrote)" = 0 ] \
+    && pass "preview3 volume: zero --install-model calls and zero downloads (no silent switch to V3.0.1)" \
+    || fail "preview3 volume: unexpected installs '$(asked)' wrote=$(wrote)"
+[ "$(denv BIRDNET_MODEL)" = "${vol}/${P3_MODEL}" ] \
+    && [ "$(denv BIRDNET_LABELS)" = "${vol}/${P3_LABELS}" ] \
+    && [ "$(denv BIRDNET_METADATA_MODEL)" = "${vol}/${P3_GEO_MODEL}" ] \
+    && [ "$(denv BIRDNET_METADATA_LABELS)" = "${vol}/${P3_GEO_LABELS}" ] \
+    && pass "preview3 volume: daemon starts with preview3 model, preview3 labels, and Geomodel V3.0.2" \
+    || fail "preview3 volume: model='$(denv BIRDNET_MODEL)' labels='$(denv BIRDNET_LABELS)' meta='$(denv BIRDNET_METADATA_MODEL)' metalabels='$(denv BIRDNET_METADATA_LABELS)'"
+[ "$(stat -c %i "${vol}/${P3_MODEL}" 2>/dev/null)" = "${p3_inode}" ] && [ ! -e "${vol}/${V3_MODEL}" ] \
+    && pass "preview3 volume: preview3 file untouched (same inode) and V3.0.1 was not downloaded alongside it" \
+    || fail "preview3 volume: files=$(ls "${vol}" | tr '\n' ' ')"
+[ "$(classifier_lines)" = 1 ] && grep -q 'BirdNET+ V3.0-preview3' < <(grep 'Classifier:' "${WORK}/e2e.out") \
+    && grep -q 'keeps running it' < <(grep 'Classifier:' "${WORK}/e2e.out") \
+    && pass "preview3 volume: one Classifier line saying it kept V3.0-preview3" \
+    || fail "preview3 volume notice: $(grep 'Classifier:' "${WORK}/e2e.out")"
+no_downloads_of_its_own "preview3 volume"
+
+echo "=== 2d. a V3.0-preview3 volume without Geomodel V3.0.2 keeps preview3 and installs Geomodel V4.0 ==="
+vol="${WORK}/preview3-no-geo"
+seed "${vol}" "${P3_MODEL}" "${P3_LABELS}"
+run_entrypoint "${vol}"; rc=$?
+[ "${rc}" -eq 0 ] && [ "$(asked)" = "birdnet-v3-geomodel " ] \
+    && [ "$(denv BIRDNET_MODEL)" = "${vol}/${P3_MODEL}" ] \
+    && [ "$(denv BIRDNET_LABELS)" = "${vol}/${P3_LABELS}" ] \
+    && [ "$(denv BIRDNET_METADATA_MODEL)" = "${vol}/${GEO_MODEL}" ] \
+    && pass "preview3 without V3.0.2 geomodel keeps preview3 classifier and adds Geomodel V4.0" \
+    || fail "preview3-no-geo: rc=${rc} asked='$(asked)' model='$(denv BIRDNET_MODEL)' labels='$(denv BIRDNET_LABELS)' meta='$(denv BIRDNET_METADATA_MODEL)'"
+
+echo "=== 2e. explicit BIRDNET_MODEL=...preview3... resolves preview3 labels CSV cleanly ==="
+vol="${WORK}/explicit-preview3"
+seed "${vol}" "${P3_MODEL}" "${P3_LABELS}" "${V3_LABELS}"
+run_entrypoint "${vol}" BIRDNET_MODEL="${vol}/${P3_MODEL}"; rc=$?
+[ "${rc}" -eq 0 ] && [ "$(asked)" = "birdnet-v3-geomodel " ] \
+    && [ "$(denv BIRDNET_MODEL)" = "${vol}/${P3_MODEL}" ] \
+    && [ "$(denv BIRDNET_LABELS)" = "${vol}/${P3_LABELS}" ] \
+    && pass "explicit preview3 BIRDNET_MODEL pairs with preview3 labels CSV even when V3.0.1 labels also exist" \
+    || fail "explicit preview3: rc=${rc} asked='$(asked)' model='$(denv BIRDNET_MODEL)' labels='$(denv BIRDNET_LABELS)'"
+vol="${WORK}/explicit-preview3-customdir"
+mkdir -p "${WORK}/custom-p3"
+seed "${WORK}/custom-p3" "${P3_MODEL}" "${P3_LABELS}"
+run_entrypoint "${vol}" BIRDNET_MODEL="${WORK}/custom-p3/${P3_MODEL}"; rc=$?
+[ "${rc}" -eq 0 ] && [ "$(denv BIRDNET_LABELS)" = "${WORK}/custom-p3/${P3_LABELS}" ] \
+    && pass "explicit preview3 BIRDNET_MODEL in a custom directory resolves its adjacent preview3 labels CSV" \
+    || fail "explicit preview3 customdir: rc=${rc} labels='$(denv BIRDNET_LABELS)'"
+
+echo "=== 2f. explicit BIRDNET_CLASSIFIER=birdnet-v3 on a preview3 volume upgrades to V3.0.1 when requested ==="
+vol="${WORK}/preview3-opt-in-v301"
+preview3_volume "${vol}"
+run_entrypoint "${vol}" BIRDNET_CLASSIFIER=birdnet-v3; rc=$?
+[ "${rc}" -eq 0 ] && [ "$(asked)" = "birdnet-v3 birdnet-v3-geomodel " ] \
+    && [ "$(denv BIRDNET_MODEL)" = "${vol}/${V3_MODEL}" ] \
+    && [ "$(denv BIRDNET_LABELS)" = "${vol}/${V3_LABELS}" ] \
+    && [ "$(denv BIRDNET_METADATA_MODEL)" = "${vol}/${GEO_MODEL}" ] \
+    && pass "explicit BIRDNET_CLASSIFIER=birdnet-v3 upgrades a preview3 volume to V3.0.1 + Geomodel V4.0" \
+    || fail "preview3->v301: rc=${rc} asked='$(asked)' model='$(denv BIRDNET_MODEL)'"
+
+echo "=== 2g. BIRDNET_SKIP_MODEL_DOWNLOAD=1 on a preview3 volume preserves preview3 cleanly ==="
+vol="${WORK}/preview3-skip"
+preview3_volume "${vol}"
+run_entrypoint "${vol}" BIRDNET_SKIP_MODEL_DOWNLOAD=1; rc=$?
+[ "${rc}" -eq 0 ] && [ ! -s "${WORK}/stub.log" ] \
+    && [ "$(denv BIRDNET_MODEL)" = "${vol}/${P3_MODEL}" ] \
+    && [ "$(denv BIRDNET_LABELS)" = "${vol}/${P3_LABELS}" ] \
+    && [ "$(denv BIRDNET_METADATA_MODEL)" = "${vol}/${P3_GEO_MODEL}" ] \
+    && pass "BIRDNET_SKIP_MODEL_DOWNLOAD=1 on a preview3 volume preserves preview3 model, labels, and geomodel" \
+    || fail "preview3-skip: rc=${rc} model='$(denv BIRDNET_MODEL)' labels='$(denv BIRDNET_LABELS)' meta='$(denv BIRDNET_METADATA_MODEL)'"
 
 echo "=== 3. BIRDNET_CLASSIFIER=birdnet-v3 on a new volume is V3.0 and its geomodel ==="
 vol="${WORK}/v3-new"
