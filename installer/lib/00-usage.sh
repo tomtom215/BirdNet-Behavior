@@ -6,8 +6,8 @@
 #   curl --proto '=https' --tlsv1.2 -fsSL https://github.com/tomtom215/BirdNet-Behavior/releases/latest/download/install.sh | sudo bash -s -- --version 0.5.1
 #   # from a saved copy:
 #   sudo bash install.sh [--version 0.5.1]
-#   # choose the classifier of a NEW install (default: BirdNET V2.4):
-#   sudo bash install.sh --classifier birdnet-v3
+#   # choose the classifier of a NEW install (default: BirdNET+ V3.0.1):
+#   sudo bash install.sh --classifier birdnet-v24
 #
 # When an existing install is detected the script offers update / repair /
 # reinstall / uninstall. You can also pick one explicitly:
@@ -34,12 +34,12 @@
 #
 # Offline / air-gapped install (no internet on the target):
 #   BIRDNET_BINARY_TARBALL=/path/to/birdnet-behavior-<ver>-<target>.tar.gz \
-#     BIRDNET_LOCAL_MODEL=/path/to/birdnet-v24.onnx sudo -E bash install.sh
+#     BIRDNET_LOCAL_MODEL=/path/to/birdnet-v3.onnx sudo -E bash install.sh
 #   Installs the binary from a tarball you already downloaded (skips the GitHub
 #   fetch + checksum round-trip — you vouch for the local file), and the
 #   classifier from a model file you already downloaded, which IS checked: it
 #   must have the sha256 and size this release pins, exactly as a download must.
-#   BIRDNET_SKIP_MODEL=1 instead skips the model altogether (~193 MB for BirdNET+
+#   BIRDNET_SKIP_MODEL=1 instead skips the model altogether (~202 MB for BirdNET+
 #   V3.0.1 + Geomodel V4.0, ~85 MB for BirdNET V2.4): place the files in <data>/models and
 #   restart afterwards.
 #

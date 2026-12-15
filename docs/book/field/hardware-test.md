@@ -25,7 +25,7 @@ executes.*
 | Raspberry Pi 4 or 5, **64-bit** OS | There is no armv7 binary |
 | Raspberry Pi OS **Trixie** / Debian 13 (glibc ≥ 2.39) | Bookworm's glibc 2.36 cannot run the native binary — use Docker there instead |
 | A USB microphone, plugged in | Half the phases are about live capture |
-| ~6 GiB free disk | the binary (about 100 MB), the model (about 85 MB for BirdNET V2.4, the default; about 560 MB for the V3.0 preview) + recordings + test ballast |
+| ~6 GiB free disk | the binary (about 100 MB), the model (about 202 MB for BirdNET+ V3.0.1 + Geomodel V4.0, the default; about 85 MB for BirdNET V2.4) + recordings + test ballast |
 | Network (for the install only) | Everything after the fetch runs offline |
 | An ordinary login account with `sudo` | **Do not run the harness as root** — the station's data directory is derived from `$HOME` |
 

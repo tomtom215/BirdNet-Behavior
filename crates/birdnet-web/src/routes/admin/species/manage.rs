@@ -184,8 +184,7 @@ async fn delete_detections(
     let name = sci_name.clone();
     let result = state
         .run_blocking(move |s| {
-            let result =
-                s.with_db(|conn| birdnet_db::sqlite::delete_species_detections(conn, &name));
+            let result = s.delete_species_detections(&name);
             match &result {
                 Ok(outcome) => crate::audit::audit(
                     s,

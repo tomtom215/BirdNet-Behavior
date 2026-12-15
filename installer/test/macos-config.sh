@@ -11,8 +11,8 @@
 # files with, and the binary carries the pins), and writes a config that names
 # the files:
 #
-#   M1  no options        -> BirdNET V2.4 and its range filter, live in the config
-#   M2  birdnet-v3        -> the V3.0 preview and its geomodel, both live (MDL-17)
+#   M1  no options        -> BirdNET+ V3.0.1 and Geomodel V4.0, live in the config
+#   M2  birdnet-v24       -> BirdNET V2.4 and its range filter, live (MDL-17)
 #   M3  a config naming a model of the operator's own -> left alone, the binary
 #                            is not run
 #   M3b a kept config of ours -> its models re-installed (retried, re-verified),
@@ -193,6 +193,65 @@ if [ "${rc}" -ne 0 ] && [ ! -e "$(MAC "${SB}")/birdnet.conf" ] && [ ! -s "${SB}/
 else
     fail "exit ${rc}; config $([ -e "$(MAC "${SB}")/birdnet.conf" ] && echo written || echo absent)"
 fi
+
+echo "=== M6. LaunchAgent plists never hardcode BNB_STATION_LAT/LON=0.0 (Null Island override) ==="
+new_sb
+run_macos "${SB}"
+gen_plist="${SB}/home/Library/LaunchAgents/com.tomtom215.birdnet-behavior.plist"
+if [ -f "${gen_plist}" ] && ! grep -q 'BNB_STATION_LAT\|BNB_STATION_LON' "${gen_plist}"; then
+    pass "generated macOS LaunchAgent plist omits BNB_STATION_LAT/LON"
+else
+    fail "generated macOS LaunchAgent plist sets BNB_STATION_LAT/LON"
+fi
+repo_root="$(cd "${HERE}/../.." && pwd)"
+if ! grep -q '<key>BNB_STATION_LAT</key>\|<key>BNB_STATION_LON</key>' \
+    "${repo_root}/packaging/macos/com.tomtom215.birdnet-behavior.plist" \
+    "${repo_root}/packaging/macos/verify-macos.sh"; then
+    pass "packaging/macos plist and verify-macos.sh omit hardcoded BNB_STATION_LAT/LON keys"
+else
+    fail "packaging/macos plist or verify-macos.sh still sets BNB_STATION_LAT/LON keys"
+fi
+
+echo "=== M7. macOS tarball download enforces SHA256SUMS verification ==="
+run_macos_verify() { # $1=sandbox $2=sums_mode (ok|unreachable|missing-entry|duplicate|malformed|tampered)
+    local sb="$1" mode="$2"
+    local asset="birdnet-behavior-0.20.0-aarch64-apple-darwin.tar.gz"
+    local work="${sb}/work"
+    mkdir -p "${work}"
+    printf 'fake macos tarball payload\n' >"${work}/${asset}"
+    local good_sha
+    good_sha="$(sha256sum "${work}/${asset}" | awk '{print $1}')"
+    (
+        export HOME="${sb}/home"
+        # shellcheck disable=SC1090
+        source <(flow_script)
+        download() { # $1=url $2=dest
+            case "${mode}" in
+                ok)            printf '%s  release/%s\n' "${good_sha}" "${asset}" >"$2"; return 0 ;;
+                unreachable)   return 1 ;;
+                missing-entry) printf '%s  birdnet-behavior-0.20.0-x86_64-unknown-linux-gnu.tar.gz\n' "${good_sha}" >"$2"; return 0 ;;
+                duplicate)     printf '%s  %s\n%s  %s\n' "${good_sha}" "${asset}" "${good_sha}" "${asset}" >"$2"; return 0 ;;
+                malformed)     printf '<html>404</html>  %s\n' "${asset}" >"$2"; return 0 ;;
+                tampered)      printf '%064d  %s\n' 0 "${asset}" >"$2"; return 0 ;;
+            esac
+        }
+        macos_verify_archive_sha256 "0.20.0" "${asset}" "${work}"
+    ) >"${sb}/verify.log" 2>&1
+}
+new_sb
+if run_macos_verify "${SB}" ok; then
+    pass "matching SHA256SUMS entry (including release/ prefix) verifies"
+else
+    fail "valid SHA256SUMS failed: $(cat "${SB}/verify.log")"
+fi
+for bad_mode in unreachable missing-entry duplicate malformed tampered; do
+    new_sb
+    if run_macos_verify "${SB}" "${bad_mode}"; then
+        fail "SHA256SUMS mode '${bad_mode}' unexpectedly succeeded"
+    else
+        pass "SHA256SUMS mode '${bad_mode}' refused"
+    fi
+done
 
 echo
 if [ "${FAILED}" -ne 0 ]; then

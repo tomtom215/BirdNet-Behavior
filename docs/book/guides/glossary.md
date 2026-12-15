@@ -6,7 +6,7 @@ Plain-English definitions for the terms you'll meet around the dashboard.
 
 **Banding code** — the four-letter shorthand ornithologists use for a species (e.g. **NOCA** = Northern Cardinal, **AMRO** = American Robin). BirdNet-Behavior shows it in each species' colored avatar.
 
-**BirdNET / BirdNET+** — the neural network that identifies birds from sound, developed by the Cornell Lab of Ornithology. This app runs BirdNET V2.4 by default (the network BirdNET-Pi runs) and can run the "BirdNET+ V3.0" preview instead; see [Installation](../getting-started/installation.md#which-classifier-a-new-install-runs).
+**BirdNET / BirdNET+** — the neural network that identifies birds from sound, developed by the Cornell Lab of Ornithology. This app runs BirdNET+ V3.0.1 Global 12K by default (Apache-2.0) and also supports BirdNET V2.4 (the network BirdNET-Pi runs) via `--classifier birdnet-v24`; see [Installation](../getting-started/installation.md#which-classifier-a-new-install-runs).
 
 **Co-occurrence** — how often two species are heard in the same five-minute block of the same day, as a share of the blocks in which either was heard (their *overlap*, from 0 to 1). Two birds that are merely common are not a strong pair; two that are nearly always heard together are. It is association, not a test against chance. See [Behavioral Analytics](../guide/analytics.md).
 
@@ -26,7 +26,7 @@ Plain-English definitions for the terms you'll meet around the dashboard.
 
 **Quarantine** — a holding queue for borderline rare-bird detections, so a human can approve or reject them before they join your life list. See the [review queue](../guide/reviews.md#reviews-vs-quarantine).
 
-**Repeat confirmation** — a filter that records a species only when enough of the analysis windows around it heard the same thing. A real bird sings across several; an artefact usually fires once. With BirdNET V2.4 and no overlap only its two strictest levels reject anything, and every recording segment is judged on its own, so its first and last windows cannot be confirmed by the segment beside them. See [Tuning](./tuning.md#10-asking-for-a-second-opinion).
+**Repeat confirmation** — a filter that records a species only when enough of the analysis windows around it heard the same thing. A real bird sings across several; an artefact usually fires once. With 3-second windows (both BirdNET+ V3.0.1 and BirdNET V2.4) and no overlap only its two strictest levels reject anything, and every recording segment is judged on its own, so its first and last windows cannot be confirmed by the segment beside them. See [Tuning](./tuning.md#10-asking-for-a-second-opinion).
 
 **RTSP** — a streaming protocol many IP cameras use. BirdNet-Behavior can listen to an RTSP stream's audio as if it were a microphone.
 

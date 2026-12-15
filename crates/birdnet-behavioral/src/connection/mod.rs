@@ -173,19 +173,34 @@ static STAGE_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::n
 ///
 /// `rename` also replaces a symlink at the destination rather than writing
 /// through it, so a pre-planted link cannot redirect the write.
+/// Per-process private `0700` staging directory for embedded DuckDB extensions,
+/// stored behind a mutex so short-lived CLI commands (e.g. `--verify-extension`)
+/// can clean up their own directory on exit rather than waiting for a future
+/// invocation to reap it.
+static PROCESS_EXTENSION_DIR: std::sync::Mutex<Option<PathBuf>> = std::sync::Mutex::new(None);
+
 /// Return a process-private `0700` staging directory for embedded DuckDB
 /// extensions, created once per process with `create_dir` (never reusing a
 /// shared predictable `/tmp/birdnet-behavioral-ext` path where another local
 /// user could pre-plant a `.duckdb_extension` for `allow_unsigned_extensions`).
 fn private_extension_dir() -> Result<PathBuf, String> {
-    static DIR: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
-    if let Some(existing) = DIR.get()
+    let base = std::env::temp_dir();
+    private_extension_dir_in(&PROCESS_EXTENSION_DIR, &base)
+}
+
+fn private_extension_dir_in(
+    slot: &std::sync::Mutex<Option<PathBuf>>,
+    base: &Path,
+) -> Result<PathBuf, String> {
+    let mut guard = slot
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some(existing) = guard.as_ref()
         && existing.is_dir()
     {
         return Ok(existing.clone());
     }
-    let base = std::env::temp_dir();
-    cleanup_stale_extension_dirs(&base);
+    cleanup_stale_extension_dirs(base);
     let pid = std::process::id();
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -201,7 +216,8 @@ fn private_extension_dir() -> Result<PathBuf, String> {
         }
         match builder.create(&candidate) {
             Ok(()) => {
-                let _ = DIR.set(candidate.clone());
+                *guard = Some(candidate.clone());
+                drop(guard);
                 return Ok(candidate);
             }
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
@@ -213,6 +229,30 @@ fn private_extension_dir() -> Result<PathBuf, String> {
         }
     }
     Err("could not allocate a unique private directory for embedded extension".to_string())
+}
+
+/// Remove this process's private `bnb-ext-<pid>-*` staging directory, if one
+/// was created.
+///
+/// Short-lived CLI subcommands (such as `--verify-extension`) stage the
+/// embedded `.duckdb_extension` into `/tmp` outside systemd's `PrivateTmp=yes`
+/// and then exit. Calling this on teardown — after every [`AnalyticsDb`]
+/// connection has closed — leaves `/tmp` clean on both Linux and macOS instead
+/// of leaving an orphan directory until a later run reaps the dead PID.
+pub fn cleanup_process_extension_dir() {
+    cleanup_extension_dir_in(&PROCESS_EXTENSION_DIR);
+}
+
+fn cleanup_extension_dir_in(slot: &std::sync::Mutex<Option<PathBuf>>) {
+    let dir = slot
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .take();
+    if let Some(path) = dir
+        && std::fs::symlink_metadata(&path).is_ok_and(|m| m.is_dir())
+    {
+        let _ = std::fs::remove_dir_all(&path);
+    }
 }
 
 /// Reap leftover `bnb-ext-<pid>-<hex>-<attempt>` staging directories in `base`
@@ -1791,5 +1831,37 @@ mod tests {
             !dead.exists(),
             "dead-PID staging dir must be removed on Linux"
         );
+    }
+
+    #[test]
+    fn cleanup_extension_dir_removes_current_process_dir_and_allows_recreation() {
+        let tmp = tempfile::tempdir().unwrap();
+        let slot: std::sync::Mutex<Option<PathBuf>> = std::sync::Mutex::new(None);
+
+        let first = private_extension_dir_in(&slot, tmp.path()).unwrap();
+        assert!(first.is_dir());
+        assert_eq!(
+            private_extension_dir_in(&slot, tmp.path()).unwrap(),
+            first,
+            "repeated calls within the same process must reuse the staging dir"
+        );
+        std::fs::write(first.join("behavioral.duckdb_extension"), b"stub").unwrap();
+
+        cleanup_extension_dir_in(&slot);
+        assert!(
+            !first.exists(),
+            "cleanup must remove this process's bnb-ext staging dir and its contents"
+        );
+        assert!(
+            std::fs::read_dir(tmp.path()).unwrap().next().is_none(),
+            "temp base must be empty after cleanup"
+        );
+
+        // Idempotent when already cleaned, and a subsequent stage allocates fresh.
+        cleanup_extension_dir_in(&slot);
+        let second = private_extension_dir_in(&slot, tmp.path()).unwrap();
+        assert!(second.is_dir());
+        cleanup_extension_dir_in(&slot);
+        assert!(!second.exists());
     }
 }

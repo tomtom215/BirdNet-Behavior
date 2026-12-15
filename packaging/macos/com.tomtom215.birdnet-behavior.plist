@@ -42,14 +42,8 @@
   <string>/opt/homebrew/var/log/birdnet-behavior.log</string>
   <key>StandardErrorPath</key>
   <string>/opt/homebrew/var/log/birdnet-behavior.err.log</string>
-
-  <key>EnvironmentVariables</key>
-  <dict>
-    <!-- Sun-time overlay for the dawn-chorus page; set to your station. -->
-    <key>BNB_STATION_LAT</key>
-    <string>0.0</string>
-    <key>BNB_STATION_LON</key>
-    <string>0.0</string>
-  </dict>
+  <!-- Coordinates come from LATITUDE/LONGITUDE in birdnet.conf; do NOT
+       hardcode BNB_STATION_LAT/LON=0.0 here (those env vars override
+       birdnet.conf to Null Island for weather and eBird). -->
 </dict>
 </plist>

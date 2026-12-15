@@ -1075,6 +1075,61 @@ impl AnalyticsDb {
         Ok(n as u64)
     }
 
+    /// Delete every detection of `sci_name` from the OLAP copy, mirroring
+    /// `SQLite`'s `delete_species_detections` when no rows of that species are
+    /// locked.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the delete fails.
+    pub fn delete_species_detections(&self, sci_name: &str) -> Result<u64, AnalyticsError> {
+        let n = self.conn.execute(
+            "DELETE FROM detections WHERE Sci_Name = ?",
+            params![sci_name],
+        )?;
+        Ok(n as u64)
+    }
+
+    /// Delete every detection of `sci_name` except `keep`, mirroring `SQLite`'s
+    /// `delete_species_detections`, which preserves locked rows.
+    ///
+    /// This copy has no `is_locked` column, so the caller names the rows
+    /// `SQLite` kept as `(date, time, file_name)`. Deleting every row of the
+    /// species here unconditionally would leave the two stores disagreeing
+    /// until the next startup drift repair.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if a statement fails.
+    pub fn delete_species_detections_keeping(
+        &self,
+        sci_name: &str,
+        keep: &[(String, String, Option<String>)],
+    ) -> Result<u64, AnalyticsError> {
+        if keep.is_empty() {
+            return self.delete_species_detections(sci_name);
+        }
+        self.conn
+            .execute_batch("CREATE OR REPLACE TEMP TABLE species_keep (d TEXT, t TEXT, f TEXT);")?;
+        {
+            let mut stmt = self
+                .conn
+                .prepare("INSERT INTO species_keep VALUES (?, ?, ?)")?;
+            for (d, t, f) in keep {
+                stmt.execute(params![d, t, f])?;
+            }
+        }
+        let n = self.conn.execute(
+            "DELETE FROM detections WHERE Sci_Name = ? AND NOT EXISTS ( \
+                 SELECT 1 FROM species_keep k WHERE k.d = detections.Date \
+                 AND k.t = detections.Time \
+                 AND COALESCE(k.f, '') = COALESCE(detections.File_Name, ''))",
+            params![sci_name],
+        )?;
+        self.conn.execute_batch("DROP TABLE species_keep;")?;
+        Ok(n as u64)
+    }
+
     /// Rebuild `detections_ts` to match the provenance rule `SQLite` is
     /// currently applying.
     ///

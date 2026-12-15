@@ -64,12 +64,12 @@ REQUIRED_GLIBC="2.39"
 # Rough free-space floor for a fresh install: the model download + binary + DB
 # headroom. Below this we warn (model download would otherwise fail mid-way
 # with a less obvious error). It depends on the classifier, so
-# select_classifier (52-classifier.sh) sets it: 600 for BirdNET V2.4 and 900
-# for the BirdNET+ V3.0 preview (~541 MB). V2.4's is not about its ~85 MB of
-# files: the binary that installs them refuses unless the model's size PLUS a
-# 512 MiB margin is free (FREE_SPACE_MARGIN in model_catalog.rs), 564 MiB for
-# the 54 MB model.
-REQUIRED_FREE_MB=900
+# select_classifier (52-classifier.sh) sets it: 600 for BirdNET V2.4 and 750
+# for BirdNET+ V3.0.1 (~174 MB model + 8 MB labels + 19 MB geomodel, plus the
+# binary's 512 MiB free-space margin in model_catalog.rs). V2.4's is not about
+# its ~85 MB of files: the binary refuses unless the model's size PLUS that
+# 512 MiB margin is free (564 MiB for the 54 MB model).
+REQUIRED_FREE_MB=750
 
 # Set to 1 by main() when an already-running service is stopped for an upgrade,
 # so we know to restart it afterwards rather than leave it down.
@@ -120,7 +120,7 @@ DEFAULT_CLASSIFIER="${CLASSIFIER_V3}"
 # is already installed, into CLASSIFIER.
 CLASSIFIER_REQUEST="${BIRDNET_CLASSIFIER:-}"
 
-# BirdNET V2.4 (the default): FP32 ONNX (~54 MB), labels the binary carries
+# BirdNET V2.4 (opt-in for BirdNET-Pi parity): FP32 ONNX (~54 MB), labels the binary carries
 # (BirdNET-Pi's English names on V2.4's class order — the file birdnet-go
 # publishes names 460 of 6 522 classes differently, which would split a species
 # in two the day a BirdNET-Pi history is imported), and the range filter v2

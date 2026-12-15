@@ -19,8 +19,8 @@ If you're getting both at once, it's almost always an **audio** problem (wind, c
 
 The minimum score (0–1) a detection must clear to be logged. This is your main dial. The score is the model's own output, not a validated probability: this project has not measured how often a detection at a given score is right (a 0.70 does not mean 70 % of such detections are correct), so read it as a ranking and judge a threshold by listening to what it keeps.
 
-- **Default 0.70**, which is BirdNET-Pi's own (it was 0.75 up to v0.17.1). Raise toward **0.8–0.85** to aggressively cut false positives (you'll lose some faint genuine calls).
-- Lower toward **0.5–0.6** only if you're confident your audio is clean and you want maximum recall.
+- **Default `0.50`** on BirdNET+ V3.0.1 (or **`0.70`** on BirdNET V2.4, BirdNET-Pi's own default; 0.75 up to v0.17.1). Raise toward **0.70–0.85** to cut false positives more aggressively (you'll lose some faint genuine calls).
+- Lower cautiously (keeping V3.0.1 at or above `0.35` if using the low-RAM pruned model) only if your audio is clean and you want higher recall.
 - Set it at `/admin/settings → Detection`.
 
 ### 2. Per-species thresholds
@@ -40,17 +40,17 @@ The BirdNET sensitivity parameter (0.5–1.5; also `SENSITIVITY` in `birdnet.con
 - **Lower (→0.5)** is a *steeper* curve: strong calls score higher and more of them clear the bar.
 - The default, 1.25, is a slope of 0.75: the same figure BirdNET-Pi gives a station with its defaults. A magpie whose raw score is 3.12 reads 91.2 % here and there.
 - Most stations leave this at the default and tune the confidence threshold instead. Reach for sensitivity only when the threshold alone can't find a good balance.
-- It only affects BirdNET V2.4 models; the BirdNET+ V3.0 preview's scores already come out between 0 and 1, and it ignores it.
+- It only affects BirdNET V2.4 models; BirdNET+ V3.0.1's scores already come out as calibrated probabilities between 0 and 1, and it ignores `SENSITIVITY`.
 - birdnet-go's setting of the same name is the slope itself (its default, 1.0, is a plain sigmoid). To carry a birdnet-go value across, enter `2 − value`.
 
 ### 4. Species-frequency (SF) filter
 
-Uses your **location** and the **week of the year** to drop birds that shouldn't plausibly be present (no penguins in your back garden in July). The `SF_THRESH` (default `0.03`) sets how aggressive that prior is.
+Uses your **location** and the **week of the year** to drop birds that shouldn't plausibly be present (no penguins in your back garden in July). `SF_THRESH` (default `0.10` for Geomodel V4.0, `0.03` for BirdNET V2.4's range filter) sets how aggressive that prior is.
 
 It needs your coordinates and an occurrence model that matches the classifier:
 
-- **BirdNET V2.4** (the default for a new install) pairs with the **range filter v2**, `birdnet-v24-range-v2.onnx` (about 30 MB). It is indexed like the V2.4 labels, so it needs **no label file of its own**.
-- **BirdNET+ V3.0** pairs with the **BirdNET geomodel** and that model's own label file (about 14 MB together).
+- **BirdNET+ V3.0.1** (the default for a new install) pairs with **BirdNET+ Geomodel V4.0**, `birdnet-v3-geomodel.onnx` (~19 MB FP16, or ~9.9 MB INT8) and its own label file `birdnet-v3-geomodel_labels.txt` (~852 KB).
+- **BirdNET V2.4** (opt-in via `--classifier birdnet-v24`) pairs with the **range filter v2**, `birdnet-v24-range-v2.onnx` (about 30 MB). It is indexed like the V2.4 labels, so it needs **no label file of its own**.
 
 The two pairs are never mixed. The installer and the Docker entrypoint fetch the right one and wire it up, so on a current install the only thing you supply is the location. The rest of this section is mostly about the geomodel pair, because that is the one with a second label file to align.
 
@@ -69,13 +69,13 @@ $ birdnet-behavior --doctor | grep occurrence
 | Its label file (the geomodel only) | `METADATA_LABELS_PATH` | `BIRDNET_METADATA_LABELS` | `--metadata-labels` |
 | Extra name aliases | `SPECIES_ALIASES_PATH` | `BIRDNET_SPECIES_ALIASES` | `--species-aliases` |
 
-The model takes `(latitude, longitude, week)` and returns one occurrence probability per species. **It does not score the same species list as the classifier** &mdash; the geomodel covers 12 012 species across birds, mammals, insects, amphibians and reptiles, where the V3.0 Global 11K classifier emits 11 560 &mdash; so the label file is what maps one list onto the other.
+The model takes `(latitude, longitude, week)` and returns one occurrence probability per species. **It does not score the same species list as the classifier** &mdash; BirdNET+ Geomodel V4.0 covers 17 612 species across birds, mammals, insects, amphibians and reptiles, where the V3.0.1 Global 12K classifier emits 11 725 classes (joined deterministically by `birdnet_id` with 11 655 exact matches) &mdash; so the label file is what maps one list onto the other.
 
 Omit the label file only for a metadata model indexed identically to the classifier (a matched BirdNET pair, e.g. a V2.4 `MData` model beside V2.4 labels). The station checks that at startup and **refuses a mismatched model** rather than reading one list's index into the other, which would report birds under other birds' names with full confidence.
 
 #### When the two files disagree about a name
 
-The two label files were frozen at different points in a moving taxonomy, so they do not always spell a species the same way. On the pinned pair, 1 679 of the geomodel's 12 012 rows have no exact scientific-name counterpart in the classifier &mdash; and 62 of those are the same bird under a reclassified genus. The geomodel says *Leuconotopicus villosus* where the classifier says *Dryobates villosus*; both mean Hairy Woodpecker.
+On BirdNET+ V3.0.1 paired with Geomodel V4.0, both files share BirdNET taxonomy v0.5 `birdnet_id` keys and join deterministically on pass 0 (11 655 exact matches). For older or custom classifier/geomodel pairs (such as legacy V3.0-preview3's 11 560 classes paired with Geomodel v3.0.2's 12 012 rows, where 1 679 rows had no exact scientific-name counterpart and 62 were the same bird under a reclassified genus, e.g. *Leuconotopicus villosus* vs *Dryobates villosus* for Hairy Woodpecker), the two label files were frozen at different points in a moving taxonomy, so they do not always spell a species the same way.
 
 Matching on the scientific name alone, those 62 species are **permanently undetectable** while the occurrence filter is on: the geomodel's opinion about them never reaches the passing set under a name a detection can carry. Forty-one of them are birds, among them Hairy Woodpecker, Red-cockaded Woodpecker, White-headed Woodpecker and Evening Grosbeak.
 
@@ -83,7 +83,7 @@ So a name that does not match exactly is tried a second way: the **common name**
 
 The epithet is what makes that rule safe rather than merely generous. The classifier's own label file calls *Lama glama* &mdash; the llama &mdash; "Guanaco", and calls *Scapteriscus borellii* "Southern Mole Cricket", which the geomodel uses for a different genus entirely. Both would match on the common name alone; neither matches once the epithet has to agree.
 
-`--doctor` reports the result, in both directions:
+`--doctor` reports the alignment result in both directions (shown below for a legacy V3.0-preview3 / Geomodel v3.0.2 pair; on V3.0.1 + Geomodel V4.0, 11 655 species match directly by `birdnet_id`):
 
 ```console
 $ birdnet-behavior --doctor | grep occurrence
@@ -243,10 +243,11 @@ Each level names the fraction of the windows within six seconds that must carry
 the species — 20%, 30%, 50%, 70% — rounded up, and never fewer than the
 detection itself.
 
-**`lenient` and `moderate` do nothing without `BIRDNET_OVERLAP`.** With BirdNET
-V2.4's 3-second windows and no overlap, six seconds holds three windows (the
-window and one either side), and 20% or 30% of three rounds up to one — which
-every detection already satisfies. How much overlap each level needs at 3 s:
+**`lenient` and `moderate` do nothing without `BIRDNET_OVERLAP`.** With BirdNET+
+V3.0.1's and BirdNET V2.4's 3-second windows and no overlap, six seconds holds
+three windows (the window and one either side), and 20% or 30% of three rounds
+up to one — which every detection already satisfies. How much overlap each level
+needs at 3 s:
 
 | Level | Fraction | Windows it looks at | Minimum useful `OVERLAP` |
 |---|---|---|---|
@@ -255,10 +256,11 @@ every detection already satisfies. How much overlap each level needs at 3 s:
 | `balanced` | 50% | 6 s | any (already 2 of 3) |
 | `strict` | 70% | 6 s | any (already 3 of 3) |
 
-A longer window needs more. With the V3.0 preview's 4.5-second window and no
-overlap, each window is the only one within six seconds of itself, so no level
-rejects anything; `balanced` and `strict` start at `OVERLAP=1.5`, and `lenient`
-and `moderate` need more overlap than the 2.9 s the setting allows.
+A longer window needs more. On a legacy V3.0-preview3 station with 4.5-second
+windows and no overlap, each window is the only one within six seconds of
+itself, so no level rejects anything; `balanced` and `strict` start at
+`OVERLAP=1.5`, and `lenient` and `moderate` need more overlap than the 2.9 s the
+setting allows.
 
 **Each recording segment is judged on its own.** Its first and last windows
 have neighbours on one side only, and they are held to the count a window in

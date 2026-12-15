@@ -637,12 +637,15 @@ pub fn run_verify_extension(
 ) -> Result<(), Box<dyn std::error::Error>> {
     use birdnet_behavioral::connection::AnalyticsDb;
 
-    /// RAII guard for `--verify-extension`'s temporary database directory so
-    /// every invocation removes its scratch files on both success and failure.
+    /// RAII guard for `--verify-extension`'s temporary database and extension
+    /// staging directories so every invocation removes its scratch files on
+    /// both success and failure. Declared before `adb` so the DuckDB
+    /// connection closes first.
     struct VerifyTempDir(PathBuf);
     impl Drop for VerifyTempDir {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.0);
+            birdnet_behavioral::connection::cleanup_process_extension_dir();
         }
     }
 

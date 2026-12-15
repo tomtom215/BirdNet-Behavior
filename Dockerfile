@@ -373,7 +373,8 @@ COPY --chmod=0755 docker/entrypoint.sh /usr/local/bin/entrypoint.sh
 # Persistent data layout under /data:
 #   /data/model        — classifier ONNX model + labels + occurrence filter,
 #                        each with its `.verified` record (installed by the
-#                        binary on first run: BirdNET V2.4 by default)
+#                        binary on first run: BirdNET+ V3.0.1 + Geomodel V4.0
+#                        by default)
 #   /data/recordings   — audio segments captured by the detection pipeline
 #   /data/cache        — Wikipedia species image cache
 #   /data/BirdNet-Behavior/birds.db — SQLite detections database
@@ -405,13 +406,13 @@ EXPOSE 8502/tcp
 # image's entrypoint, which installs a missing or damaged model again.
 #
 # start-period is 15 min because a first-run model install can be slow: the
-# binary installs the default BirdNET V2.4 (~85 MB with its range filter), or the
-# BirdNET+ V3.0 preview's model (~541 MB) from this project's release or Zenodo.
-# Failing health checks inside the start-period window are not counted against
-# the retry budget, so a slow first-run download cannot cause the container to
-# be marked unhealthy or restarted mid-download.  Later starts re-hash the
-# models already on the volume (seconds for V2.4, longer for V3.0's 541 MB) and
-# download nothing, so this window has no steady-state cost.
+# binary installs the default BirdNET+ V3.0.1 + Geomodel V4.0 (~202 MB total),
+# or BirdNET V2.4 (~85 MB with its range filter) from this project's release or
+# upstream. Failing health checks inside the start-period window are not counted
+# against the retry budget, so a slow first-run download cannot cause the
+# container to be marked unhealthy or restarted mid-download. Later starts
+# re-hash the models already on the volume in seconds and download nothing, so
+# this window has no steady-state cost.
 HEALTHCHECK --interval=30s --timeout=5s --start-period=15m --retries=3 \
     CMD sh -c 'scheme=http; extra=""; \
         if [ -n "${BIRDNET_TLS_MODE:-}" ] && [ "${BIRDNET_TLS_MODE}" != "off" ]; then \

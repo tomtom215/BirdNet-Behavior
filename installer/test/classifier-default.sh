@@ -2,12 +2,11 @@
 # installer/test/classifier-default.sh — what does a NEW install, with nothing
 # customised, put on the station?
 #
-# The maintainer's decision: a user who installs with no options must get
-# detections they can trust the way BirdNET-Pi users have for years. BirdNET-Pi
-# and birdnet-go run BirdNET V2.4; the installer used to default to BirdNET+
-# V3.0 preview, a different network, so out of the box the three projects
-# disagreed. The default is now V2.4 with its range filter, and V3.0 is an
-# explicit `--classifier birdnet-v3`.
+# New installs default to BirdNET+ V3.0.1 Global 12K FP16 and Geomodel V4.0
+# FP16 (Apache-2.0, 11 725 classes, calibrated probabilities). BirdNET V2.4
+# with its range filter v2 remains available via `--classifier birdnet-v24`
+# for strict BirdNET-Pi parity, and existing stations keep whichever model they
+# already run.
 #
 # Every model is installed by the binary (`birdnet-behavior --install-model`),
 # which owns its digests, its origins, its retries and the labels file it
@@ -17,14 +16,13 @@
 # binary to install and the retry schedule it handed over, anything it tried to
 # fetch itself (nothing), and what it told the operator.
 #
-#   1. no options            -> V2.4: the binary is asked for the model and for
-#                               the range filter, both live in the config;
-#                               BirdNET-Pi's defaults documented but commented;
-#                               nothing of V3.0 fetched, nothing of V2.4 fetched
-#                               by the installer itself.
-#   2. --classifier birdnet-v3 -> the binary is asked for the V3.0 model and
-#                               the geomodel; the config is the previous
-#                               installer's but for the file names.
+#   1. no options            -> V3.0.1 + Geomodel V4.0: the binary is asked for
+#                               the model and for the geomodel, both live in the
+#                               config; V3.0.1 defaults documented but commented;
+#                               nothing of V2.4 fetched, nothing fetched by the
+#                               installer itself.
+#   2. --classifier birdnet-v24 -> the binary is asked for the V2.4 model and
+#                               range filter v2.
 #   3. the same by environment, and the flag beating it.
 #   4. a typo is refused before anything is downloaded.
 #   5. the range filter's failure does not fail the install, and is not hidden.
@@ -86,7 +84,7 @@ CFG="$(flow_config "${SB}")"
     || fail "METADATA_LABELS_PATH is '$(flow_conf "${SB}" METADATA_LABELS_PATH)'"
 
 # Defaults documented and not set: commented, with the V3.0.1 + Geomodel V4.0 numbers.
-for line in 'CONFIDENCE=0.50' 'SENSITIVITY=1.0' 'SF_THRESH=0.10' 'OVERLAP=0.0' 'PRIVACY_THRESHOLD=0.25' 'PRIVACY_RANK=0'; do
+for line in 'CONFIDENCE=0.50' 'SENSITIVITY=1.0' 'SF_THRESH=0.10' 'OVERLAP=0.0' 'PRIVACY_THRESHOLD=0.04' 'PRIVACY_RANK=0'; do
     if grep -qE "^# ${line}( |$)" "${CFG}"; then
         pass "# ${line} is documented (commented)"
     else

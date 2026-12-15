@@ -252,3 +252,36 @@ fn doctor_reports_an_inert_confirmation_level_and_passes_an_effective_one() {
         "the fix the warning recommends must actually clear it: {fixed}"
     );
 }
+
+#[cfg(feature = "analytics")]
+#[test]
+fn verify_extension_leaves_no_temp_dirs_behind() {
+    let tmp = tempfile::tempdir().expect("isolated TMPDIR");
+    let out = Command::new(BIN)
+        .args(["--verify-extension"])
+        .env("TMPDIR", tmp.path())
+        .env("RUST_LOG", "error")
+        .env_remove("BIRDNET_CONFIG")
+        .stdin(Stdio::null())
+        .output()
+        .unwrap_or_else(|e| panic!("failed to spawn {BIN}: {e}"));
+
+    if birdnet_behavioral::connection::AnalyticsDb::embedded_extension_version().is_some() {
+        assert!(
+            out.status.success(),
+            "--verify-extension failed (code {:?}):\nstderr:\n{}",
+            out.status.code(),
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    let leftovers: Vec<_> = std::fs::read_dir(tmp.path())
+        .expect("read TMPDIR")
+        .filter_map(Result::ok)
+        .map(|e| e.file_name())
+        .collect();
+    assert!(
+        leftovers.is_empty(),
+        "--verify-extension left temporary directories behind in TMPDIR: {leftovers:?}"
+    );
+}

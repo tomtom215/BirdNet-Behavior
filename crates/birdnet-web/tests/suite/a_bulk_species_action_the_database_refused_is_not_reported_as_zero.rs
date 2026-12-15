@@ -232,3 +232,66 @@ async fn a_detection_delete_that_worked_is_counted_and_audited() {
         "{ok:?}"
     );
 }
+
+/// Deleting a species' detections via `POST /admin/species/manage/detections`
+/// must reach DuckDB too, removing the unlocked rows while preserving locked
+/// rows and other species so the two stores stay in agreement immediately.
+#[cfg(feature = "analytics")]
+#[tokio::test]
+async fn a_species_detection_delete_mirrors_to_analytics_keeping_locked_rows() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let db_path = dir.path().join("birds.db");
+    let analytics_path = dir.path().join("analytics.duckdb");
+    {
+        let conn = birdnet_db::sqlite::open_or_create(&db_path).expect("open sqlite");
+        conn.execute_batch(
+            "INSERT INTO detections
+                (Date, Time, Sci_Name, Com_Name, Confidence, File_Name, is_locked)
+             VALUES
+                ('2026-05-01', '06:10:00', 'Troglodytes troglodytes', 'Eurasian Wren', 0.9, 'By_Date/2026-05-01/wren-1.wav', 0),
+                ('2026-05-01', '06:11:00', 'Troglodytes troglodytes', 'Eurasian Wren', 0.9, 'By_Date/2026-05-01/wren-2.wav', 0),
+                ('2026-05-01', '06:12:00', 'Troglodytes troglodytes', 'Eurasian Wren', 0.9, 'By_Date/2026-05-01/wren-3.wav', 1),
+                ('2026-05-01', '06:13:00', 'Turdus merula', 'Common Blackbird', 0.9, 'By_Date/2026-05-01/blackbird.wav', 0);",
+        )
+        .expect("seed");
+    }
+    let state = AppState::new_with_analytics(db_path, &analytics_path)
+        .expect("state with analytics")
+        .with_recording_dir(dir.path().to_path_buf());
+    let st = Station { state, dir };
+
+    let (status, reswap, body) = post(&st, "/admin/species/manage/detections").await;
+    assert_eq!(status, 200);
+    assert_eq!(reswap, None, "{body}");
+    assert!(body.contains("2 detections removed"), "{body}");
+    assert!(body.contains("1 locked detection(s) were kept"), "{body}");
+
+    assert_eq!(rows(&st), 2, "SQLite keeps 1 locked wren + 1 blackbird");
+    let (olap_total, olap_wrens, olap_blackbirds): (i64, i64, i64) = st
+        .state
+        .with_analytics_read(|adb| {
+            Ok::<_, birdnet_behavioral::connection::AnalyticsError>((
+                adb.conn()
+                    .query_row("SELECT COUNT(*) FROM detections", [], |r| r.get(0))?,
+                adb.conn().query_row(
+                    "SELECT COUNT(*) FROM detections WHERE Sci_Name = 'Troglodytes troglodytes'",
+                    [],
+                    |r| r.get(0),
+                )?,
+                adb.conn().query_row(
+                    "SELECT COUNT(*) FROM detections WHERE Sci_Name = 'Turdus merula'",
+                    [],
+                    |r| r.get(0),
+                )?,
+            ))
+        })
+        .expect("analytics enabled")
+        .expect("duckdb counts");
+    assert_eq!(
+        olap_total, 2,
+        "DuckDB must match SQLite after POST /admin/species/manage/detections"
+    );
+    assert_eq!(olap_wrens, 1, "locked wren must survive in DuckDB");
+    assert_eq!(olap_blackbirds, 1, "other species must survive in DuckDB");
+    st.state.checkpoint_for_shutdown();
+}

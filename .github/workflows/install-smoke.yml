@@ -10,7 +10,7 @@
 #     the freshly-built tarball instead — exercising the same assembly, arch
 #     detection, checksum-skip, extraction, directory, config, and unit-writing
 #     code the real install runs.
-#   * BIRDNET_SKIP_MODEL=1 skips the ~541 MB model pull; the web server binds and
+#   * BIRDNET_SKIP_MODEL=1 skips the ~202 MB model pull; the web server binds and
 #     serves regardless (the detection daemon is what needs the model), so the
 #     "service comes up and the dashboard answers" guarantee is still tested.
 #   * A plain ubuntu:24.04 container has no systemd (PID 1), which exercises the

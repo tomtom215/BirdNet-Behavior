@@ -1811,6 +1811,56 @@ impl AppState {
         Ok(removed)
     }
 
+    /// Delete every unlocked detection of `sci_name` from `SQLite` **and** the
+    /// analytics copy, preserving locked rows in both stores.
+    ///
+    /// Reads the locked rows and removes the unlocked rows inside one `SQLite`
+    /// transaction so the analytics copy — which has no `is_locked` column —
+    /// deletes the exact complement of what `SQLite` kept.
+    ///
+    /// # Errors
+    ///
+    /// Returns `DbError` if the `SQLite` delete fails; see
+    /// [`Self::delete_detection`] for why a mirror failure is not returned.
+    pub fn delete_species_detections(
+        &self,
+        sci_name: &str,
+    ) -> Result<birdnet_db::sqlite::BulkOutcome, birdnet_db::sqlite::DbError> {
+        type KeptRow = (String, String, Option<String>);
+        let (outcome, kept) = self.with_db(
+            |conn| -> Result<
+                (birdnet_db::sqlite::BulkOutcome, Vec<KeptRow>),
+                birdnet_db::sqlite::DbError,
+            > {
+                let tx = conn.unchecked_transaction()?;
+                let kept: Vec<KeptRow> = {
+                    let mut stmt = tx.prepare(
+                        "SELECT Date, Time, File_Name FROM detections \
+                         WHERE Sci_Name = ?1 AND is_locked = 1",
+                    )?;
+                    stmt.query_map([sci_name], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+                        .collect::<Result<_, _>>()?
+                };
+                let outcome = birdnet_db::sqlite::delete_species_detections(&tx, sci_name)?;
+                tx.commit()?;
+                Ok((outcome, kept))
+            },
+        )?;
+        #[cfg(feature = "analytics")]
+        if let Some(Err(e)) =
+            self.with_analytics(|adb| adb.delete_species_detections_keeping(sci_name, &kept))
+        {
+            tracing::warn!(
+                error = %e,
+                species = %sci_name,
+                "species detections deleted from SQLite but not from the analytics copy"
+            );
+        }
+        #[cfg(not(feature = "analytics"))]
+        let _ = kept;
+        Ok(outcome)
+    }
+
     /// Record a reviewer's verdict on one detection in `SQLite` **and** the
     /// analytics copy.
     ///
@@ -2949,5 +2999,89 @@ mod tests {
             );
             state.checkpoint_for_shutdown();
         }
+    }
+
+    #[cfg(feature = "analytics")]
+    #[test]
+    fn delete_species_detections_mirrors_to_analytics_keeping_locked_rows() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("birds.db");
+        let analytics_path = dir.path().join("analytics.duckdb");
+
+        // Seed SQLite before opening `AppState::new_with_analytics` so startup
+        // sync populates DuckDB identically to a live station.
+        {
+            let conn = birdnet_db::sqlite::open_or_create(&db_path).unwrap();
+            conn.execute_batch(
+                "INSERT INTO detections
+                    (Date, Time, Sci_Name, Com_Name, Confidence, File_Name, is_locked)
+                 VALUES
+                    ('2026-06-15', '08:00:00', 'Phantomus fictus', 'Not A Bird', 0.9, 'a.wav', 0),
+                    ('2026-06-15', '08:01:00', 'Phantomus fictus', 'Not A Bird', 0.9, NULL, 0),
+                    ('2026-06-15', '08:02:00', 'Phantomus fictus', 'Not A Bird', 0.9, 'locked.wav', 1),
+                    ('2026-06-15', '08:03:00', 'Phantomus fictus', 'Not A Bird', 0.9, NULL, 1),
+                    ('2026-06-15', '08:04:00', 'Turdus merula', 'Common Blackbird', 0.9, 'b.wav', 0);",
+            )
+            .unwrap();
+        }
+
+        let state = AppState::new_with_analytics(db_path, &analytics_path).unwrap();
+        let outcome = state.delete_species_detections("Phantomus fictus").unwrap();
+        assert_eq!(outcome.affected, 2);
+        assert_eq!(outcome.locked_skipped, 2);
+
+        let sqlite_total: i64 = state
+            .with_read_db(|c| c.query_row("SELECT COUNT(*) FROM detections", [], |r| r.get(0)))
+            .unwrap();
+        let sqlite_target: i64 = state
+            .with_read_db(|c| {
+                c.query_row(
+                    "SELECT COUNT(*) FROM detections WHERE Sci_Name = 'Phantomus fictus'",
+                    [],
+                    |r| r.get(0),
+                )
+            })
+            .unwrap();
+        let (olap_total, olap_target, olap_other, olap_view): (i64, i64, i64, i64) = state
+            .with_analytics_read(|adb| {
+                Ok::<_, birdnet_behavioral::connection::AnalyticsError>((
+                    adb.conn()
+                        .query_row("SELECT COUNT(*) FROM detections", [], |r| r.get(0))?,
+                    adb.conn().query_row(
+                        "SELECT COUNT(*) FROM detections WHERE Sci_Name = 'Phantomus fictus'",
+                        [],
+                        |r| r.get(0),
+                    )?,
+                    adb.conn().query_row(
+                        "SELECT COUNT(*) FROM detections WHERE Sci_Name = 'Turdus merula'",
+                        [],
+                        |r| r.get(0),
+                    )?,
+                    adb.conn()
+                        .query_row("SELECT COUNT(*) FROM detections_ts", [], |r| r.get(0))?,
+                ))
+            })
+            .expect("analytics enabled")
+            .unwrap();
+
+        assert_eq!(sqlite_total, 3);
+        assert_eq!(sqlite_target, 2);
+        assert_eq!(
+            olap_total, 3,
+            "DuckDB must match SQLite total after species delete"
+        );
+        assert_eq!(
+            olap_target, 2,
+            "DuckDB must keep the two locked rows and drop the two unlocked rows"
+        );
+        assert_eq!(
+            olap_other, 1,
+            "unrelated species must be untouched in DuckDB"
+        );
+        assert_eq!(
+            olap_view, 3,
+            "detections_ts view must agree with detections"
+        );
+        state.checkpoint_for_shutdown();
     }
 }

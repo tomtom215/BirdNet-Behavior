@@ -102,7 +102,7 @@ Then read the [troubleshooting guide](docs/book/guides/troubleshooting.md). It i
 ## For researchers
 
 - Each detection is stored with its time, confidence, audio source and the model that produced it. Exports include CSV, JSON, eBird Record Format and Raven selection tables, and there is a [REST API](docs/book/reference/api.md).
-- The default model is BirdNET V2.4 with BirdNET-Pi's default thresholds. [Same audio, same detections](docs/book/guides/parity.md) reports what was measured against BirdNET-Pi and where the two differ.
+- The default model for new installs is BirdNET+ V3.0.1 Global 12K (FP16, Apache-2.0) paired with Geomodel V4.0 (FP16). BirdNET V2.4 with BirdNET-Pi's default thresholds remains available via `--classifier birdnet-v24` (and existing installs keep their model on upgrade). [Same audio, same detections](docs/book/guides/parity.md) reports what was measured against BirdNET-Pi and where the two differ.
 - A built-in DuckDB engine computes activity sessions, resident and migrant classification, dawn-chorus timing, species co-occurrence and migration timing. These are descriptive summaries of one station's detections, and they are not validated against field surveys.
 - An optional sound-level log records an ISO 266 third-octave spectrum with IEC 61672 A-weighting.
 - Detections come from an automatic classifier and include false positives. The [tuning guide](docs/book/guides/tuning.md) and the review tools help you deal with them.

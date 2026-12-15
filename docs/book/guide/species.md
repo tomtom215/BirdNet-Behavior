@@ -12,13 +12,13 @@ Each row carries the species avatar, common and scientific name, all-time count,
 
 ## Browsing by taxonomy
 
-When the station has its classifier label file, the List and Photos views carry a row of **order** chips — *Piciformes*, *Strigiformes*, *Anseriformes* — with the number of your species in each. Clicking one narrows the page to that order; clicking **All orders** widens it again. The chips are built from the species *you* have recorded, not from the classifier's 11 560, so a garden with forty birds gets a handful of orders rather than seventy-five, and every chip leads somewhere.
+When the station has its classifier label file, the List and Photos views carry a row of **order** chips — *Piciformes*, *Strigiformes*, *Anseriformes* — with the number of your species in each. Clicking one narrows the page to that order; clicking **All orders** widens it again. The chips are built from the species *you* have recorded, not from the classifier's 11 725 classes, so a garden with forty birds gets a handful of orders rather than seventy-five, and every chip leads somewhere.
 
 The chips and the search box compose: search inside an order, or pick an order while a search is active, and neither drops the other. The view switcher keeps the order too, so List → Photos stays on the same birds.
 
 Three ranks are browsable — **class**, **order** and **genus** — and each is a link on the species detail page, so *"the other Dryobates I've heard"* is one click from a woodpecker. Genus has no chip row: 2 907 genera is not a control.
 
-**There is no family.** The shipped label file states a class and an order and nothing between them (its header is `idx;id;sci_name;com_name;class;order`), so a family would have to be inferred from the genus, and a guess sitting beside two stated facts is worse than an absent rank. A station whose label file has no taxonomy columns at all — the V2.4 text format has none — simply gets no chips, and its pages are exactly as they were.
+**There is no family.** The shipped BirdNET+ V3.0.1 label CSV states a class and an order and nothing between them, so a family would have to be inferred from the genus, and a guess sitting beside two stated facts is worse than an absent rank. A station whose label file has no taxonomy columns at all — the V2.4 text format has none — simply gets no chips, and its pages are exactly as they were.
 
 ## Species detail
 
@@ -28,7 +28,7 @@ Click any species for its detail page (`/species/detail?name=…`): a full-bleed
 
 ## Why isn't a bird heard here?
 
-A bird you can hear and the station never logs is, sometimes, a bird the station's **range filter** drops. The station asks a range model which species occur around where it is in each week of the year and holds back any it scores below the *Species Frequency Threshold* (default 3 %); see [the settings](../admin/settings.md#detection). Until now nothing said which birds that was. A held-back bird is not thrown away: one that clears the station's confidence bar waits in the [quarantine queue](./reviews.md#reviews-vs-quarantine) as *Unlikely here this time of year*, with the range model's score beside it, so a vagrant can still be approved into the log.
+A bird you can hear and the station never logs is, sometimes, a bird the station's **range filter** drops. The station asks a range model which species occur around where it is in each week of the year and holds back any it scores below the *Species Frequency Threshold* (default 10 % for Geomodel V4.0, 3 % for BirdNET V2.4's range filter); see [the settings](../admin/settings.md#detection). Until now nothing said which birds that was. A held-back bird is not thrown away: one that clears the station's confidence bar waits in the [quarantine queue](./reviews.md#reviews-vs-quarantine) as *Unlikely here this time of year*, with the range model's score beside it, so a vagrant can still be approved into the log.
 
 The link **Why isn't a bird heard here?** at the top of the Species page (`/species/occurrence`) is the answer. Type a bird's name, in English, in the scientific form or in the station's own language, and it says in a sentence whether the station admits that bird this week, with the numbers: *"Held back: the range model gives it 0.4 % here in week 22; this station admits species at 3 % and above."* A bird the model scores well but that your own include or exclude list keeps out is said to be held back by *your lists*, not by the model, and a bird under the threshold that you put on the Always allowed list is said to be allowed by it. The week defaults to the current one; the selector goes through the model's 48-week year, four weeks to a month, so you can ask what the station would admit in May. Below the answer is the list of the birds the station does admit that week, a hundred at a time.
 

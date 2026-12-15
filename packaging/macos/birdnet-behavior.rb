@@ -53,12 +53,13 @@ class BirdnetBehavior < Formula
       plist in #{doc}/.. or the repo's packaging/macos/) rather than `brew services`.
 
       The binary does not download a model on its own. install.sh does it for you
-      (BirdNET V2.4 by default, ~85 MB, the network BirdNET-Pi and birdnet-go
-      run); by hand, with a directory you own:
-        BIRDNET_MODEL_DIR=~/models birdnet-behavior --install-model birdnet-v24
-        BIRDNET_MODEL_DIR=~/models birdnet-behavior --install-model birdnet-v24-range-v2
-      then set MODEL_PATH, LABELS_PATH and METADATA_MODEL_PATH in birdnet.conf to
-      the files it prints.
+      (BirdNET+ V3.0.1 + Geomodel V4.0 by default, ~202 MB total, Apache-2.0);
+      by hand, with a directory you own:
+        BIRDNET_MODEL_DIR=~/models birdnet-behavior --install-model birdnet-v3
+        BIRDNET_MODEL_DIR=~/models birdnet-behavior --install-model birdnet-v3-geomodel
+      then set MODEL_PATH, LABELS_PATH, METADATA_MODEL_PATH, and
+      METADATA_LABELS_PATH in birdnet.conf to the files it prints (or install
+      `birdnet-v24` + `birdnet-v24-range-v2` for BirdNET-Pi V2.4 parity).
 
       Configure your station before first run: create
         #{etc}/birdnet-behavior/birdnet.conf
