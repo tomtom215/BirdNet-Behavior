@@ -38,9 +38,9 @@ BIRDNET_ALSA_DEVICE=plughw:CARD=PRO,DEV=0   # USB/ALSA mic — see the note belo
 # (analytics is built in)
 BIRDNET_IMAGE_TAG=latest
 
-# Classifier — leave unset. A new volume then runs BirdNET V2.4 (with its range
-# filter); a volume that already holds the BirdNET+ V3.0 model keeps V3.0.
-# BIRDNET_CLASSIFIER=birdnet-v24     # or birdnet-v3 for the V3.0 preview
+# Classifier — leave unset. A new volume then runs BirdNET+ V3.0.1 (with
+# Geomodel V4.0); a volume that already holds a classifier keeps it.
+# BIRDNET_CLASSIFIER=birdnet-v3      # or birdnet-v24 for BirdNET-Pi parity
 ```
 
 > **Name the card, do not number it.** Run `arecord -l` on the *host* and read
@@ -72,7 +72,7 @@ Your recordings, database, and cached model live in the `birdnet-data` named vol
 
 ## 4. Watch the first-run model install
 
-On a new volume the container installs the classifier before it starts the web server, and says which one in a single `Classifier:` log line. By default that is **BirdNET V2.4** and its **range filter v2**, about 85 MB: the container asks the binary (`birdnet-behavior --install-model birdnet-v24`, then `birdnet-v24-range-v2`), which downloads each file, checks it against a SHA-256 compiled into the binary, and renames it into place only when it matches. Both come from this project's `models-v2.4` release first, and from Hugging Face and `raw.githubusercontent.com` if that fails (see [Installation](./installation.md#which-classifier-a-new-install-runs)); the label file is written by the binary itself. A file that is already on the volume is re-hashed at every start and fetched again only when it does not match, so a restart downloads nothing, and the download happens **once** per named volume. A filter installed since the last start (from the dashboard, say) is switched on by the next one.
+On a new volume the container installs the classifier before it starts the web server, and says which one in a single `Classifier:` log line. By default that is **BirdNET+ V3.0.1 Global 12K** (~174 MB + ~8 MB labels CSV) and **Geomodel V4.0** (~19 MB + ~852 KB labels), about 202 MB in all: the container asks the binary (`birdnet-behavior --install-model birdnet-v3`, then `birdnet-v3-geomodel`), which downloads each file, checks it against a SHA-256 compiled into the binary, and renames it into place only when it matches. Each comes from this project's `models-v3.0.1` release first, and from Zenodo (record 24362980) and `birdnet-team/geomodel` (v4.0) if that fails (see [Installation](./installation.md#which-classifier-a-new-install-runs)). A file that is already on the volume is re-hashed at every start and fetched again only when it does not match, so a restart downloads nothing, and the download happens **once** per named volume. A filter installed since the last start (from the dashboard, say) is switched on by the next one.
 
 ```bash
 docker compose logs -f birdnet
@@ -82,14 +82,14 @@ Which classifier a start runs, first match:
 
 | Set | Runs |
 |---|---|
-| `BIRDNET_CLASSIFIER=birdnet-v24` or `birdnet-v3` | that one (any other value stops the container and names the two) |
-| `BIRDNET_MODEL` to a model of your own | your model, with the BirdNET+ V3.0 labels and occurrence filter as defaults, unless it names the V2.4 file |
-| nothing, and the V3.0 model file is already on the volume | **V3.0**, with one log line saying the volume is kept on it and how to change that |
-| nothing, on a new volume | **BirdNET V2.4** |
+| `BIRDNET_CLASSIFIER=birdnet-v3` or `birdnet-v24` | that one (any other value stops the container and names the two) |
+| `BIRDNET_MODEL` to a model of your own | your model, with the BirdNET+ V3.0.1 labels and occurrence filter as defaults, unless it names the V2.4 file |
+| nothing, and a classifier model file is already on the volume | that classifier, with one log line saying the volume is kept on it and how to change that |
+| nothing, on a new volume | **BirdNET+ V3.0.1** |
 
-So an upgrade never switches a running station's model: every volume created by a release that defaulted to V3.0 holds the V3.0 file. Setting `BIRDNET_CLASSIFIER=birdnet-v24` on such a volume does move it to V2.4, and its history then contains rows from two networks (see [the classifiers page](../admin/classifiers.md#choosing-and-changing-the-primary-classifier)).
+So an upgrade never switches a running station's model: a volume already running V2.4 keeps V2.4. Setting `BIRDNET_CLASSIFIER=birdnet-v24` or `birdnet-v3` explicitly switches it, and its history then contains rows from two networks (see [the classifiers page](../admin/classifiers.md#choosing-and-changing-the-primary-classifier)).
 
-With `BIRDNET_CLASSIFIER=birdnet-v3` the container instead has the binary install the BirdNET+ V3.0 model (~541 MB, `birdnet-v3`) and its occurrence model (`birdnet-v3-geomodel`) from this project's `models-v3.0-preview3` release, with Zenodo and the upstream geomodel release as the fallbacks. **Every download resumes** if it is interrupted, within the run and at the next start, and a transfer that sends nothing for 60 s is abandoned rather than waited on. A volume from an earlier image holds the V3.0 files under their publishers' names (`BirdNET+_V3.0-preview3_Global_11K_FP32.onnx` and the rest): the binary adopts them in place under its own names without downloading them again, and the old names are removed. The old mirror settings `BIRDNET_MODEL_BASE`, `BIRDNET_ZENODO_BASE` and `BIRDNET_GEOMODEL_BASE` are no longer read (the container says so); `BIRDNET_MODEL_MIRROR` replaces them for every model. The health check has a 15-minute start period to accommodate a slow first run either way. It polls `/api/v2/health?strict=1`, so `docker ps` reports the container **unhealthy** when the station is not identifying birds — the classifier did not download, a model file is damaged, the detector stopped — and for the other faults that endpoint grades (see [Integrations](../reference/integrations.md)); Docker does not restart a container for that by itself.
+With `BIRDNET_CLASSIFIER=birdnet-v24` the container instead has the binary install BirdNET V2.4 (~54 MB, `birdnet-v24`, with embedded labels) and its range filter v2 (~30 MB, `birdnet-v24-range-v2`) from this project's `models-v2.4` release, with Hugging Face and `raw.githubusercontent.com` as fallbacks. **Every download resumes** if it is interrupted, within the run and at the next start, and a transfer that sends nothing for 60 s is abandoned rather than waited on. A volume that already holds V3.0.1 files under their publishers' names (`BirdNET+_V3.0_Global_12K_FP16.onnx` and the rest) has them adopted in place under the binary's own names without downloading them again, and the old names are removed. The old mirror settings `BIRDNET_MODEL_BASE`, `BIRDNET_ZENODO_BASE` and `BIRDNET_GEOMODEL_BASE` are no longer read (the container says so); `BIRDNET_MODEL_MIRROR` replaces them for every model. The health check has a 15-minute start period to accommodate a slow first run either way. It polls `/api/v2/health?strict=1`, so `docker ps` reports the container **unhealthy** when the station is not identifying birds — the classifier did not download, a model file is damaged, the detector stopped — and for the other faults that endpoint grades (see [Integrations](../reference/integrations.md)); Docker does not restart a container for that by itself.
 
 Once you see `Starting birdnet-behavior`, open **<http://localhost:8502>**.
 

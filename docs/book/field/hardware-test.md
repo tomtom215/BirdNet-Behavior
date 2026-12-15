@@ -55,7 +55,7 @@ SSH session outside tmux and warns before it starts. Reattach after a drop with
 `tmux attach -t hwtest`.)
 
 The full suite takes roughly **45–70 minutes**, most of it the install (the
-classifier download over wifi) and the 10-minute performance sampling window. That estimate dates from when the install fetched the 541 MB V3.0 model; the default classifier is now the smaller V2.4, and the figure has not been re-measured.
+classifier download over wifi) and the 10-minute performance sampling window. That estimate dates from when the install fetched the 541 MB V3.0 preview model; the default classifier is now the smaller ~174 MB BirdNET+ V3.0.1 FP16 (+ ~19 MB Geomodel V4.0), and the figure has not been re-measured.
 
 Useful variants:
 
