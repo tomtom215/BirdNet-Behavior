@@ -906,8 +906,8 @@
    "work_package": "WP-15",
    "phase": 3,
    "source": "04-zero-setup-defaults.md:169",
-   "status": "open",
-   "evidence": ""
+   "status": "done",
+   "evidence": "installer/lib/45-preflight.sh (refuse_birdnet_pi_host), installer/lib/62-config-file.sh (symlink refusal backstop in write_config), installer/lib/95-main.sh, and installer/test/birdnet-pi-host.sh (registered in installer/test/run-ci.sh): stops install/update/repair before any download or file mutation when CONFIG_FILE is a symlink or BirdNET-Pi's recorder/analyser units are enabled, leaves BirdNET-Pi's file byte/mode/inode identical, warns on disabled leftover units, and never refuses uninstall."
   },
   {
    "id": "OOB-04",
@@ -3078,8 +3078,8 @@
    "work_package": "unassigned",
    "phase": null,
    "source": "docs/audit-2026-11/status/BATCH-2026-11-25.md",
-   "status": "in_progress",
-   "evidence": "Probed 2026-11-25 (scratch test, one locked and one unlocked clip, one 60 s cycle): with --watch-dir equal to the recordings directory, both clips are deleted once an hour old with the disk not full (so every clip goes after STREAM_RETENTION_SECS, 600 by default), and the locked clip is deleted on a full disk; with separate directories the locked clip survives both. Neither installer sets the directories equal. This batch: the station logs an error at start saying so (startup_notices::clips_drained_by_watch_dir) and backups.md states the exception. Remains: the behaviour itself (refuse the configuration, or stop the stream manager draining the clips tree)."
+   "status": "done",
+   "evidence": "src/helpers/system.rs (stream_protected + same_directory) and crates/birdnet-core/src/audio/capture/disk/{purge,manager}.rs: when --watch-dir equals the recordings directory, the stream manager's locked_provider protects both in-flight segments and the database's locked/reviewed clips (matching both bare filenames and nested By_Date/ subpaths, and returning None on DB error so nothing is deleted that cycle); verified end-to-end across age drain (STREAM_RETENTION_SECS), disk-full purge, and DB-error abort by helpers::system::tests::a_stream_dir_that_holds_clips_protects_the_locked_ones and stream_manager_on_recordings_dir_preserves_locked_and_reviewed_clips_across_drain_and_purge. Startup notice and docs/book/admin/backups.md updated."
   },
   {
    "id": "N25-12",
@@ -3138,8 +3138,8 @@
    "work_package": "unassigned",
    "phase": null,
    "source": "docs/audit-2026-11/status/BATCH-2026-11-26.md",
-   "status": "open",
-   "evidence": "Read by the documentation lane, 2026-11-25: the full backup takes a birdnet.conf only when it sits beside the database, and both installs keep it elsewhere. The manual now says so (backups.md, card-failure.md); backup_recovery.rs:425 on the Data page still says the full backup bundles 'config'. Not probed end to end."
+   "status": "done",
+   "evidence": "crates/birdnet-web/src/routes/admin/system_controls/backup.rs: full_backup stages the active --config file (via state.config_path(), falling back to birdnet.conf beside birds.db) as birdnet.conf (mode 0600 inside a 0700 staging dir) in the archive; restore_archive_into restores birdnet.conf atomically to config_path (rejecting non-regular targets up front, creating temp/backup files with 0600 at open time, keeping <config>.before-restore at mode 0600, cleaning up both temp and .before-restore on rename failure, and preserving owner/group permissions while stripping world bits) when writable, tightens birdnet.conf to mode 0600 when config_path is None, or saves it beside birds.db (mode 0600 before rename, or birdnet.conf.restored when target itself sits at data_dir/birdnet.conf) with sudo birdnet-behavior --apply-config guidance when config_path is root-owned/read-only/symlinked. Verified by stage_config_for_backup_prefers_active_config_path, a_restore_puts_the_configuration_back_where_the_station_reads_it, a_restore_falls_back_to_data_dir_when_config_path_is_not_writable, a_restore_tightens_birdnet_conf_to_0600_when_config_path_is_none, place_restored_config_refuses_directory_target_without_writing_temp_files, place_restored_config_cleans_up_temp_and_backup_on_non_permission_rename_error, and a_restore_handles_config_path_inside_data_dir_and_strips_world_bits; Data page, backups.md, and card-failure.md updated."
   },
   {
    "id": "N26-02",

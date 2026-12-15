@@ -96,12 +96,16 @@ const PRUNE_EVERY: Duration = Duration::from_secs(24 * 60 * 60);
 const MAX_SAMPLES: usize = 10 * 48_000;
 
 /// True when `path` is a `.wav` file whose RIFF header declares more bytes
-/// than are currently on disk — the signature of a live `SegmentWriter` /
-/// `arecord` segment still being streamed into the watch directory.
+/// than are currently on disk, or carries an unpatched streaming placeholder
+/// (`0` or `u32::MAX`, as `ffmpeg -f segment` writes until segment close) —
+/// the signature of a live `SegmentWriter` / `arecord` / `ffmpeg` segment
+/// still being streamed into the watch directory.
 ///
 /// Skipping mid-write files prevents decoding half-written segments and avoids
 /// spamming `"audio file is shorter than its header claims"` warnings every
-/// [`POLL_EVERY`] on live stations.
+/// [`POLL_EVERY`] on live stations. If a source only ever produces unpatched
+/// headers, [`newest_segment_per_source`] still falls back to them when no
+/// finalized segment exists.
 fn is_incomplete_wav(path: &Path, file_len: u64) -> bool {
     let is_wav = path
         .extension()
@@ -125,12 +129,13 @@ fn is_incomplete_wav(path: &Path, file_len: u64) -> bool {
     }
     let declared_size = u32::from_le_bytes([hdr[4], hdr[5], hdr[6], hdr[7]]);
     // `SegmentWriter::open` writes the expected final segment byte count into
-    // the RIFF size field up front and patches it on close; while streaming,
-    // `file_len` is strictly less than `declared_size + 8`. Ignore placeholder
-    // zero/sentinel headers (0 or u32::MAX) that some streaming writers emit.
-    declared_size > 0
-        && declared_size != u32::MAX
-        && u64::from(declared_size).saturating_add(8) > file_len
+    // the RIFF size field up front and patches it on close (`file_len` is
+    // strictly less than `declared_size + 8` while streaming); `ffmpeg` writes
+    // `0` or `u32::MAX` until segment close and back-patches the exact length
+    // on finalize.
+    declared_size == 0
+        || declared_size == u32::MAX
+        || u64::from(declared_size).saturating_add(8) > file_len
 }
 
 /// The newest completed audio file in `dir`, and the source it belongs to.
@@ -1189,12 +1194,10 @@ mod tests {
     }
 
     /// Write a half-written WAV matching what `SegmentWriter::open` leaves on
-    /// disk while streaming: the RIFF header declares a full 15-second payload
-    /// (~1.44 MB), while only a small prefix of audio bytes has been flushed.
-    fn write_mid_write_wav(dir: &Path, name: &str) {
+    /// disk while streaming (`riff_size = declared_data + 36`), or what
+    /// `ffmpeg -f segment` leaves (`riff_size = u32::MAX` or `0`) until close.
+    fn write_mid_write_wav_with_sizes(dir: &Path, name: &str, riff_size: u32, declared_data: u32) {
         let mut buf = Vec::with_capacity(4096);
-        let declared_data: u32 = 1_440_000;
-        let riff_size: u32 = declared_data + 36;
         buf.extend_from_slice(b"RIFF");
         buf.extend_from_slice(&riff_size.to_le_bytes());
         buf.extend_from_slice(b"WAVE");
@@ -1210,6 +1213,38 @@ mod tests {
         buf.extend_from_slice(&declared_data.to_le_bytes());
         buf.resize(4096, 0);
         std::fs::write(dir.join(name), buf).expect("write mid-write wav");
+    }
+
+    fn write_mid_write_wav(dir: &Path, name: &str) {
+        let declared_data: u32 = 1_440_000;
+        write_mid_write_wav_with_sizes(dir, name, declared_data + 36, declared_data);
+    }
+
+    #[test]
+    fn newest_segment_skips_ffmpeg_placeholder_wav_when_a_completed_segment_exists() {
+        for placeholder in [u32::MAX, 0] {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let completed = "2026-12-11-birdnet-RTSP_1-01:24:00.wav";
+            let streaming = "2026-12-11-birdnet-RTSP_1-01:24:15.wav";
+            write_segment(dir.path(), completed, 0.25);
+            write_mid_write_wav_with_sizes(dir.path(), streaming, placeholder, placeholder);
+            let later = std::time::SystemTime::now() + Duration::from_secs(60);
+            std::fs::File::options()
+                .write(true)
+                .open(dir.path().join(streaming))
+                .expect("open mid-write wav")
+                .set_modified(later)
+                .expect("set mtime");
+
+            let picked = newest_segment_per_source(dir.path());
+            assert_eq!(picked.len(), 1);
+            assert_eq!(picked[0].0, "RTSP_1");
+            assert_eq!(
+                picked[0].1.file_name().and_then(|n| n.to_str()),
+                Some(completed),
+                "placeholder={placeholder:#x}: must prefer finalized segment over streaming ffmpeg WAV"
+            );
+        }
     }
 
     #[test]

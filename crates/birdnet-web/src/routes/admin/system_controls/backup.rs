@@ -148,11 +148,61 @@ fn restore_spool(db_path: &std::path::Path) -> std::io::Result<tempfile::NamedTe
 /// `backup_database` additionally refuses to snapshot a source that fails
 /// `quick_check`, which is the right answer here too — handing someone an archive
 /// of a corrupt database is worse than telling them it is corrupt.
+/// Create `path` (and missing parents) with mode `0700` on Unix so staged
+/// copies of `birdnet.conf` or database snapshots are not readable by other
+/// local users while a backup or restore is in progress.
+fn create_private_dir(path: &std::path::Path) -> std::io::Result<()> {
+    let mut builder = std::fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt as _;
+        builder.mode(0o700);
+    }
+    builder.create(path)
+}
+
+/// Copy `src` to `dst`, creating `dst` with mode `0600` at open time on Unix
+/// so credentials in `birdnet.conf` are never briefly world-readable under a
+/// default umask.
+fn copy_private(src: &std::path::Path, dst: &std::path::Path) -> std::io::Result<u64> {
+    let mut reader = std::fs::File::open(src)?;
+    if let Err(e) = std::fs::remove_file(dst)
+        && e.kind() != std::io::ErrorKind::NotFound
+    {
+        return Err(e);
+    }
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        opts.mode(0o600);
+    }
+    let mut writer = opts.open(dst)?;
+    let copied = std::io::copy(&mut reader, &mut writer);
+    match copied {
+        Ok(n) => {
+            if let Err(e) = writer.sync_all() {
+                drop(writer);
+                let _ = std::fs::remove_file(dst);
+                return Err(e);
+            }
+            Ok(n)
+        }
+        Err(e) => {
+            drop(writer);
+            let _ = std::fs::remove_file(dst);
+            Err(e)
+        }
+    }
+}
+
 fn stage_backup_snapshot(
     db_path: &std::path::Path,
     staging: &std::path::Path,
 ) -> Result<std::path::PathBuf, String> {
-    std::fs::create_dir_all(staging).map_err(|e| format!("could not create staging dir: {e}"))?;
+    create_private_dir(staging).map_err(|e| format!("could not create staging dir: {e}"))?;
     let produced = birdnet_db::resilience::backup_database(db_path, staging)
         .map_err(|e| format!("could not snapshot the database: {e}"))?;
     // `backup_database` names its output `<db_name>.backup.<unix_secs>`. The
@@ -171,6 +221,33 @@ fn stage_backup_snapshot(
         })?;
     }
     Ok(target)
+}
+
+/// The configuration file's name inside a full backup archive.
+const CONFIG_MEMBER: &str = "birdnet.conf";
+
+/// The CLI's default `--config` path (`src/cli.rs`), omitted from
+/// `--apply-config` advice when it already matches.
+const DEFAULT_CONFIG_PATH: &str = "/etc/birdnet/birdnet.conf";
+
+/// Resolve the active configuration file (`--config`, falling back to a
+/// `birdnet.conf` beside the database) and stage a copy named `birdnet.conf`
+/// for inclusion in the full backup archive (N26-01).
+fn stage_config_for_backup(
+    config_arg: Option<std::path::PathBuf>,
+    base_dir: &std::path::Path,
+    staging: &std::path::Path,
+) -> Result<Option<std::path::PathBuf>, String> {
+    let conf_path = config_arg
+        .filter(|p| p.is_file())
+        .or_else(|| Some(base_dir.join(CONFIG_MEMBER)).filter(|p| p.is_file()));
+    let Some(conf) = conf_path else {
+        return Ok(None);
+    };
+    create_private_dir(staging).map_err(|e| format!("could not create staging dir: {e}"))?;
+    let staged = staging.join(CONFIG_MEMBER);
+    copy_private(&conf, &staged).map_err(|e| format!("could not copy configuration file: {e}"))?;
+    Ok(Some(staged))
 }
 
 pub(super) async fn full_backup(
@@ -203,12 +280,16 @@ pub(super) async fn full_backup(
         .parent()
         .unwrap_or_else(|| std::path::Path::new("."))
         .to_path_buf();
+    // Resolved inside the blocking task below so no filesystem stat runs on
+    // the async runtime.
+    let config_arg = state.config_path().map(std::path::Path::to_path_buf);
 
     let result = tokio::task::spawn_blocking(move || {
         // Held while the archive is built. Once it is built the file is open
         // and unlinked, so streaming it costs no further disk.
         let _guard = guard;
         let staging = scratch_dir(&db_path);
+        create_private_dir(&staging).map_err(|e| format!("could not create staging dir: {e}"))?;
         let cleanup = StagingDir(staging.clone());
         let tmp = staging.join("birdnet-backup.tar.gz");
 
@@ -224,11 +305,10 @@ pub(super) async fn full_backup(
             args.push(name.to_string_lossy().to_string());
         }
 
-        let conf_path = base_dir.join("birdnet.conf");
-        if conf_path.exists() {
+        if stage_config_for_backup(config_arg, &base_dir, &staging)?.is_some() {
             args.push("-C".to_string());
-            args.push(base_dir.to_string_lossy().to_string());
-            args.push("birdnet.conf".to_string());
+            args.push(staging.to_string_lossy().to_string());
+            args.push(CONFIG_MEMBER.to_string());
         }
 
         if rec_dir.exists()
@@ -502,6 +582,7 @@ pub(super) async fn restore_backup(
     }
 
     let db_path = state.db_path().to_path_buf();
+    let config_path = state.config_path().map(std::path::Path::to_path_buf);
     let halt = state.ingest_halt_flag();
 
     let result = tokio::task::spawn_blocking(move || {
@@ -520,7 +601,13 @@ pub(super) async fn restore_backup(
                     data_dir.display()
                 )
             })?;
-        restore_archive_into(&tmp_path, &db_path, available, &halt)
+        restore_archive_into(
+            &tmp_path,
+            &db_path,
+            config_path.as_deref(),
+            available,
+            &halt,
+        )
     })
     .await;
 
@@ -534,7 +621,7 @@ pub(super) async fn restore_backup(
                 == super::service::RestartOutcome::Signalled;
             Html(format!(
                 r#"<p class="ctl-ok">{}</p>"#,
-                report.message(restarted)
+                crate::routes::pages::escape_html(&report.message(restarted))
             ))
         }
         Ok(Err(e)) => restore_stopped(&e),
@@ -576,6 +663,28 @@ fn restore_stopped(detail: &str) -> Html<String> {
     ))
 }
 
+/// Outcome of restoring `birdnet.conf` from a full backup (N26-01).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ConfigRestoreOutcome {
+    /// Placed directly at `target`, keeping any previous file at `kept_at`.
+    Placed {
+        /// Active configuration path that was updated.
+        target: std::path::PathBuf,
+        /// Previous configuration backup path, when a file existed there.
+        kept_at: Option<std::path::PathBuf>,
+    },
+    /// `target` was not writable by this service (for example, a root-owned
+    /// `/etc/birdnet/birdnet.conf` under systemd); unpacked beside the
+    /// database with owner-only permissions so the operator can apply it with
+    /// `--apply-config`.
+    SavedForManualApply {
+        /// Path beside the database where the restored config was saved.
+        saved_at: std::path::PathBuf,
+        /// Active configuration path that could not be overwritten directly.
+        target: std::path::PathBuf,
+    },
+}
+
 /// What a finished restore placed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RestoreReport {
@@ -583,12 +692,47 @@ pub struct RestoreReport {
     pub bytes: u64,
     /// Top-level members placed.
     pub members: Vec<String>,
+    /// What happened to the archive's `birdnet.conf`, when present and a
+    /// station `config_path` was configured.
+    pub config_restore: Option<ConfigRestoreOutcome>,
 }
 
 impl RestoreReport {
     /// The line the operator reads.
     fn message(&self, restarted: bool) -> String {
-        let placed = self.members.join(", ");
+        use std::fmt::Write as _;
+        let mut placed = self.members.join(", ");
+        match &self.config_restore {
+            Some(ConfigRestoreOutcome::Placed { target, kept_at }) => {
+                let _ = write!(placed, "; configuration restored to {}", target.display());
+                if let Some(kept) = kept_at {
+                    let _ = write!(placed, " (previous copy kept at {})", kept.display());
+                }
+            }
+            Some(ConfigRestoreOutcome::SavedForManualApply { saved_at, target }) => {
+                if target == std::path::Path::new(DEFAULT_CONFIG_PATH) {
+                    let _ = write!(
+                        placed,
+                        "; {} is not writable by this service, so the archive's configuration was \
+                         saved to {} — apply it with: sudo birdnet-behavior --apply-config {}",
+                        target.display(),
+                        saved_at.display(),
+                        saved_at.display()
+                    );
+                } else {
+                    let _ = write!(
+                        placed,
+                        "; {} is not writable by this service, so the archive's configuration was \
+                         saved to {} — apply it with: sudo birdnet-behavior --config {} --apply-config {}",
+                        target.display(),
+                        saved_at.display(),
+                        target.display(),
+                        saved_at.display()
+                    );
+                }
+            }
+            None => {}
+        }
         if restarted {
             format!(
                 "Backup restored ({placed}); the station is restarting to load it. \
@@ -599,6 +743,201 @@ impl RestoreReport {
                 "Backup restored ({placed}). Restart the server to load the restored data; \
                  detections are paused until then."
             )
+        }
+    }
+}
+
+fn is_permission_or_readonly(err: &std::io::Error) -> bool {
+    matches!(
+        err.kind(),
+        std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::ReadOnlyFilesystem
+    )
+}
+
+#[cfg(unix)]
+fn set_owner_only_mode(path: &std::path::Path) {
+    use std::os::unix::fs::PermissionsExt as _;
+    if let Err(e) = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)) {
+        tracing::warn!(
+            path = %path.display(),
+            error = %e,
+            "could not tighten configuration permissions to 0600"
+        );
+    }
+}
+
+#[cfg(not(unix))]
+fn set_owner_only_mode(_path: &std::path::Path) {}
+
+/// Strip world permission bits (`o+rwx`) on Unix when carrying a target
+/// config's permissions across a restore so `birdnet.conf` credentials never
+/// become world-readable (preserving owner/group modes such as `0640`).
+#[cfg(unix)]
+fn private_preserved_perms(perms: &std::fs::Permissions) -> std::fs::Permissions {
+    use std::os::unix::fs::PermissionsExt as _;
+    std::fs::Permissions::from_mode(perms.mode() & 0o770)
+}
+
+#[cfg(not(unix))]
+fn private_preserved_perms(perms: &std::fs::Permissions) -> std::fs::Permissions {
+    perms.clone()
+}
+
+fn non_empty_parent(path: &std::path::Path) -> &std::path::Path {
+    path.parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| std::path::Path::new("."))
+}
+
+fn save_config_beside_db(
+    staged_conf: &std::path::Path,
+    data_dir: &std::path::Path,
+    target: &std::path::Path,
+) -> Result<ConfigRestoreOutcome, String> {
+    let default_path = data_dir.join(CONFIG_MEMBER);
+    // If `target` itself sits at `data_dir/birdnet.conf` (for example, a
+    // symlinked or root-owned config inside the data directory), save beside
+    // it as `birdnet.conf.restored` instead of overwriting `target`.
+    let collides_with_target = default_path == target
+        || non_empty_parent(&default_path)
+            .canonicalize()
+            .ok()
+            .zip(non_empty_parent(target).canonicalize().ok())
+            .is_some_and(|(a, b)| a == b && default_path.file_name() == target.file_name());
+    let saved_at = if collides_with_target {
+        data_dir.join("birdnet.conf.restored")
+    } else {
+        default_path
+    };
+    // Restrict mode *before* moving into `data_dir` so the file never appears
+    // outside the `0700` staging directory with tar's looser permissions.
+    set_owner_only_mode(staged_conf);
+    std::fs::rename(staged_conf, &saved_at).map_err(|e| {
+        format!(
+            "could not save restored configuration to {}: {e}",
+            saved_at.display()
+        )
+    })?;
+    Ok(ConfigRestoreOutcome::SavedForManualApply {
+        saved_at,
+        target: target.to_path_buf(),
+    })
+}
+
+/// Place a restored `birdnet.conf` at `target` atomically when writable,
+/// keeping any previous copy as `<target>.before-restore` (mode `0600` on
+/// Unix) and preserving `target`'s owner/group permissions (stripping any
+/// world-readable bits). When `target` is a symlink or cannot be replaced by
+/// the service account (such as root-owned `/etc/birdnet/birdnet.conf` on
+/// bare-metal systemd), falls back to saving beside the database with `0600`
+/// permissions rather than aborting the restore.
+fn place_restored_config(
+    staged_conf: &std::path::Path,
+    target: &std::path::Path,
+    data_dir: &std::path::Path,
+) -> Result<ConfigRestoreOutcome, String> {
+    place_restored_config_with(staged_conf, target, data_dir, |from, to| {
+        std::fs::rename(from, to)
+    })
+}
+
+fn place_restored_config_with<F>(
+    staged_conf: &std::path::Path,
+    target: &std::path::Path,
+    data_dir: &std::path::Path,
+    rename_fn: F,
+) -> Result<ConfigRestoreOutcome, String>
+where
+    F: FnOnce(&std::path::Path, &std::path::Path) -> std::io::Result<()>,
+{
+    let existing_perms = match std::fs::symlink_metadata(target) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            return save_config_beside_db(staged_conf, data_dir, target);
+        }
+        Ok(meta) if !meta.file_type().is_file() => {
+            return Err(format!("{} is not a regular file", target.display()));
+        }
+        Ok(meta) => Some(private_preserved_perms(&meta.permissions())),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) if is_permission_or_readonly(&e) => {
+            return save_config_beside_db(staged_conf, data_dir, target);
+        }
+        Err(e) => {
+            return Err(format!("could not inspect {}: {e}", target.display()));
+        }
+    };
+
+    let parent = non_empty_parent(target);
+    let file_name = target.file_name().map_or_else(
+        || CONFIG_MEMBER.to_string(),
+        |n| n.to_string_lossy().into_owned(),
+    );
+    let tmp_path = parent.join(format!(".{file_name}.restore.{}", std::process::id()));
+
+    if let Err(e) = copy_private(staged_conf, &tmp_path) {
+        if is_permission_or_readonly(&e) {
+            return save_config_beside_db(staged_conf, data_dir, target);
+        }
+        return Err(format!(
+            "could not stage configuration beside {}: {e}",
+            target.display()
+        ));
+    }
+
+    let kept_path = if existing_perms.is_some() {
+        let mut name = target.as_os_str().to_os_string();
+        name.push(".before-restore");
+        let backup = std::path::PathBuf::from(name);
+        match copy_private(target, &backup) {
+            Ok(_) => Some(backup),
+            Err(e) if is_permission_or_readonly(&e) => {
+                let _ = std::fs::remove_file(&tmp_path);
+                return save_config_beside_db(staged_conf, data_dir, target);
+            }
+            Err(e) => {
+                let _ = std::fs::remove_file(&tmp_path);
+                return Err(format!(
+                    "could not keep previous configuration at {}: {e}",
+                    backup.display()
+                ));
+            }
+        }
+    } else {
+        None
+    };
+
+    if let Some(ref perms) = existing_perms
+        && let Err(e) = std::fs::set_permissions(&tmp_path, perms.clone())
+    {
+        tracing::warn!(
+            path = %tmp_path.display(),
+            error = %e,
+            "could not restore previous permissions on staged configuration"
+        );
+    }
+
+    match rename_fn(&tmp_path, target) {
+        Ok(()) => {
+            std::fs::remove_file(staged_conf)
+                .map_err(|e| format!("could not clear staged configuration: {e}"))?;
+            Ok(ConfigRestoreOutcome::Placed {
+                target: target.to_path_buf(),
+                kept_at: kept_path,
+            })
+        }
+        Err(e) if is_permission_or_readonly(&e) => {
+            let _ = std::fs::remove_file(&tmp_path);
+            if let Some(ref backup) = kept_path {
+                let _ = std::fs::remove_file(backup);
+            }
+            save_config_beside_db(staged_conf, data_dir, target)
+        }
+        Err(e) => {
+            let _ = std::fs::remove_file(&tmp_path);
+            if let Some(ref backup) = kept_path {
+                let _ = std::fs::remove_file(backup);
+            }
+            Err(format!("could not place {}: {e}", target.display()))
         }
     }
 }
@@ -677,7 +1016,10 @@ impl Drop for RestoreStaging {
     }
 }
 
-/// Restore `archive` into the data directory that holds `db_path` (UP-2).
+/// Restore `archive` into the data directory that holds `db_path` (UP-2),
+/// placing `birdnet.conf` at `config_path` when present and writable (N26-01),
+/// or saving it beside the database with `0600` permissions for manual
+/// `--apply-config` when `config_path` is root-owned or read-only.
 ///
 /// In order, and each step before anything the station runs on is touched:
 ///
@@ -686,19 +1028,18 @@ impl Drop for RestoreStaging {
 ///    as this station's is, or it is the wrong backup for this station.
 /// 2. `available` bytes must hold the unpacked size with headroom
 ///    ([`space_verdict`]).
-/// 3. Detection writes are halted through `halt`, the same one-way latch
+/// 3. The archive is unpacked into a staging directory beside the database,
+///    and the staged database must pass a full integrity check *there*.
+/// 4. Detection writes are halted through `halt`, the same one-way latch
 ///    `PS-5` uses when the database is found corrupt; the restart that follows
 ///    a restore clears it. Nothing recorded during the swap can land in a file
 ///    that is about to be replaced.
-/// 4. The archive is unpacked into a staging directory beside the database,
-///    and the staged database must pass a full integrity check *there*.
-/// 5. Only then are the members moved into place: files by `rename`, which
-///    replaces the directory entry and leaves the process's open handles on
-///    the old inode (the old database is never truncated under a reader, which
-///    is what `tar xzf -C <data dir>` did); directories by merging file by
-///    file, so clips the archive lacks are kept, as before. The database's
-///    stale `-wal`/`-shm` are removed and the result checked once more
-///    ([`finalize_restore`]).
+/// 5. Only then are the members moved into place: `birdnet.conf` at
+///    `config_path` (or beside the database if unwritable), other files by
+///    `rename` (leaving the process's open handles on the old inode), and
+///    directories by merging file by file so clips the archive lacks are kept.
+///    The database's stale `-wal`/`-shm` are removed and the result checked
+///    once more ([`finalize_restore`]).
 ///
 /// # Errors
 ///
@@ -707,6 +1048,7 @@ impl Drop for RestoreStaging {
 pub fn restore_archive_into(
     archive: &std::path::Path,
     db_path: &std::path::Path,
+    config_path: Option<&std::path::Path>,
     available: u64,
     halt: &std::sync::atomic::AtomicBool,
 ) -> Result<RestoreReport, String> {
@@ -769,7 +1111,7 @@ pub fn restore_archive_into(
             .unwrap_or_default()
             .as_secs()
     ));
-    std::fs::create_dir_all(&staging)
+    create_private_dir(&staging)
         .map_err(|e| format!("could not create {}: {e}", staging.display()))?;
     let _cleanup = RestoreStaging(staging.clone());
     let extract = run_with_timeout(
@@ -804,6 +1146,31 @@ pub fn restore_archive_into(
         }
     }
 
+    // Preflight `config_path` before halting live detection writes: a
+    // non-regular target (such as a directory) must refuse cleanly without
+    // latching `halt` or mutating any live file.
+    let staged_conf = staging.join(CONFIG_MEMBER);
+    let has_staged_conf = staged_conf.is_file() && !staged_conf.is_symlink();
+    if has_staged_conf && let Some(target) = config_path {
+        match std::fs::symlink_metadata(target) {
+            Ok(meta) if !meta.file_type().is_symlink() && !meta.file_type().is_file() => {
+                return Err(format!(
+                    "{} is not a regular file; nothing was replaced",
+                    target.display()
+                ));
+            }
+            Err(e)
+                if e.kind() != std::io::ErrorKind::NotFound && !is_permission_or_readonly(&e) =>
+            {
+                return Err(format!(
+                    "could not inspect {}: {e}; nothing was replaced",
+                    target.display()
+                ));
+            }
+            _ => {}
+        }
+    }
+
     // 4. Staged copy verified — halt live detection writes immediately before
     //    replacing live files; the restart that follows resumes them.
     halt.store(true, std::sync::atomic::Ordering::SeqCst);
@@ -811,6 +1178,11 @@ pub fn restore_archive_into(
 
     // 5. Into place.
     let mut placed = Vec::new();
+    let mut config_restore = None;
+    if has_staged_conf && let Some(target) = config_path {
+        config_restore = Some(place_restored_config(&staged_conf, target, &data_dir)?);
+        placed.push(CONFIG_MEMBER.to_string());
+    }
     let entries = std::fs::read_dir(&staging)
         .map_err(|e| format!("could not read {}: {e}", staging.display()))?;
     for entry in entries {
@@ -825,6 +1197,12 @@ pub fn restore_archive_into(
         if is_dir {
             merge_dir(&from, &to)?;
         } else {
+            // When `config_path` is `None`, an archive's `birdnet.conf` falls
+            // through into `data_dir`. Tighten its mode before rename so
+            // credentials are never briefly world-readable in `data_dir`.
+            if name == CONFIG_MEMBER {
+                set_owner_only_mode(&from);
+            }
             std::fs::rename(&from, &to)
                 .map_err(|e| format!("could not place {}: {e}", to.display()))?;
         }
@@ -836,6 +1214,7 @@ pub fn restore_archive_into(
     Ok(RestoreReport {
         bytes,
         members: placed,
+        config_restore,
     })
 }
 
@@ -866,9 +1245,9 @@ fn merge_dir(from: &std::path::Path, to: &std::path::Path) -> Result<(), String>
 #[cfg(test)]
 mod tests {
     use super::{
-        RESTORE_IN_PROGRESS, RestoreGuard, check_archive_members, finalize_restore,
-        parse_verbose_listing, restore_archive_into, scratch_dir, space_verdict,
-        stage_backup_snapshot,
+        ConfigRestoreOutcome, RESTORE_IN_PROGRESS, RestoreGuard, check_archive_members,
+        finalize_restore, parse_verbose_listing, restore_archive_into, scratch_dir, space_verdict,
+        stage_backup_snapshot, stage_config_for_backup,
     };
     use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -1157,7 +1536,7 @@ mod tests {
         let archive = archive_with(dir.path(), &["x", "y", "z"], "new-clip.wav");
         let halt = AtomicBool::new(false);
         let report =
-            restore_archive_into(&archive, &live, u64::MAX, &halt).expect("restore succeeds");
+            restore_archive_into(&archive, &live, None, u64::MAX, &halt).expect("restore succeeds");
 
         assert_eq!(
             row_count(&live),
@@ -1229,7 +1608,7 @@ mod tests {
         assert!(out.status.success());
 
         let halt = AtomicBool::new(false);
-        let err = restore_archive_into(&archive, &live, u64::MAX, &halt).unwrap_err();
+        let err = restore_archive_into(&archive, &live, None, u64::MAX, &halt).unwrap_err();
         assert!(err.contains("nothing was replaced"), "{err}");
         assert!(
             !halt.load(Ordering::SeqCst),
@@ -1269,7 +1648,7 @@ mod tests {
         let live = wal_dirty_db(&data, 2);
         let archive = archive_with(dir.path(), &["x"], "clip.wav");
         let halt = AtomicBool::new(false);
-        let err = restore_archive_into(&archive, &live, 1024, &halt).unwrap_err();
+        let err = restore_archive_into(&archive, &live, None, 1024, &halt).unwrap_err();
         assert!(err.contains("free space"), "{err}");
         assert!(
             !halt.load(Ordering::SeqCst),
@@ -1293,7 +1672,7 @@ mod tests {
         std::fs::rename(data.join("birds.db-wal"), data.join("station-b.db-wal")).unwrap();
         let archive = archive_with(dir.path(), &["x"], "clip.wav");
         let halt = AtomicBool::new(false);
-        let err = restore_archive_into(&archive, &other, u64::MAX, &halt).unwrap_err();
+        let err = restore_archive_into(&archive, &other, None, u64::MAX, &halt).unwrap_err();
         assert!(err.contains("different station"), "{err}");
     }
 
@@ -1312,5 +1691,462 @@ mod tests {
             ]
         );
         assert!(parse_verbose_listing("garbage").is_err());
+    }
+
+    fn archive_with_config(dir: &std::path::Path, conf_body: &str) -> std::path::PathBuf {
+        let archive = archive_with(dir, &["x"], "new-clip.wav");
+        let src = dir.join("src");
+        std::fs::write(src.join("birdnet.conf"), conf_body).unwrap();
+        std::fs::remove_file(&archive).unwrap();
+        let out = std::process::Command::new("tar")
+            .args(["czf"])
+            .arg(&archive)
+            .arg("-C")
+            .arg(&src)
+            .args(["birds.db", "recordings", "birdnet.conf"])
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+        archive
+    }
+
+    /// N26-01: full backup stages the active `--config` file outside the data
+    /// directory as `birdnet.conf`, falling back to one beside the database.
+    #[test]
+    fn stage_config_for_backup_prefers_active_config_path() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("data");
+        let etc = dir.path().join("etc");
+        let staging = dir.path().join("staging");
+        std::fs::create_dir_all(&data).unwrap();
+        std::fs::create_dir_all(&etc).unwrap();
+
+        let active = etc.join("custom.conf");
+        std::fs::write(&active, "LATITUDE=51.5\n").unwrap();
+        std::fs::set_permissions(&active, std::fs::Permissions::from_mode(0o644)).unwrap();
+        std::fs::write(data.join("birdnet.conf"), "LATITUDE=0\n").unwrap();
+
+        let staged = stage_config_for_backup(Some(active), &data, &staging)
+            .expect("stage active")
+            .expect("active config staged");
+        assert_eq!(
+            staged.file_name().and_then(|n| n.to_str()),
+            Some("birdnet.conf")
+        );
+        assert_eq!(std::fs::read_to_string(&staged).unwrap(), "LATITUDE=51.5\n");
+        assert_eq!(
+            std::fs::metadata(&staged).unwrap().permissions().mode() & 0o777,
+            0o600,
+            "staged config must be owner-only even when the source was 0644"
+        );
+        assert_eq!(
+            std::fs::metadata(&staging).unwrap().permissions().mode() & 0o777,
+            0o700,
+            "staging directory must be owner-only"
+        );
+
+        // Fallback when `--config` is absent or missing.
+        let staging2 = dir.path().join("staging2");
+        let fallback = stage_config_for_backup(Some(etc.join("missing.conf")), &data, &staging2)
+            .expect("stage fallback")
+            .expect("fallback staged");
+        assert_eq!(std::fs::read_to_string(&fallback).unwrap(), "LATITUDE=0\n");
+        assert_eq!(
+            std::fs::metadata(&fallback).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+
+        // None when neither exists.
+        let empty = dir.path().join("empty");
+        std::fs::create_dir_all(&empty).unwrap();
+        assert!(
+            stage_config_for_backup(None, &empty, &staging2)
+                .expect("stage none")
+                .is_none()
+        );
+    }
+
+    /// N26-01: restoring onto a writable `config_path` puts `birdnet.conf`
+    /// where the station reads it, preserves its permissions, keeps
+    /// `<config>.before-restore`, and drops no duplicate beside the database.
+    #[test]
+    fn a_restore_puts_the_configuration_back_where_the_station_reads_it() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("data");
+        let etc = dir.path().join("etc");
+        std::fs::create_dir_all(&data).unwrap();
+        std::fs::create_dir_all(&etc).unwrap();
+        let live = wal_dirty_db(&data, 2);
+        let conf = etc.join("birdnet.conf");
+        std::fs::write(&conf, "LATITUDE=0\n").unwrap();
+        std::fs::set_permissions(&conf, std::fs::Permissions::from_mode(0o640)).unwrap();
+
+        let archive = archive_with_config(dir.path(), "LATITUDE=51.5\nCADDY_PWD=restored\n");
+        let halt = AtomicBool::new(false);
+        let report = restore_archive_into(&archive, &live, Some(&conf), u64::MAX, &halt)
+            .expect("restore succeeds");
+
+        assert_eq!(
+            std::fs::read_to_string(&conf).unwrap(),
+            "LATITUDE=51.5\nCADDY_PWD=restored\n"
+        );
+        assert_eq!(
+            std::fs::metadata(&conf).unwrap().permissions().mode() & 0o777,
+            0o640
+        );
+        let kept = etc.join("birdnet.conf.before-restore");
+        assert_eq!(std::fs::read_to_string(&kept).unwrap(), "LATITUDE=0\n");
+        assert_eq!(
+            std::fs::metadata(&kept).unwrap().permissions().mode() & 0o777,
+            0o600,
+            "previous-config backup must be owner-only (0600)"
+        );
+        assert_eq!(
+            report.config_restore,
+            Some(ConfigRestoreOutcome::Placed {
+                target: conf,
+                kept_at: Some(kept),
+            })
+        );
+        assert!(
+            !data.join("birdnet.conf").exists(),
+            "must not leave a second copy beside birds.db"
+        );
+        assert_eq!(row_count(&live), 1);
+    }
+
+    /// N26-01 (bare-metal systemd safety): when `config_path` is not writable
+    /// by the service user (e.g. root-owned `/etc/birdnet/birdnet.conf`), the
+    /// restore still succeeds for the database and recordings and saves
+    /// `birdnet.conf` beside the database (`0600`) with `--apply-config` advice.
+    #[test]
+    fn a_restore_falls_back_to_data_dir_when_config_path_is_not_writable() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("data");
+        let etc = dir.path().join("etc");
+        std::fs::create_dir_all(&data).unwrap();
+        std::fs::create_dir_all(&etc).unwrap();
+        let live = wal_dirty_db(&data, 2);
+
+        let real_conf = etc.join("real.conf");
+        std::fs::write(&real_conf, "LATITUDE=0\n").unwrap();
+        let conf_link = etc.join("birdnet.conf");
+        std::os::unix::fs::symlink(&real_conf, &conf_link).unwrap();
+
+        let archive = archive_with_config(dir.path(), "LATITUDE=51.5\n");
+        let halt = AtomicBool::new(false);
+        let report = restore_archive_into(&archive, &live, Some(&conf_link), u64::MAX, &halt)
+            .expect("restore succeeds via fallback");
+
+        assert_eq!(
+            std::fs::read_to_string(&real_conf).unwrap(),
+            "LATITUDE=0\n",
+            "must never write through a symlinked config"
+        );
+        let saved = data.join("birdnet.conf");
+        assert_eq!(std::fs::read_to_string(&saved).unwrap(), "LATITUDE=51.5\n");
+        assert_eq!(
+            std::fs::metadata(&saved).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        assert_eq!(
+            report.config_restore,
+            Some(ConfigRestoreOutcome::SavedForManualApply {
+                saved_at: saved.clone(),
+                target: conf_link.clone(),
+            })
+        );
+        let msg = report.message(false);
+        assert!(
+            msg.contains(&format!(
+                "--config {} --apply-config {}",
+                conf_link.display(),
+                saved.display()
+            )),
+            "custom config_path advice must include --config <target> before --apply-config: {msg}"
+        );
+        let default_report = super::RestoreReport {
+            bytes: 1,
+            members: vec!["birdnet.conf".to_string()],
+            config_restore: Some(ConfigRestoreOutcome::SavedForManualApply {
+                saved_at: saved.clone(),
+                target: std::path::PathBuf::from(super::DEFAULT_CONFIG_PATH),
+            }),
+        };
+        let default_msg = default_report.message(false);
+        assert!(
+            default_msg.contains(&format!(
+                "sudo birdnet-behavior --apply-config {}",
+                saved.display()
+            )) && !default_msg.contains("--config "),
+            "default /etc/birdnet/birdnet.conf advice should stay concise: {default_msg}"
+        );
+        assert_eq!(row_count(&live), 1);
+
+        // Also verify a read-only config directory when running non-root.
+        let ro_etc = dir.path().join("ro_etc");
+        std::fs::create_dir_all(&ro_etc).unwrap();
+        let ro_conf = ro_etc.join("birdnet.conf");
+        std::fs::write(&ro_conf, "LATITUDE=1\n").unwrap();
+        std::fs::set_permissions(&ro_etc, std::fs::Permissions::from_mode(0o555)).unwrap();
+        let data2 = dir.path().join("data2");
+        std::fs::create_dir_all(&data2).unwrap();
+        let live2 = wal_dirty_db(&data2, 2);
+        let halt2 = AtomicBool::new(false);
+        let res = restore_archive_into(&archive, &live2, Some(&ro_conf), u64::MAX, &halt2);
+        // Restore write bit so tempdir cleanup succeeds.
+        std::fs::set_permissions(&ro_etc, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let report2 = res.expect("restore succeeds on read-only config dir");
+        assert_eq!(row_count(&live2), 1);
+        if let Some(ConfigRestoreOutcome::SavedForManualApply { saved_at, .. }) =
+            report2.config_restore
+        {
+            assert_eq!(
+                std::fs::read_to_string(&saved_at).unwrap(),
+                "LATITUDE=51.5\n"
+            );
+            assert_eq!(std::fs::read_to_string(&ro_conf).unwrap(), "LATITUDE=1\n");
+        }
+    }
+
+    /// When `config_path` is `None`, an archive's `birdnet.conf` falls through
+    /// into `data_dir` and must arrive with owner-only `0600` permissions even
+    /// if the tar archive stored it as `0644`.
+    #[test]
+    fn a_restore_tightens_birdnet_conf_to_0600_when_config_path_is_none() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("data");
+        std::fs::create_dir_all(&data).unwrap();
+        let live = wal_dirty_db(&data, 2);
+
+        let src = dir.path().join("src");
+        let archive = archive_with(dir.path(), &["x"], "new-clip.wav");
+        let conf_in_src = src.join("birdnet.conf");
+        std::fs::write(&conf_in_src, "CADDY_PWD=secret\n").unwrap();
+        std::fs::set_permissions(&conf_in_src, std::fs::Permissions::from_mode(0o644)).unwrap();
+        std::fs::remove_file(&archive).unwrap();
+        let out = std::process::Command::new("tar")
+            .args(["czf"])
+            .arg(&archive)
+            .arg("-C")
+            .arg(&src)
+            .args(["birds.db", "recordings", "birdnet.conf"])
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+
+        let halt = AtomicBool::new(false);
+        let report =
+            restore_archive_into(&archive, &live, None, u64::MAX, &halt).expect("restore succeeds");
+        assert!(report.config_restore.is_none());
+        let restored_conf = data.join("birdnet.conf");
+        assert_eq!(
+            std::fs::read_to_string(&restored_conf).unwrap(),
+            "CADDY_PWD=secret\n"
+        );
+        assert_eq!(
+            std::fs::metadata(&restored_conf)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600,
+            "birdnet.conf restored into data_dir with config_path=None must be mode 0600"
+        );
+    }
+
+    /// Non-regular targets (such as a directory) are refused before creating
+    /// any temporary file or `.before-restore` copy beside them.
+    #[test]
+    fn place_restored_config_refuses_directory_target_without_writing_temp_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("data");
+        let etc = dir.path().join("etc");
+        let target_as_dir = etc.join("birdnet.conf");
+        std::fs::create_dir_all(&data).unwrap();
+        std::fs::create_dir_all(&target_as_dir).unwrap();
+        let staged = dir.path().join("staged.conf");
+        std::fs::write(&staged, "LATITUDE=51.5\n").unwrap();
+
+        let err = super::place_restored_config(&staged, &target_as_dir, &data)
+            .expect_err("target is a directory, not a regular file");
+        assert!(err.contains("not a regular file"), "{err}");
+        assert!(staged.exists(), "staged file stays untouched on refusal");
+        assert!(
+            std::fs::read_dir(&etc)
+                .unwrap()
+                .all(|e| e.unwrap().file_name() == "birdnet.conf"),
+            "no temporary restore or .before-restore files may remain on failure"
+        );
+    }
+
+    /// End-to-end: `restore_archive_into` with a directory `config_path` must
+    /// refuse before latching `halt` or replacing `birds.db`.
+    #[test]
+    fn a_restore_refuses_directory_config_path_without_halting_or_replacing_db() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("data");
+        let target_as_dir = dir.path().join("etc").join("birdnet.conf");
+        std::fs::create_dir_all(&data).unwrap();
+        std::fs::create_dir_all(&target_as_dir).unwrap();
+        let live = wal_dirty_db(&data, 2);
+        let archive = archive_with_config(dir.path(), "LATITUDE=51.5\n");
+
+        let halt = AtomicBool::new(false);
+        let err = restore_archive_into(&archive, &live, Some(&target_as_dir), u64::MAX, &halt)
+            .expect_err("directory config_path must be refused");
+        assert!(err.contains("not a regular file"), "{err}");
+        assert!(
+            !halt.load(std::sync::atomic::Ordering::SeqCst),
+            "refusal before placement must not leave detection writes halted"
+        );
+        assert_eq!(row_count(&live), 2, "live database must remain untouched");
+    }
+
+    /// Non-permission `rename` failure must unlink both the staged temp file
+    /// and the newly created `<target>.before-restore` backup while leaving
+    /// `target` untouched.
+    #[test]
+    fn place_restored_config_cleans_up_temp_and_backup_on_non_permission_rename_error() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("data");
+        let etc = dir.path().join("etc");
+        std::fs::create_dir_all(&data).unwrap();
+        std::fs::create_dir_all(&etc).unwrap();
+        let target = etc.join("birdnet.conf");
+        std::fs::write(&target, "LATITUDE=0\n").unwrap();
+        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o640)).unwrap();
+        let staged = dir.path().join("staged.conf");
+        std::fs::write(&staged, "LATITUDE=51.5\n").unwrap();
+
+        let backup = etc.join("birdnet.conf.before-restore");
+        let mut saw_backup_with_0600 = false;
+        let err = super::place_restored_config_with(&staged, &target, &data, |tmp, dst| {
+            assert_eq!(dst, target.as_path());
+            assert!(tmp.exists(), "tmp file must exist before rename");
+            assert!(
+                backup.exists(),
+                ".before-restore backup must exist before rename"
+            );
+            saw_backup_with_0600 =
+                (std::fs::metadata(&backup).unwrap().permissions().mode() & 0o777) == 0o600;
+            Err(std::io::Error::other("simulated rename fault"))
+        })
+        .expect_err("simulated non-permission rename failure");
+
+        assert!(
+            saw_backup_with_0600,
+            ".before-restore must be created with mode 0600"
+        );
+        assert!(err.contains("could not place"), "{err}");
+        assert_eq!(
+            std::fs::read_to_string(&target).unwrap(),
+            "LATITUDE=0\n",
+            "live target must remain untouched"
+        );
+        assert!(
+            !backup.exists(),
+            ".before-restore must be removed on non-permission rename failure"
+        );
+        assert!(
+            std::fs::read_dir(&etc)
+                .unwrap()
+                .all(|e| e.unwrap().file_name() == "birdnet.conf"),
+            "no temporary restore or .before-restore files may remain after rename failure"
+        );
+    }
+
+    /// Restoring when `config_path` is `data_dir/birdnet.conf` works cleanly
+    /// for a writable file, strips any world-readable bits (`0644 -> 0640`),
+    /// and when `data_dir/birdnet.conf` is a symlink falls back to
+    /// `birdnet.conf.restored` without replacing the symlink.
+    #[test]
+    fn a_restore_handles_config_path_inside_data_dir_and_strips_world_bits() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        // 1. Writable `data_dir/birdnet.conf` with overly permissive `0644`.
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("data");
+        std::fs::create_dir_all(&data).unwrap();
+        let live = wal_dirty_db(&data, 2);
+        let in_data_conf = data.join("birdnet.conf");
+        std::fs::write(&in_data_conf, "LATITUDE=0\n").unwrap();
+        std::fs::set_permissions(&in_data_conf, std::fs::Permissions::from_mode(0o644)).unwrap();
+
+        let archive = archive_with_config(dir.path(), "LATITUDE=52.0\n");
+        let halt = AtomicBool::new(false);
+        let report = restore_archive_into(&archive, &live, Some(&in_data_conf), u64::MAX, &halt)
+            .expect("restore succeeds");
+        assert_eq!(
+            std::fs::read_to_string(&in_data_conf).unwrap(),
+            "LATITUDE=52.0\n"
+        );
+        assert_eq!(
+            std::fs::metadata(&in_data_conf)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o640,
+            "world-readable bits must be stripped when restoring birdnet.conf"
+        );
+        assert_eq!(
+            report
+                .members
+                .iter()
+                .filter(|m| m.as_str() == "birdnet.conf")
+                .count(),
+            1,
+            "birdnet.conf must be reported once"
+        );
+
+        // 2. Symlinked `data_dir/birdnet.conf` must not be overwritten by fallback.
+        let dir2 = tempfile::tempdir().unwrap();
+        let data2 = dir2.path().join("data");
+        let etc2 = dir2.path().join("etc");
+        std::fs::create_dir_all(&data2).unwrap();
+        std::fs::create_dir_all(&etc2).unwrap();
+        let live2 = wal_dirty_db(&data2, 2);
+        let real_conf = etc2.join("real.conf");
+        std::fs::write(&real_conf, "LATITUDE=1\n").unwrap();
+        let link_in_data = data2.join("birdnet.conf");
+        std::os::unix::fs::symlink(&real_conf, &link_in_data).unwrap();
+
+        let archive2 = archive_with_config(dir2.path(), "LATITUDE=53.0\n");
+        let halt2 = AtomicBool::new(false);
+        let report2 =
+            restore_archive_into(&archive2, &live2, Some(&link_in_data), u64::MAX, &halt2)
+                .expect("restore falls back cleanly");
+        assert!(
+            link_in_data.is_symlink(),
+            "symlink at data_dir/birdnet.conf must stay untouched"
+        );
+        assert_eq!(std::fs::read_to_string(&real_conf).unwrap(), "LATITUDE=1\n");
+        let fallback = data2.join("birdnet.conf.restored");
+        assert_eq!(
+            report2.config_restore,
+            Some(ConfigRestoreOutcome::SavedForManualApply {
+                saved_at: fallback.clone(),
+                target: link_in_data,
+            })
+        );
+        assert_eq!(
+            std::fs::read_to_string(&fallback).unwrap(),
+            "LATITUDE=53.0\n"
+        );
+        assert_eq!(
+            std::fs::metadata(&fallback).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
     }
 }

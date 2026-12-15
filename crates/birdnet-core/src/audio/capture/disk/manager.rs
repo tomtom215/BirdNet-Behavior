@@ -795,6 +795,17 @@ impl DiskManager {
         }))
     }
 
+    /// Run one full pass of the disk-manager loop: refresh locks from
+    /// [`DiskManagerConfig::locked_provider`], drain transient segments, check
+    /// disk usage and purge if over threshold, and enforce species limits.
+    ///
+    /// Returns `false` (and deletes nothing) when the configured
+    /// `locked_provider` fails to read the protected set.
+    #[must_use]
+    pub fn run_once(&self) -> bool {
+        self.run_cycle()
+    }
+
     /// One pass of the loop: drain, purge, enforce the species cap — or, when
     /// the locked set cannot be read, nothing at all. Returns whether it ran.
     fn run_cycle(&self) -> bool {
