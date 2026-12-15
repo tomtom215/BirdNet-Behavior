@@ -1008,7 +1008,14 @@ fn listing_labels(out: &mut String, entry: &birdnet_integrations::model_catalog:
 
 /// What to configure after an install, by what the file is for.
 fn print_next_steps(installed: &birdnet_integrations::model_catalog::Installed) {
+    print!("{}", format_next_steps(installed));
+}
+
+fn format_next_steps(installed: &birdnet_integrations::model_catalog::Installed) -> String {
     use birdnet_integrations::model_catalog::Use;
+    use std::fmt::Write as _;
+
+    let mut out = String::new();
     let model = installed.model_path.display();
     let labels = installed.labels_path.as_ref().map_or_else(
         || "<your labels file>".to_owned(),
@@ -1016,58 +1023,105 @@ fn print_next_steps(installed: &birdnet_integrations::model_catalog::Installed) 
     );
     match installed.usage {
         Use::Classifier => {
-            println!("\nTo make it the station's classifier, set (then restart):");
-            println!("  MODEL_PATH={model}      (BIRDNET_MODEL)");
-            println!("  LABELS_PATH={labels}      (BIRDNET_LABELS)");
-            println!("\nOr to run it as a second classifier, set:");
-            println!("  BIRDNET_MODEL_2_PATH={model}");
-            println!("  BIRDNET_MODEL_2_LABELS={labels}");
-            println!("  BIRDNET_MODEL_2_ID={}", installed.id);
-            println!("  BIRDNET_MODEL_2_SAMPLE_RATE={}", installed.sample_rate);
+            let _ = writeln!(
+                out,
+                "\nTo make it the station's classifier, set (then restart):"
+            );
+            let _ = writeln!(out, "  MODEL_PATH={model}      (BIRDNET_MODEL)");
+            let _ = writeln!(out, "  LABELS_PATH={labels}      (BIRDNET_LABELS)");
+            let _ = writeln!(out, "\nOr to run it as a second classifier, set:");
+            let _ = writeln!(out, "  BIRDNET_MODEL_2_PATH={model}");
+            let _ = writeln!(out, "  BIRDNET_MODEL_2_LABELS={labels}");
+            let _ = writeln!(out, "  BIRDNET_MODEL_2_ID={}", installed.id);
+            let _ = writeln!(
+                out,
+                "  BIRDNET_MODEL_2_SAMPLE_RATE={}",
+                installed.sample_rate
+            );
             if let Some(filter) =
                 birdnet_integrations::model_catalog::occurrence_filter_for(installed.id)
             {
-                println!("\nFor its species-occurrence filter:");
-                println!("  birdnet-behavior --install-model {}", filter.id);
+                let _ = writeln!(out, "\nFor its species-occurrence filter:");
+                let _ = writeln!(out, "  birdnet-behavior --install-model {}", filter.id);
             }
         }
         Use::PrimaryReplacement => {
-            println!(
-                "\nTo make it the station's classifier, set (birdnet.conf, or the BIRDNET_* variables), then restart:"
+            let _ = writeln!(
+                out,
+                "\nTo make it the station's classifier, run:\n  \
+                 sudo birdnet-behavior --switch-classifier {}\n\
+                 Or set (birdnet.conf, or the BIRDNET_* variables), then restart:",
+                installed.id
             );
-            println!("  MODEL_PATH={model}      (BIRDNET_MODEL)");
-            println!("  LABELS_PATH={labels}      (BIRDNET_LABELS)");
-            println!("\nIts scores are BirdNET-Pi's when CONFIDENCE and SENSITIVITY are:");
-            println!("  CONFIDENCE=0.7     (BirdNET-Pi's default, and this station's)");
-            println!("  SENSITIVITY=1.25   (the default here too, with BirdNET-Pi's meaning)");
-            println!("\nFor the species-occurrence filter:");
-            println!("  birdnet-behavior --install-model birdnet-v24-range-v2");
+            let _ = writeln!(out, "  MODEL_PATH={model}      (BIRDNET_MODEL)");
+            let _ = writeln!(out, "  LABELS_PATH={labels}      (BIRDNET_LABELS)");
+            if installed.id == "birdnet-v24" {
+                let _ = writeln!(
+                    out,
+                    "\nIts scores are BirdNET-Pi's when CONFIDENCE and SENSITIVITY are:"
+                );
+                let _ = writeln!(
+                    out,
+                    "  CONFIDENCE=0.7     (BirdNET-Pi's default, and the V2.4 default here)"
+                );
+                let _ = writeln!(
+                    out,
+                    "  SENSITIVITY=1.25   (the V2.4 default here too, with BirdNET-Pi's meaning)"
+                );
+            } else if installed.id == "birdnet-v3-pruned" {
+                let _ = writeln!(
+                    out,
+                    "\nBirdNET+ V3.0.1 defaults apply automatically when unset (keep CONFIDENCE >= 0.35):"
+                );
+                let _ = writeln!(out, "  CONFIDENCE=0.50");
+                let _ = writeln!(out, "  SENSITIVITY=1.0");
+                let _ = writeln!(out, "  SF_THRESH=0.10");
+            }
+            if let Some(filter) =
+                birdnet_integrations::model_catalog::occurrence_filter_for(installed.id)
+            {
+                let _ = writeln!(out, "\nFor its species-occurrence filter:");
+                let _ = writeln!(out, "  birdnet-behavior --install-model {}", filter.id);
+            }
         }
-        Use::RangeFilter => print_filter_steps(installed),
+        Use::RangeFilter => format_filter_steps(&mut out, installed),
     }
+    out
 }
 
 /// The next steps for an occurrence filter: its model, its labels when it has
 /// any, and the one classifier it belongs to.
-fn print_filter_steps(installed: &birdnet_integrations::model_catalog::Installed) {
+fn format_filter_steps(
+    out: &mut String,
+    installed: &birdnet_integrations::model_catalog::Installed,
+) {
+    use std::fmt::Write as _;
+
     let pairs_with =
         birdnet_integrations::model_catalog::find(installed.id).and_then(|e| e.pairs_with);
-    println!("\nTo use it, set your LATITUDE and LONGITUDE and:");
-    println!(
+    let _ = writeln!(out, "\nTo use it, set your LATITUDE and LONGITUDE and:");
+    let _ = writeln!(
+        out,
         "  METADATA_MODEL_PATH={}      (BIRDNET_METADATA_MODEL)",
         installed.model_path.display()
     );
     match &installed.labels_path {
-        Some(labels) => println!(
-            "  METADATA_LABELS_PATH={}      (BIRDNET_METADATA_LABELS)",
-            labels.display()
-        ),
-        None => println!(
-            "No METADATA_LABELS_PATH is needed: it is indexed like its classifier's labels."
-        ),
+        Some(labels) => {
+            let _ = writeln!(
+                out,
+                "  METADATA_LABELS_PATH={}      (BIRDNET_METADATA_LABELS)",
+                labels.display()
+            );
+        }
+        None => {
+            let _ = writeln!(
+                out,
+                "No METADATA_LABELS_PATH is needed: it is indexed like its classifier's labels."
+            );
+        }
     }
     if let Some(classifier) = pairs_with {
-        println!("Use it only with the {classifier} classifier.");
+        let _ = writeln!(out, "Use it only with the {classifier} classifier.");
     }
 }
 
@@ -1748,6 +1802,57 @@ METADATA_MODEL_PATH=/models/birdnet-v24-range-v2.onnx
             std::fs::read_to_string(&conf).unwrap(),
             "CONFIDENCE=0.70\nMODEL_PATH=/old.onnx\n",
             "failed switches must leave birdnet.conf untouched"
+        );
+    }
+
+    #[test]
+    fn install_next_steps_pairs_each_primary_replacement_with_its_own_filter_and_defaults() {
+        use birdnet_integrations::model_catalog::{Installed, Use};
+
+        let pruned = Installed {
+            id: "birdnet-v3-pruned",
+            model_path: PathBuf::from("/models/birdnet-v3-pruned.onnx"),
+            labels_path: Some(PathBuf::from("/models/birdnet-v3-pruned_labels.csv")),
+            sample_rate: 32_000,
+            usage: Use::PrimaryReplacement,
+        };
+        let pruned_steps = super::format_next_steps(&pruned);
+        assert!(
+            pruned_steps.contains("--switch-classifier birdnet-v3-pruned"),
+            "must offer --switch-classifier: {pruned_steps}"
+        );
+        assert!(
+            pruned_steps.contains("birdnet-behavior --install-model birdnet-v3-geomodel-int8"),
+            "pruned V3.0.1 must recommend its paired INT8 geomodel: {pruned_steps}"
+        );
+        assert!(
+            !pruned_steps.contains("birdnet-v24-range-v2"),
+            "pruned V3.0.1 must never recommend the incompatible V2.4 range filter: {pruned_steps}"
+        );
+        assert!(
+            !pruned_steps.contains("BirdNET-Pi"),
+            "pruned V3.0.1 must not print V2.4 BirdNET-Pi thresholds: {pruned_steps}"
+        );
+        assert!(
+            pruned_steps.contains("CONFIDENCE=0.50"),
+            "pruned V3.0.1 must print V3.0.1 defaults: {pruned_steps}"
+        );
+
+        let v24 = Installed {
+            id: "birdnet-v24",
+            model_path: PathBuf::from("/models/birdnet-v24.onnx"),
+            labels_path: Some(PathBuf::from("/models/birdnet-v24_labels.txt")),
+            sample_rate: 48_000,
+            usage: Use::PrimaryReplacement,
+        };
+        let v24_steps = super::format_next_steps(&v24);
+        assert!(
+            v24_steps.contains("birdnet-behavior --install-model birdnet-v24-range-v2"),
+            "V2.4 must recommend its paired range filter: {v24_steps}"
+        );
+        assert!(
+            v24_steps.contains("CONFIDENCE=0.7"),
+            "V2.4 must keep BirdNET-Pi parity guidance: {v24_steps}"
         );
     }
 }

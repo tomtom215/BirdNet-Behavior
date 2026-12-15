@@ -74,21 +74,24 @@ origins, each file checked against a sha256 and a size the binary pins.
   https://github.com/tphakala/birdnet-go ships (pinned commit), CC BY-NC-SA 4.0
   according to the `models-v2.4` release notes. Fetched from `models-v2.4`,
   which holds an unmodified copy, then from raw.githubusercontent.com.
-* The BirdNET+ V3.0 classifier and labels, "BirdNET+ V3.0 model developer
-  preview" (Preview 3, 2026-01-14), by Mario Lasseck, Maximilian Eibl, Holger
-  Klinck and Stefan Kahl, DOI 10.5281/zenodo.18247420, licensed CC BY-SA 4.0
-  according to that Zenodo record. Fetched from this project's
-  `models-v3.0-preview3` release, which holds an unmodified copy, then from
-  Zenodo.
-* The BirdNET geomodel, v3.0.2, and its labels, from
-  https://github.com/birdnet-team/geomodel: source MIT; the trained weights
-  CC BY-SA 4.0 with prohibited uses (poaching; any military purpose), according
-  to MODEL_LICENSE.txt in that release. Mirrored unmodified in
-  `models-v3.0-preview3`; fetched from there, then from that release.
+* The BirdNET+ V3.0.1 Global 12K classifier (FP16 and low-RAM pruned FP16) and
+  labels CSV, by Mario Lasseck, Maximilian Eibl, Holger Klinck and Stefan Kahl
+  (K. Lisa Yang Center for Conservation Bioacoustics), DOI
+  10.5281/zenodo.24362980, licensed Apache-2.0 according to that Zenodo record
+  (MODEL_LICENSE.txt; ACCEPTABLE_USE.txt is non-binding guidance). Fetched from
+  this project's `models-v3.0.1` release, which holds an unmodified copy, then
+  from Zenodo.
+* The BirdNET+ Geomodel V4.0 Global 17K (FP16 and low-RAM INT8) and its labels,
+  by Stefan Kahl (K. Lisa Yang Center for Conservation Bioacoustics), from
+  release v4.0 of https://github.com/birdnet-team/geomodel, licensed Apache-2.0
+  according to LICENSE-MODELS.md in that release (ACCEPTABLE_USE.md is
+  non-binding guidance). Mirrored unmodified in `models-v3.0.1`; fetched from
+  there, then from that release.
 * Google's Perch v2 (bird-vocalization-classifier), as the ONNX conversion at
   https://huggingface.co/justinchuby/Perch-onnx (pinned revision), whose model
-  card declares Apache-2.0; fetched from there, its only origin, and only when
-  the operator installs it. Its class list is carried by the binary (see
+  card declares Apache-2.0; fetched from this project's `models-perch-v2`
+  release first, then from Hugging Face, and only when the operator installs
+  it. Its class list is carried by the binary (see
   crates/birdnet-core/data/labels/README.md).
 * An operator may name a mirror of their own (BIRDNET_MODEL_MIRROR); what it
   serves is held to the same pins.

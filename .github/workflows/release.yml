@@ -1009,13 +1009,14 @@ jobs:
             echo ""
             echo "### Model"
             echo ""
-            echo 'The BirdNET+ V3.0 model (~541 MB) is not bundled in the archive.'
-            echo 'On first run, `install.sh` and the Docker image fetch it'
+            echo 'The BirdNET+ V3.0.1 Global 12K model (~174 MB, plus ~8 MB labels and'
+            echo '~19 MB Geomodel V4.0) is not bundled in the archive. On first run,'
+            echo '`install.sh` and the Docker image fetch the default models'
             echo '(sha256-verified) from the shared, arch-independent model release'
-            echo "<https://github.com/${{ github.repository }}/releases/tag/models-v3.0-preview3>"
+            echo "<https://github.com/${{ github.repository }}/releases/tag/models-v3.0.1>"
             echo '— the same GitHub origin as the binary — falling back to Zenodo'
-            echo '(the upstream source) if that asset is unavailable. The install is'
-            echo 'offline-capable after that one fetch.'
+            echo 'and `birdnet-team/geomodel` (the upstream sources) if a mirror asset'
+            echo 'is unavailable. The install is offline-capable after that one fetch.'
             echo ""
             echo "### Docker"
             echo ""

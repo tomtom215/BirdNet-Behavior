@@ -6,20 +6,20 @@ You do not need this. One classifier is the supported, tested, default configura
 
 ## Choosing and changing the primary classifier
 
-A new install runs **BirdNET V2.4 with its range (occurrence) filter v2**, the network BirdNET-Pi and birdnet-go run; **BirdNET+ V3.0 preview** (a different network, with its own geomodel as the occurrence filter) is an explicit choice. The two are never mixed: the V2.4 range filter is indexed like the V2.4 labels and means nothing to another network, and the geomodel is matched by name through its own label file.
+A new install runs **BirdNET+ V3.0.1 Global 12K with BirdNET+ Geomodel V4.0** (3.0 s windows at 32 kHz, 11 725 classes, Apache-2.0); **BirdNET V2.4 with its range (occurrence) filter v2** (the network BirdNET-Pi and birdnet-go run) is an explicit opt-in choice. The two are never mixed: the V2.4 range filter is indexed like the V2.4 labels and means nothing to another network, and Geomodel V4.0 is joined deterministically by `birdnet_id` through its own label file.
 
-| Where | Choose V3.0 on a new station | What decides an existing station |
+| Where | Choose V2.4 on a new station | What decides an existing station |
 |---|---|---|
-| Bare metal | `install.sh --classifier birdnet-v3`, or `BIRDNET_CLASSIFIER=birdnet-v3` | the classifier `/etc/birdnet/birdnet.conf` names; a `--classifier` that disagrees is reported as not applied |
-| Docker | `BIRDNET_CLASSIFIER=birdnet-v3` in `.env` | the V3.0 model file already on the volume (an explicit `BIRDNET_CLASSIFIER` overrides it) |
+| Bare metal | `install.sh --classifier birdnet-v24`, or `BIRDNET_CLASSIFIER=birdnet-v24` | the classifier `/etc/birdnet/birdnet.conf` names; a `--classifier` that disagrees is reported as not applied |
+| Docker | `BIRDNET_CLASSIFIER=birdnet-v24` in `.env` | the classifier already on the volume (an explicit `BIRDNET_CLASSIFIER` overrides it) |
 | macOS | the same installer flag | the same rule as bare metal |
 
-On bare metal the rule, first match: an existing config keeps the classifier it names (only a config whose `MODEL_PATH` is the V2.4 file the installer manages counts as V2.4; every other existing config is treated as V3.0, because that is what every earlier install fetched); otherwise `--classifier`, then `BIRDNET_CLASSIFIER`; otherwise, if the V3.0 model file is already in the model folder (a station restored from a backup of its data without its config), V3.0; otherwise V2.4. One `Classifier:` line in the install output says which was chosen and why. [Installation](../getting-started/installation.md#which-classifier-a-new-install-runs) and [Running with Docker](../getting-started/docker.md) have the details and say where the files come from.
+On bare metal the rule, first match: an existing config keeps the classifier it names (only a config whose `MODEL_PATH` is the V2.4 file the installer manages counts as V2.4; every other existing config is treated as V3.0); otherwise `--classifier`, then `BIRDNET_CLASSIFIER`; otherwise, if a V3.0 or V2.4 model file is already in the model folder (a station restored from a backup of its data without its config), that model; otherwise BirdNET+ V3.0.1 (`birdnet-v3`). One `Classifier:` line in the install output says which was chosen and why. [Installation](../getting-started/installation.md#which-classifier-a-new-install-runs) and [Running with Docker](../getting-started/docker.md) have the details and say where the files come from.
 
 **Changing a running station is deliberate, never automatic.** No install, update, repair or reinstall does it, because the history would then hold rows two different networks scored. Rows already stored keep their old scores and names, and a species the two label files name differently appears under both names. If you do want to change:
 
-1. Install the other classifier's files (see *Installing one* below).
-2. Point the station at them in its configuration, then restart and run `birdnet-behavior --doctor`. Moving to V2.4:
+1. Install the target classifier's files (see *Installing one* below), e.g. `birdnet-v24` + `birdnet-v24-range-v2`, `birdnet-v3` + `birdnet-v3-geomodel`, or the low-RAM pair `birdnet-v3-pruned` + `birdnet-v3-geomodel-int8`.
+2. Switch with `sudo birdnet-behavior --switch-classifier <ID>` (which SHA-256-verifies the installed files, backs up `birdnet.conf`, and atomically updates `MODEL_PATH`, `LABELS_PATH`, and `METADATA_*`), or point the station at them manually in its configuration, then restart and run `birdnet-behavior --doctor`. Moving to V2.4 manually:
 
    ```ini
    MODEL_PATH=<model dir>/birdnet-v24.onnx
@@ -28,10 +28,7 @@ On bare metal the rule, first match: an existing config keeps the classifier it 
    # no METADATA_LABELS_PATH: the range filter needs none, so remove a geomodel's label file from here
    ```
 
-   with `CONFIDENCE`, `SENSITIVITY` and `PRIVACY_RANK` as [Same audio, same detections](../guides/parity.md) describes. In Docker, set `BIRDNET_CLASSIFIER=birdnet-v24` instead and recreate the container.
-3. Moving the other way (V2.4 to V3.0) has no one-line recipe here: the V3.0 files and their pins are named in `installer/lib/10-config.sh`, and `install.sh --classifier birdnet-v3` is only for a new station. In Docker, `BIRDNET_CLASSIFIER=birdnet-v3` is enough.
-
-These steps were read from the installer and the container entrypoint and their tests, not run end to end on a station.
+   with `CONFIDENCE`, `SENSITIVITY` and `PRIVACY_RANK` as [Same audio, same detections](../guides/parity.md) describes. In Docker, set `BIRDNET_CLASSIFIER=birdnet-v24` (or `birdnet-v3`) and recreate the container.
 
 ## What a second classifier buys, and what it costs
 
@@ -51,7 +48,7 @@ The station carries a small catalogue of classifiers it knows how to fetch and v
 birdnet-behavior --install-model list
 ```
 
-The licences differ: BirdNET V2.4, its range filter and BirdNET+ V3.0 are Creative Commons licences (V2.4's is non-commercial), Perch v2 is Apache-2.0. A licence the catalogue cannot cite from a source is printed as not recorded, and so is a labels file's taxonomy edition (only Perch's, iNaturalist 2024, is recorded today).
+The licences differ: BirdNET+ V3.0.1, Geomodel V4.0, and Perch v2 are **Apache-2.0**, while BirdNET V2.4 and its range filter are **CC BY-NC-SA 4.0** (non-commercial). A licence the catalogue cannot cite from a source is printed as not recorded, and so is a labels file's taxonomy edition.
 
 To install one:
 
@@ -73,11 +70,13 @@ What it can install:
 
 | id | what | it replaces or joins |
 |---|---|---|
-| `birdnet-v3` | BirdNET+ V3.0 preview, 32 kHz, 4.5 s windows: an explicit choice for a new station (it was the default up to v0.17.1) | the primary |
-| `birdnet-v24` | BirdNET V2.4, the network BirdNET-Pi and birdnet-go run (48 kHz, 3 s windows), with the label file written by the binary itself (below). The default for a new station | **replaces** the primary |
-| `birdnet-v24-range-v2` | the V2.4 species-occurrence filter, v2 (BirdNET-Pi's default is v1, which is not hosted as ONNX and so is not in the catalogue) | `METADATA_MODEL_PATH`, with V2.4 only |
-| `birdnet-v3-geomodel` | the BirdNET geomodel V3.0.2, the V3.0 species-occurrence filter, with its own labels file | `METADATA_MODEL_PATH` and `METADATA_LABELS_PATH`, with V3.0 only |
-| `perch-v2` | Google Perch v2 (32 kHz, 5 s windows) | runs **beside** the primary, at its own sample rate (below) |
+| `birdnet-v3` | BirdNET+ V3.0.1 Global 12K FP16 (~174 MB, 32 kHz, 3.0 s windows, 11 725 classes, Apache-2.0). The default for a new station | the primary |
+| `birdnet-v3-geomodel` | BirdNET+ Geomodel V4.0 Global 17K FP16 (~19 MB, Apache-2.0), the V3.0.1 species-occurrence filter, with its own labels file | `METADATA_MODEL_PATH` and `METADATA_LABELS_PATH`, with V3.0.1 |
+| `birdnet-v3-pruned` | Low-RAM pruned BirdNET+ V3.0.1 Global 12K FP16 (~72 MB, ~324 MiB peak RSS, Apache-2.0) for 1 GB boards | **replaces** the primary |
+| `birdnet-v3-geomodel-int8` | INT8 quantized BirdNET+ Geomodel V4.0 (~9.9 MB, Apache-2.0) for low-RAM boards | `METADATA_MODEL_PATH` and `METADATA_LABELS_PATH`, with `birdnet-v3-pruned` |
+| `birdnet-v24` | BirdNET V2.4, the network BirdNET-Pi and birdnet-go run (~54 MB, 48 kHz, 3 s windows, CC BY-NC-SA 4.0), with the label file written by the binary itself (below) | **replaces** the primary |
+| `birdnet-v24-range-v2` | the V2.4 species-occurrence filter, v2 (~30 MB, CC BY-NC-SA 4.0; BirdNET-Pi's default is v1, which is not hosted as ONNX and so is not in the catalogue) | `METADATA_MODEL_PATH`, with V2.4 only |
+| `perch-v2` | Google Perch v2 (~409 MB, 32 kHz, 5 s windows, Apache-2.0) | runs **beside** the primary, at its own sample rate (below) |
 
 The installers do this for you — `install.sh`, the macOS installer and the container all install every model through this one command, on every install, update, repair and container start (V2.4 and its range filter, or V3.0 and its geomodel). To make an older station report what BirdNET-Pi would, install `birdnet-v24` and `birdnet-v24-range-v2` and follow [Same audio, same detections](../guides/parity.md).
 
@@ -86,14 +85,14 @@ This runs in the foreground and exits — deliberately. It is a several-hundred-
 Three things it does before and while it downloads:
 
 - **Checks free space first**, with a 512 MiB margin on top of the file. Filling the card stops the station recording, which is worse than not having the classifier. A filesystem that will not say how much space it has counts as no space rather than plenty.
-- **Verifies as the bytes arrive.** The sha256 of each file is compiled into the binary — not fetched alongside it — so the checksum is a promise this project makes rather than one the download site makes. The digest is computed while streaming, so a 541 MB model never has to fit in a 1 GB board's memory at once.
+- **Verifies as the bytes arrive.** The sha256 of each file is compiled into the binary — not fetched alongside it — so the checksum is a promise this project makes rather than one the download site makes. The digest is computed while streaming, so even a 409 MB model (such as Perch v2) never has to fit in a 1 GB board's memory at once.
 - **Never leaves a half-file the station would load.** Unverified bytes carry a `.download` name; the file is renamed into place only after the whole of it hashes to the pin.
 
-On a bad line it neither hangs nor starts over. Each origin gets 30 s to connect, and a transfer that sends nothing for 60 s is abandoned (`BIRDNET_MODEL_CONNECT_TIMEOUT`, `BIRDNET_MODEL_STALL_TIMEOUT`). What arrived is kept, and the next attempt — at the same origin or the next, in this run or the next one — asks for the rest with an HTTP `Range` request; a resumed file that then fails its hash is thrown away and fetched once more from the start. The origins are tried in three rounds, 30 and then 90 s apart (`BIRDNET_MODEL_RETRY_WAITS`; `""` is one round). An origin that answers 404 or serves the wrong file is not asked again; a full disk stops at once. Progress is printed every ten seconds, so `docker compose logs` shows a 541 MB download moving. A running station repeats this by itself for a file that is missing or damaged: the full rounds once, then one round an hour (`BIRDNET_MODEL_REPAIR_INTERVAL`), with the state on Today, Station health, `/api/v2/health` (`model_files`) and `birdnet_model_file_state`.
+On a bad line it neither hangs nor starts over. Each origin gets 30 s to connect, and a transfer that sends nothing for 60 s is abandoned (`BIRDNET_MODEL_CONNECT_TIMEOUT`, `BIRDNET_MODEL_STALL_TIMEOUT`). What arrived is kept, and the next attempt — at the same origin or the next, in this run or the next one — asks for the rest with an HTTP `Range` request; a resumed file that then fails its hash is thrown away and fetched once more from the start. The origins are tried in three rounds, 30 and then 90 s apart (`BIRDNET_MODEL_RETRY_WAITS`; `""` is one round). An origin that answers 404 or serves the wrong file is not asked again; a full disk stops at once. Progress is printed every ten seconds, so `docker compose logs` shows a large model download moving. A running station repeats this by itself for a file that is missing or damaged: the full rounds once, then one round an hour (`BIRDNET_MODEL_REPAIR_INTERVAL`), with the state on Today, Station health, `/api/v2/health` (`model_files`) and `birdnet_model_file_state`.
 
 With `--from-file PATH`, the model is copied from a file already on the machine instead of downloaded, and held to the same size and sha256; a file that differs is refused and nothing is installed. `BIRDNET_MODEL_MIRROR` names a site's own mirror, tried before everything else: each file is asked for as `<mirror>/<the name it is installed under>`, so a web server over a folder this command filled is a mirror, and what it serves is held to the same pins.
 
-Running it again is cheap on the network: a file already in place is hashed (in full: this is what you run when something is wrong) and **not fetched again** when its sha256 matches, while a truncated or substituted file under the right name is fetched afresh. Beside each file it writes `<name>.verified` — the sha256 it hashed to, with the size, modification time and inode the file had — which is how the station and its dashboard answer "is this installed" without re-reading 541 MB: the record is believed only while those three still match. The station re-hashes every installed model once in the background at each start, because a card can damage a file without changing any of them, and logs a warning naming the model and the command that reinstalls it.
+Running it again is cheap on the network: a file already in place is hashed (in full: this is what you run when something is wrong) and **not fetched again** when its sha256 matches, while a truncated or substituted file under the right name is fetched afresh. Beside each file it writes `<name>.verified` — the sha256 it hashed to, with the size, modification time and inode the file had — which is how the station and its dashboard answer "is this installed" without re-reading hundreds of megabytes: the record is believed only while those three still match. The station re-hashes every installed model once in the background at each start, because a card can damage a file without changing any of them, and logs a warning naming the model and the command that reinstalls it.
 
 Files land in the folder named by `BIRDNET_MODEL_DIR`, else `MODEL_DIR` in the config file, else `/data/model` when that folder exists, else a `models` folder beside the database. The same catalogue is readable over the API at `GET /api/v2/models/catalog`.
 
@@ -101,13 +100,15 @@ Files land in the folder named by `BIRDNET_MODEL_DIR`, else `MODEL_DIR` in the c
 
 | id | first | then |
 |---|---|---|
+| `birdnet-v3` (model and labels) | this project's `models-v3.0.1` release | Zenodo record 24362980 |
+| `birdnet-v3-pruned` (model and labels) | `models-v3.0.1` | Zenodo record 24362980 |
+| `birdnet-v3-geomodel` (model and labels) | `models-v3.0.1` | the `birdnet-team/geomodel` v4.0 release |
+| `birdnet-v3-geomodel-int8` (model and labels) | `models-v3.0.1` | the `birdnet-team/geomodel` v4.0 release |
 | `birdnet-v24` | this project's `models-v2.4` release | birdnet-go's ONNX build on Hugging Face, at a pinned revision |
 | `birdnet-v24-range-v2` | `models-v2.4` | the `tphakala/birdnet-go` repository, at a pinned commit |
-| `birdnet-v3` (model and labels) | `models-v3.0-preview3` | Zenodo record 18247420 |
-| `birdnet-v3-geomodel` (model and labels) | `models-v3.0-preview3` | the `birdnet-team/geomodel` v3.0.2 release |
 | `perch-v2` | this project's `models-perch-v2` release | Hugging Face, `justinchuby/Perch-onnx` at a pinned revision |
 
-A station that `install.sh` or the container set up on V3.0 before this release has the V3.0 files under their publishers' names (`BirdNET+_V3.0-preview3_Global_11K_FP32.onnx` and the rest). `--install-model birdnet-v3` and `birdnet-v3-geomodel` adopt such a file in place when it verifies — a hard link under the new name, so nothing is downloaded and no second copy is made — and the next `install.sh update` points the config at the new names and removes the old ones; the container does the same at its next start. The V2.4 **labels are not downloaded**: the binary writes `birdnet-v24_labels.txt` itself, verified against a digest, with BirdNET-Pi's English names on V2.4's class order. birdnet-go's own label file, which the model is published with, names 460 of the 6 522 classes differently from BirdNET-Pi (Pica pica is "Eurasian Magpie" in one and "Common Magpie" in the other), and a station that imported a BirdNET-Pi history would otherwise hold one species under two names. A station that installed birdnet-go's label file (before 0.18.0) keeps it: that file is accepted by its own digest, because it names the same classes in the same order, and replacing it would put those 460 species under two names in that station's history. Any other file under that name is rewritten from the binary. The three files a V2.4 station has are `birdnet-v24.onnx`, `birdnet-v24_labels.txt` and `birdnet-v24-range-v2.onnx`. **Perch's labels are not downloaded either:** Google publishes the model's 14 795 classes as a bare list, and the ONNX conversion ships none, so the binary writes `perch-v2_labels.csv` itself, in the form the station reads and in the model's own order. The two files a Perch install adds are `perch-v2.onnx` and `perch-v2_labels.csv`.
+A station that holds V3.0.1 files under their publishers' names (`BirdNET+_V3.0_Global_12K_FP16.onnx` and the rest) has them adopted in place when `--install-model birdnet-v3` / `birdnet-v3-geomodel` verify them — a hard link under the new name, so nothing is downloaded and no second copy is made — and the next `install.sh update` points the config at the new names and removes the old ones; the container does the same at its next start. The V2.4 **labels are not downloaded**: the binary writes `birdnet-v24_labels.txt` itself, verified against a digest, with BirdNET-Pi's English names on V2.4's class order. birdnet-go's own label file, which the model is published with, names 460 of the 6 522 classes differently from BirdNET-Pi (Pica pica is "Eurasian Magpie" in one and "Common Magpie" in the other), and a station that imported a BirdNET-Pi history would otherwise hold one species under two names. A station that installed birdnet-go's label file (before 0.18.0) keeps it: that file is accepted by its own digest, because it names the same classes in the same order, and replacing it would put those 460 species under two names in that station's history. Any other file under that name is rewritten from the binary. The three files a V2.4 station has are `birdnet-v24.onnx`, `birdnet-v24_labels.txt` and `birdnet-v24-range-v2.onnx`. **Perch's labels are not downloaded either:** Google publishes the model's 14 795 classes as a bare list, and the ONNX conversion ships none, so the binary writes `perch-v2_labels.csv` itself, in the form the station reads and in the model's own order. The two files a Perch install adds are `perch-v2.onnx` and `perch-v2_labels.csv`.
 
 **Perch's release is `models-perch-v2`**, published on 2026-11-26. It holds `perch-v2.onnx` (409 148 616 bytes, sha256 `bf0c8467a924cb074663970ca4a0ab1e143602121930209657d0dff5d5cefa1f`: a byte-for-byte copy, renamed, of `perch_v2.onnx` at `justinchuby/Perch-onnx` revision `da88bf8c`), a `SHA256SUMS`, the Apache License 2.0 text, and a notice crediting Google's Perch 2.0 and the ONNX conversion and saying that the file is a conversion of Google's model, not Google's own file. The labels are not in it: the binary carries them. On the licence: both Hugging Face repositories (`justinchuby/Perch-onnx` and the TensorFlow model it names as its base, `cgeorgiaw/Perch`) declare `license: apache-2.0` in their model card's metadata, and neither carries a LICENSE or NOTICE file (read 2026-11-25); Google's own page for the model, `kaggle.com/models/google/bird-vocalization-classifier`, read on 2026-11-26, says "Licensed under the Apache License, Version 2.0" and names this ONNX conversion. This project is not affiliated with or endorsed by Google.
 
