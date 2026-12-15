@@ -248,7 +248,10 @@ pub const CATALOG: &[CatalogEntry] = &[
         name: "BirdNET+ V3.0.1 (global, 12K species, FP16)",
         model_url: "https://zenodo.org/api/records/24362980/files/\
                     BirdNET+_V3.0_Global_12K_FP16.onnx/content",
-        mirror_urls: &[],
+        mirror_urls: &[
+            "https://github.com/tomtom215/BirdNet-Behavior/releases/download/\
+             models-v3.0.1/BirdNET%2B_V3.0_Global_12K_FP16.onnx",
+        ],
         source: "BirdNET+ V3.0.1 Global 12K (Lasseck, Eibl, Klinck, Kahl; K. Lisa Yang \
                  Center for Conservation Bioacoustics), published on Zenodo (DOI \
                  10.5281/zenodo.24362980)",
@@ -263,7 +266,10 @@ pub const CATALOG: &[CatalogEntry] = &[
             "https://zenodo.org/api/records/24362980/files/\
              BirdNET+_V3.0_Global_12K_Labels.csv/content",
         ),
-        labels_mirror_urls: &[],
+        labels_mirror_urls: &[
+            "https://github.com/tomtom215/BirdNet-Behavior/releases/download/\
+             models-v3.0.1/BirdNET%2B_V3.0_Global_12K_Labels.csv",
+        ],
         labels_embedded: None,
         labels_sha256: Some("88d976477fac81127ac8ac4c215c37749d0a6537944112ea606d321317cb7640"),
         labels_bytes: 8_007_144,
@@ -283,7 +289,10 @@ pub const CATALOG: &[CatalogEntry] = &[
         name: "BirdNET+ Geomodel V4.0 species-occurrence filter (global, 17K species, FP16)",
         model_url: "https://github.com/birdnet-team/geomodel/releases/download/v4.0/\
                     BirdNET+_Geomodel_V4.0_Global_17K_FP16.onnx",
-        mirror_urls: &[],
+        mirror_urls: &[
+            "https://github.com/tomtom215/BirdNet-Behavior/releases/download/\
+             models-v3.0.1/BirdNET%2B_Geomodel_V4.0_Global_17K_FP16.onnx",
+        ],
         source: "The BirdNET+ Geomodel V4.0 Global 17K (Stefan Kahl, K. Lisa Yang Center for \
                  Conservation Bioacoustics), published in release v4.0 of \
                  github.com/birdnet-team/geomodel",
@@ -299,7 +308,10 @@ pub const CATALOG: &[CatalogEntry] = &[
             "https://github.com/birdnet-team/geomodel/releases/download/v4.0/\
              BirdNET+_Geomodel_V4.0_Global_17K_Labels.txt",
         ),
-        labels_mirror_urls: &[],
+        labels_mirror_urls: &[
+            "https://github.com/tomtom215/BirdNet-Behavior/releases/download/\
+             models-v3.0.1/BirdNET%2B_Geomodel_V4.0_Global_17K_Labels.txt",
+        ],
         labels_embedded: None,
         labels_sha256: Some("d29ac5169565bc26c89ec406bc969937622f0e41500ef9a40b959a1ec5e83615"),
         labels_bytes: 851_671,
@@ -321,7 +333,10 @@ pub const CATALOG: &[CatalogEntry] = &[
         name: "BirdNET+ V3.0.1 pruned (global, 12K species, FP16 — low RAM)",
         model_url: "https://zenodo.org/api/records/24362980/files/\
                     BirdNET+_V3.0_Global_12K_FP16_pruned.onnx/content",
-        mirror_urls: &[],
+        mirror_urls: &[
+            "https://github.com/tomtom215/BirdNet-Behavior/releases/download/\
+             models-v3.0.1/BirdNET%2B_V3.0_Global_12K_FP16_pruned.onnx",
+        ],
         source: "BirdNET+ V3.0.1 Global 12K pruned (Lasseck, Eibl, Klinck, Kahl; K. Lisa Yang \
                  Center for Conservation Bioacoustics), published on Zenodo (DOI \
                  10.5281/zenodo.24362980)",
@@ -336,7 +351,10 @@ pub const CATALOG: &[CatalogEntry] = &[
             "https://zenodo.org/api/records/24362980/files/\
              BirdNET+_V3.0_Global_12K_Labels.csv/content",
         ),
-        labels_mirror_urls: &[],
+        labels_mirror_urls: &[
+            "https://github.com/tomtom215/BirdNet-Behavior/releases/download/\
+             models-v3.0.1/BirdNET%2B_V3.0_Global_12K_Labels.csv",
+        ],
         labels_embedded: None,
         labels_sha256: Some("88d976477fac81127ac8ac4c215c37749d0a6537944112ea606d321317cb7640"),
         labels_bytes: 8_007_144,
@@ -358,7 +376,10 @@ pub const CATALOG: &[CatalogEntry] = &[
         name: "BirdNET+ Geomodel V4.0 species-occurrence filter (global, 17K species, INT8 — low RAM)",
         model_url: "https://github.com/birdnet-team/geomodel/releases/download/v4.0/\
                     BirdNET+_Geomodel_V4.0_Global_17K_INT8.onnx",
-        mirror_urls: &[],
+        mirror_urls: &[
+            "https://github.com/tomtom215/BirdNet-Behavior/releases/download/\
+             models-v3.0.1/BirdNET%2B_Geomodel_V4.0_Global_17K_INT8.onnx",
+        ],
         source: "The BirdNET+ Geomodel V4.0 Global 17K INT8 (Stefan Kahl, K. Lisa Yang Center \
                  for Conservation Bioacoustics), published in release v4.0 of \
                  github.com/birdnet-team/geomodel",
@@ -374,7 +395,10 @@ pub const CATALOG: &[CatalogEntry] = &[
             "https://github.com/birdnet-team/geomodel/releases/download/v4.0/\
              BirdNET+_Geomodel_V4.0_Global_17K_Labels.txt",
         ),
-        labels_mirror_urls: &[],
+        labels_mirror_urls: &[
+            "https://github.com/tomtom215/BirdNet-Behavior/releases/download/\
+             models-v3.0.1/BirdNET%2B_Geomodel_V4.0_Global_17K_Labels.txt",
+        ],
         labels_embedded: None,
         labels_sha256: Some("d29ac5169565bc26c89ec406bc969937622f0e41500ef9a40b959a1ec5e83615"),
         labels_bytes: 851_671,
