@@ -11,8 +11,8 @@ use crate::audio::capture::process::is_audio_file;
 /// basename is `file_name`).
 ///
 /// Supports bare filenames (`clip.wav`), relative subpaths (`By_Date/.../clip.wav`),
-/// `./`-prefixed entries, and Windows-style backslash separators even on Unix.
-/// Empty or `.`-only entries never match.
+/// leading `/` or `./` prefixes, Windows-style backslash separators even on Unix,
+/// and exact absolute paths. Empty, `/`-only, or `.`-only entries never match.
 fn locked_entry_matches(path: &Path, file_name: &str, entry: &str) -> bool {
     if !entry.contains('/') && !entry.contains('\\') {
         return !entry.is_empty() && entry != "." && entry == file_name;
@@ -22,9 +22,19 @@ fn locked_entry_matches(path: &Path, file_name: &str, entry: &str) -> bool {
     } else {
         std::borrow::Cow::Borrowed(entry)
     };
-    let mut trimmed = normalized.as_ref();
-    while let Some(rest) = trimmed.strip_prefix("./") {
-        trimmed = rest;
+    let raw = normalized.as_ref();
+    if path == Path::new(raw) {
+        return true;
+    }
+    let mut trimmed = raw;
+    loop {
+        if let Some(rest) = trimmed.strip_prefix("./") {
+            trimmed = rest;
+        } else if let Some(rest) = trimmed.strip_prefix('/') {
+            trimmed = rest;
+        } else {
+            break;
+        }
     }
     if trimmed.is_empty() || trimmed == "." {
         return false;
@@ -665,11 +675,16 @@ mod tests {
         let locked = vec![
             "important.wav".to_string(),
             "By_Date/2026-05-19/Magpie/nested.wav".to_string(),
+            "/By_Date/2026-05-19/Jay/leading_slash.wav".to_string(),
             "./By_Date/2026-05-19/Robin/dot_rel.wav".to_string(),
             "./dot_flat.wav".to_string(),
-            r"By_Date\2026-05-19\Wren\win_sep.wav".to_string(),
+            r"\By_Date\2026-05-19\Wren\win_sep.wav".to_string(),
+            "/recs/By_Date/2026-05-19/Owl/exact_abs.wav".to_string(),
             String::new(),
             "./".to_string(),
+            "/".to_string(),
+            "///".to_string(),
+            "/./".to_string(),
             ".".to_string(),
         ];
         assert!(is_protected(
@@ -688,6 +703,16 @@ mod tests {
             &locked
         ));
         assert!(is_protected(
+            Path::new("/recs/By_Date/2026-05-19/Jay/leading_slash.wav"),
+            &[],
+            &locked
+        ));
+        assert!(!is_protected(
+            Path::new("/recs/By_Date/2026-05-19/Other/leading_slash.wav"),
+            &[],
+            &locked
+        ));
+        assert!(is_protected(
             Path::new("/recs/By_Date/2026-05-19/Robin/dot_rel.wav"),
             &[],
             &locked
@@ -695,6 +720,11 @@ mod tests {
         assert!(is_protected(Path::new("/recs/dot_flat.wav"), &[], &locked));
         assert!(is_protected(
             Path::new("/recs/By_Date/2026-05-19/Wren/win_sep.wav"),
+            &[],
+            &locked
+        ));
+        assert!(is_protected(
+            Path::new("/recs/By_Date/2026-05-19/Owl/exact_abs.wav"),
             &[],
             &locked
         ));

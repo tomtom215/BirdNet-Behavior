@@ -90,6 +90,15 @@ flow_run "${SB}" update; rc=$?
 if [ "${rc}" -ne 0 ]; then pass "P2: the update stopped (exit ${rc})"; else fail "P2: the update ran to the end"; fi
 check_untouched P2 "${before}"
 
+echo "=== P2b a repair over a BirdNET-Pi config link ==="
+new_sandbox
+seed_birdnet_pi_link
+flow_seed_binary "${SB}"
+before="$(fingerprint "${SB}/home/BirdNET-Pi/birdnet.conf")"
+flow_run "${SB}" repair; rc=$?
+if [ "${rc}" -ne 0 ]; then pass "P2b: the repair stopped (exit ${rc})"; else fail "P2b: the repair ran to the end"; fi
+check_untouched P2b "${before}"
+
 echo "=== P3 BirdNET-Pi's recorder enabled at boot ==="
 new_sandbox
 : >"${SB}/systemd/birdnet_recording.service"
@@ -101,6 +110,29 @@ else
     fail "P3: exit ${rc}; $(grep -c BirdNET-Pi "${SB}/out.log") lines about BirdNET-Pi"
 fi
 if [ ! -e "$(flow_config "${SB}")" ]; then pass "P3: no config was written"; else fail "P3: a config was written"; fi
+
+echo "=== P3b enabled in /etc wants with unit in /usr/lib + usrmerge /lib symlink ==="
+new_sandbox
+mkdir -p "${SB}/etc/systemd/system/multi-user.target.wants" "${SB}/usr/lib/systemd/system"
+ln -s "${SB}/usr/lib" "${SB}/lib"
+: >"${SB}/usr/lib/systemd/system/birdnet_recording.service"
+ln -s "${SB}/usr/lib/systemd/system/birdnet_recording.service" \
+    "${SB}/etc/systemd/system/multi-user.target.wants/birdnet_recording.service"
+# shellcheck disable=SC2034
+multi_evidence="$(
+    CONFIG_FILE="$(flow_config "${SB}")"
+    SYSTEMD_UNIT_DIRS="${SB}/etc/systemd/system ${SB}/usr/lib/systemd/system ${SB}/lib/systemd/system"
+    # shellcheck source=installer/lib/45-preflight.sh
+    source "${HERE}/../lib/45-preflight.sh"
+    birdnet_pi_evidence
+)"; rc=$?
+if [ "${rc}" -eq 0 ] \
+    && [ "$(grep -c "birdnet_recording.service is enabled" <<<"${multi_evidence}")" -eq 1 ] \
+    && ! grep -q "(not enabled)" <<<"${multi_evidence}"; then
+    pass "P3b: enabled unit reported once and never also labelled '(not enabled)'"
+else
+    fail "P3b: rc=${rc}, output: ${multi_evidence}"
+fi
 
 echo "=== P4 uninstall is never refused ==="
 new_sandbox
@@ -126,6 +158,24 @@ new_sandbox
 flow_run "${SB}"; rc=$?
 if [ "${rc}" -eq 0 ]; then pass "C2: installed"; else fail "C2: exit ${rc}: $(tail -n 3 "${SB}/out.log")" ; fi
 if grep -q "is disabled" "${SB}/out.log"; then pass "C2: the leftovers are mentioned"; else fail "C2: leftovers not mentioned"; fi
+
+echo "=== C2b counterpart: disabled leftover deduplicated across usrmerge /usr/lib and /lib ==="
+new_sandbox
+mkdir -p "${SB}/etc/systemd/system" "${SB}/usr/lib/systemd/system"
+ln -s "${SB}/usr/lib" "${SB}/lib"
+: >"${SB}/usr/lib/systemd/system/birdnet_recording.service"
+dedup_evidence="$(
+    CONFIG_FILE="$(flow_config "${SB}")"
+    SYSTEMD_UNIT_DIRS="${SB}/etc/systemd/system ${SB}/usr/lib/systemd/system ${SB}/lib/systemd/system"
+    # shellcheck source=installer/lib/45-preflight.sh
+    source "${HERE}/../lib/45-preflight.sh"
+    birdnet_pi_evidence
+)"; rc=$?
+if [ "${rc}" -ne 0 ] && [ "$(grep -c "^leftover:" <<<"${dedup_evidence}")" -eq 1 ]; then
+    pass "C2b: usrmerge leftover unit reported once (status ${rc})"
+else
+    fail "C2b: rc=${rc}, output: ${dedup_evidence}"
+fi
 
 if [ "${FAILED}" -ne 0 ]; then
     echo "birdnet-pi-host: FAILED"

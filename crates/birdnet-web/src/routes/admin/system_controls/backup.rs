@@ -226,6 +226,10 @@ fn stage_backup_snapshot(
 /// The configuration file's name inside a full backup archive.
 const CONFIG_MEMBER: &str = "birdnet.conf";
 
+/// The CLI's default `--config` path (`src/cli.rs`), omitted from
+/// `--apply-config` advice when it already matches.
+const DEFAULT_CONFIG_PATH: &str = "/etc/birdnet/birdnet.conf";
+
 /// Resolve the active configuration file (`--config`, falling back to a
 /// `birdnet.conf` beside the database) and stage a copy named `birdnet.conf`
 /// for inclusion in the full backup archive (N26-01).
@@ -706,14 +710,26 @@ impl RestoreReport {
                 }
             }
             Some(ConfigRestoreOutcome::SavedForManualApply { saved_at, target }) => {
-                let _ = write!(
-                    placed,
-                    "; {} is not writable by this service, so the archive's configuration was \
-                     saved to {} — apply it with: sudo birdnet-behavior --apply-config {}",
-                    target.display(),
-                    saved_at.display(),
-                    saved_at.display()
-                );
+                if target == std::path::Path::new(DEFAULT_CONFIG_PATH) {
+                    let _ = write!(
+                        placed,
+                        "; {} is not writable by this service, so the archive's configuration was \
+                         saved to {} — apply it with: sudo birdnet-behavior --apply-config {}",
+                        target.display(),
+                        saved_at.display(),
+                        saved_at.display()
+                    );
+                } else {
+                    let _ = write!(
+                        placed,
+                        "; {} is not writable by this service, so the archive's configuration was \
+                         saved to {} — apply it with: sudo birdnet-behavior --config {} --apply-config {}",
+                        target.display(),
+                        saved_at.display(),
+                        target.display(),
+                        saved_at.display()
+                    );
+                }
             }
             None => {}
         }
@@ -1130,6 +1146,31 @@ pub fn restore_archive_into(
         }
     }
 
+    // Preflight `config_path` before halting live detection writes: a
+    // non-regular target (such as a directory) must refuse cleanly without
+    // latching `halt` or mutating any live file.
+    let staged_conf = staging.join(CONFIG_MEMBER);
+    let has_staged_conf = staged_conf.is_file() && !staged_conf.is_symlink();
+    if has_staged_conf && let Some(target) = config_path {
+        match std::fs::symlink_metadata(target) {
+            Ok(meta) if !meta.file_type().is_symlink() && !meta.file_type().is_file() => {
+                return Err(format!(
+                    "{} is not a regular file; nothing was replaced",
+                    target.display()
+                ));
+            }
+            Err(e)
+                if e.kind() != std::io::ErrorKind::NotFound && !is_permission_or_readonly(&e) =>
+            {
+                return Err(format!(
+                    "could not inspect {}: {e}; nothing was replaced",
+                    target.display()
+                ));
+            }
+            _ => {}
+        }
+    }
+
     // 4. Staged copy verified — halt live detection writes immediately before
     //    replacing live files; the restart that follows resumes them.
     halt.store(true, std::sync::atomic::Ordering::SeqCst);
@@ -1138,11 +1179,7 @@ pub fn restore_archive_into(
     // 5. Into place.
     let mut placed = Vec::new();
     let mut config_restore = None;
-    let staged_conf = staging.join(CONFIG_MEMBER);
-    if let Some(target) = config_path
-        && staged_conf.is_file()
-        && !staged_conf.is_symlink()
-    {
+    if has_staged_conf && let Some(target) = config_path {
         config_restore = Some(place_restored_config(&staged_conf, target, &data_dir)?);
         placed.push(CONFIG_MEMBER.to_string());
     }
@@ -1821,14 +1858,34 @@ mod tests {
         assert_eq!(
             report.config_restore,
             Some(ConfigRestoreOutcome::SavedForManualApply {
-                saved_at: saved,
-                target: conf_link,
+                saved_at: saved.clone(),
+                target: conf_link.clone(),
             })
         );
+        let msg = report.message(false);
         assert!(
-            report.message(false).contains("--apply-config"),
-            "operator message must name --apply-config: {}",
-            report.message(false)
+            msg.contains(&format!(
+                "--config {} --apply-config {}",
+                conf_link.display(),
+                saved.display()
+            )),
+            "custom config_path advice must include --config <target> before --apply-config: {msg}"
+        );
+        let default_report = super::RestoreReport {
+            bytes: 1,
+            members: vec!["birdnet.conf".to_string()],
+            config_restore: Some(ConfigRestoreOutcome::SavedForManualApply {
+                saved_at: saved.clone(),
+                target: std::path::PathBuf::from(super::DEFAULT_CONFIG_PATH),
+            }),
+        };
+        let default_msg = default_report.message(false);
+        assert!(
+            default_msg.contains(&format!(
+                "sudo birdnet-behavior --apply-config {}",
+                saved.display()
+            )) && !default_msg.contains("--config "),
+            "default /etc/birdnet/birdnet.conf advice should stay concise: {default_msg}"
         );
         assert_eq!(row_count(&live), 1);
 
@@ -1929,6 +1986,29 @@ mod tests {
                 .all(|e| e.unwrap().file_name() == "birdnet.conf"),
             "no temporary restore or .before-restore files may remain on failure"
         );
+    }
+
+    /// End-to-end: `restore_archive_into` with a directory `config_path` must
+    /// refuse before latching `halt` or replacing `birds.db`.
+    #[test]
+    fn a_restore_refuses_directory_config_path_without_halting_or_replacing_db() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("data");
+        let target_as_dir = dir.path().join("etc").join("birdnet.conf");
+        std::fs::create_dir_all(&data).unwrap();
+        std::fs::create_dir_all(&target_as_dir).unwrap();
+        let live = wal_dirty_db(&data, 2);
+        let archive = archive_with_config(dir.path(), "LATITUDE=51.5\n");
+
+        let halt = AtomicBool::new(false);
+        let err = restore_archive_into(&archive, &live, Some(&target_as_dir), u64::MAX, &halt)
+            .expect_err("directory config_path must be refused");
+        assert!(err.contains("not a regular file"), "{err}");
+        assert!(
+            !halt.load(std::sync::atomic::Ordering::SeqCst),
+            "refusal before placement must not leave detection writes halted"
+        );
+        assert_eq!(row_count(&live), 2, "live database must remain untouched");
     }
 
     /// Non-permission `rename` failure must unlink both the staged temp file

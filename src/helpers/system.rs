@@ -306,19 +306,34 @@ pub fn resolve_full_disk_action(
     }
 }
 
-/// Canonicalize `path`, or — when the leaf does not exist yet on disk (such as
-/// a fresh station's lazily-created `recordings/` directory) — canonicalize its
-/// parent directory and rejoin the leaf name.
+/// Canonicalize `path`, or — when one or more trailing components do not exist
+/// yet on disk (such as a fresh station's lazily-created `recordings/`
+/// directory) — canonicalize the deepest existing ancestor and rejoin the
+/// missing tail components.
 fn canonicalize_or_parent(path: &std::path::Path) -> Option<PathBuf> {
     if let Ok(canon) = std::fs::canonicalize(path) {
         return Some(canon);
     }
-    let name = path.file_name()?;
-    let parent = path
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or_else(|| std::path::Path::new("."));
-    Some(std::fs::canonicalize(parent).ok()?.join(name))
+    let mut cur = path;
+    let mut tail = Vec::new();
+    while let Some(name) = cur.file_name() {
+        tail.push(name.to_os_string());
+        let parent = cur
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| std::path::Path::new("."));
+        if let Ok(mut canon) = std::fs::canonicalize(parent) {
+            for part in tail.into_iter().rev() {
+                canon.push(part);
+            }
+            return Some(canon);
+        }
+        if parent == cur {
+            break;
+        }
+        cur = parent;
+    }
+    None
 }
 
 /// True when `a` and `b` refer to the same directory (either literally equal,
@@ -867,6 +882,11 @@ mod tests {
             assert!(same_directory(
                 &link_parent.join("recordings"),
                 &real_parent.join("recordings"),
+            ));
+            // Multi-level non-existent tail under a symlinked ancestor.
+            assert!(same_directory(
+                &link_parent.join("nested").join("recordings"),
+                &real_parent.join("nested").join("recordings"),
             ));
         }
     }

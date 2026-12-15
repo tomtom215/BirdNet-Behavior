@@ -1034,22 +1034,44 @@ SYSTEMD_UNIT_DIRS="${SYSTEMD_UNIT_DIRS:-/etc/systemd/system /usr/lib/systemd/sys
 # must stop the install, 1 when there is nothing (a leftover unit file is
 # printed with a "leftover:" prefix and does not, alone, stop it).
 birdnet_pi_evidence() {
-    local stop=1 unit dir target
+    local stop=1 unit dir target real_dir seen_dirs="|" enabled leftover
+    local -a unit_dirs=()
     if [ -L "${CONFIG_FILE}" ]; then
         target="$(readlink -f "${CONFIG_FILE}" 2>/dev/null || readlink "${CONFIG_FILE}" 2>/dev/null || true)"
         echo "${CONFIG_FILE} is a link to ${target:-a missing file}"
         stop=0
     fi
-    for unit in ${BIRDNET_PI_UNITS}; do
-        for dir in ${SYSTEMD_UNIT_DIRS}; do
-            if [ -e "${dir}/multi-user.target.wants/${unit}" ] || [ -L "${dir}/multi-user.target.wants/${unit}" ]; then
-                echo "BirdNET-Pi's ${unit} is enabled (${dir}/multi-user.target.wants/${unit})"
+    # Deduplicate symlinked unit directories (e.g. /lib -> /usr/lib on
+    # usrmerge Debian/Raspberry Pi OS) so the same unit is never reported twice.
+    for dir in ${SYSTEMD_UNIT_DIRS}; do
+        real_dir="$(readlink -f "${dir}" 2>/dev/null || echo "${dir}")"
+        case "${seen_dirs}" in
+            *"|${real_dir}|"*) continue ;;
+        esac
+        seen_dirs="${seen_dirs}${real_dir}|"
+        unit_dirs+=("${dir}")
+    done
+    if [ "${#unit_dirs[@]}" -gt 0 ]; then
+        for unit in ${BIRDNET_PI_UNITS}; do
+            enabled=""
+            leftover=""
+            for dir in "${unit_dirs[@]}"; do
+                if [ -e "${dir}/multi-user.target.wants/${unit}" ] || [ -L "${dir}/multi-user.target.wants/${unit}" ]; then
+                    enabled="${dir}/multi-user.target.wants/${unit}"
+                    break
+                fi
+                if [ -z "${leftover}" ] && [ -e "${dir}/${unit}" ]; then
+                    leftover="${dir}/${unit}"
+                fi
+            done
+            if [ -n "${enabled}" ]; then
+                echo "BirdNET-Pi's ${unit} is enabled (${enabled})"
                 stop=0
-            elif [ -e "${dir}/${unit}" ]; then
-                echo "leftover: ${dir}/${unit} (not enabled)"
+            elif [ -n "${leftover}" ]; then
+                echo "leftover: ${leftover} (not enabled)"
             fi
         done
-    done
+    fi
     return "${stop}"
 }
 
