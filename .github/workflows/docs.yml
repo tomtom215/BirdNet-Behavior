@@ -113,7 +113,7 @@ jobs:
         # build still grading the pull request.
         run: bash scripts/test-build-versioned-docs.sh
       - name: Install mdBook
-        uses: taiki-e/install-action@b1bff72f9b577aab3eca17ec2d85fb5926c2c457 # v2.90.19
+        uses: taiki-e/install-action@6b1983e84476c97f6b18dcdbcd440e2c7b9cb579 # v2.91.0
         with:
           tool: mdbook@${{ env.MDBOOK_VERSION }}
       - name: Build every version, link-checking each
