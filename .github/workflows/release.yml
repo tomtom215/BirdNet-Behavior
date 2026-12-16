@@ -339,7 +339,7 @@ jobs:
     name: Render operator manual
     needs: validate
     runs-on: ubuntu-24.04
-    timeout-minutes: 15
+    timeout-minutes: 15  # observed 1m12s
     env:
       # Pinned to the `mdbook-driver` version in Cargo.lock (verified below),
       # matching docs.yml so the in-app manual and GitHub Pages render identically.
