@@ -86,9 +86,14 @@ jobs:
           sudo apt-get install -y --no-install-recommends cmake g++ mold
 
       - name: Cache Cargo
+        # Restores upgrade.yml's shared fast-release analytics cache read-only
+        # (identical LTO=off, CGU=16, mold, analytics profile) instead of
+        # maintaining a duplicate ~480 MiB cache bucket.
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          shared-key: model-e2e
+          shared-key: ci-release-fast
+          save-if: false
+          cache-bin: false
 
       - name: Cache ONNX Runtime prebuilt binaries
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0

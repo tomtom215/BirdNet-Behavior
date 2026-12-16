@@ -65,6 +65,7 @@ permissions:
 env:
   CARGO_TERM_COLOR: always
   CARGO_INCREMENTAL: 0
+  RUST_BACKTRACE: 1
   CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: -C link-arg=-fuse-ld=mold
 
 jobs:
@@ -87,9 +88,14 @@ jobs:
           sudo apt-get install -y --no-install-recommends mold
 
       - name: Cache Cargo
+        # Restores ci.yml::inference's shared slim (--no-default-features) cache
+        # read-only (matching RUST_BACKTRACE and mold RUSTFLAGS) instead of
+        # maintaining a duplicate ~400 MiB bucket.
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          shared-key: install-smoke
+          shared-key: ci-slim
+          save-if: false
+          cache-bin: false
 
       - name: Verify install.sh is in sync with installer/lib
         # A stale install.sh would smoke-test the wrong script; fail fast.

@@ -18,8 +18,16 @@
 #
 # Job dependency graph:
 #
-#   validate ──► ci ──► build (matrix) ──► package ──► github-release ──► verify-release
-#                                                       (tag push only)    (tag push only)
+#   validate ─┬─► ci (fmt, clippy, test, doc, msrv; read-only CI caches) ──────────────────┐
+#             ├─► manual (render & compress /help once) ─┬─► build-x86_64 ─┬─► upgrade ────┼─► github-release ─► verify-release
+#             │                                          │                 ├─► package ────┘   (tag push only)   (tag push only)
+#             │                                          └─► build (arm64) ┘
+#             └─► upgrade-sources ─────────────────────────────────────────► upgrade
+#
+# `ci`, `manual` + `build-x86_64` + `build` run in parallel once `validate`
+# passes, and `upgrade` starts as soon as `build-x86_64` finishes rather than
+# waiting on `aarch64` or macOS. `package` (SLSA attestation) and `github-release`
+# still require `ci` to pass before attesting or publishing anything.
 #
 # `verify-release` is not decoration. Every job but the last reported success
 # on the v0.16.0 run while the Release itself published with zero assets, and
@@ -322,7 +330,68 @@ jobs:
             echo "::warning file=CHANGELOG.md::The [$VERSION] section is ${SECTION_BYTES} bytes. The GitHub Release body is capped at 125,000 characters, so these notes will be truncated at a heading boundary with a link to the full entry. Consider trimming the section."
           fi
 
-# ── Job 2: Full quality gate before building release artifacts ───────────────
+# ── Job 1b: Render and compress the operator manual ONCE ─────────────────────
+  # Every target tarball bundles the exact same static `/help` manual. Rendering
+  # and PNG-compressing it once here avoids 3x mdBook builds, drops imagemagick
+  # and pngquant from the Linux build jobs, and ships compressed screenshots in
+  # the macOS tarball too (macos-15 had neither tool, leaving PNGs uncompressed).
+  manual:
+    name: Render operator manual
+    needs: validate
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      # Pinned to the `mdbook-driver` version in Cargo.lock (verified below),
+      # matching docs.yml so the in-app manual and GitHub Pages render identically.
+      MDBOOK_VERSION: "0.5.4"
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Verify MDBOOK_VERSION matches Cargo.lock
+        shell: bash
+        run: |
+          set -euo pipefail
+          locked=$(awk '/^name = "mdbook-driver"/{f=1; next} f && /^version = /{gsub(/[" ]/, "", $3); print $3; exit}' Cargo.lock)
+          echo "Cargo.lock mdbook-driver: ${locked}; MDBOOK_VERSION: ${MDBOOK_VERSION}"
+          if [[ "${locked}" != "${MDBOOK_VERSION}" ]]; then
+            echo "::error::MDBOOK_VERSION (${MDBOOK_VERSION}) does not match Cargo.lock mdbook-driver (${locked}). Update release.yml."
+            exit 1
+          fi
+
+      - name: Install mdBook
+        uses: taiki-e/install-action@6b1983e84476c97f6b18dcdbcd440e2c7b9cb579 # v2.91.0
+        with:
+          tool: mdbook@${{ env.MDBOOK_VERSION }}
+
+      - name: Install image compression tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends imagemagick pngquant
+
+      - name: Build, link-check, and compress operator manual
+        shell: bash
+        run: |
+          set -euo pipefail
+          mdbook build --dest-dir help-manual
+          python3 scripts/check-book-links.py help-manual
+          find help-manual/images -type f -name '*.png' -print0 \
+            | xargs -0 -r mogrify -resize '1000x>' -strip || true
+          find help-manual/images -type f -name '*.png' -print0 \
+            | xargs -0 -r pngquant --force --skip-if-larger --quality=65-90 --ext .png || true
+          echo "::group::Rendered operator manual"
+          du -sh help-manual
+          echo "::endgroup::"
+
+      - name: Upload rendered operator manual
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-manual
+          path: help-manual/
+          retention-days: 1
+          if-no-files-found: error
+
+# ── Job 2: Full quality gate (runs in parallel with builds; gates package/publish) ─
   ci:
     name: CI gate — ${{ matrix.name }}
     needs: validate
@@ -346,7 +415,10 @@ jobs:
             # tests/*.rs) with the analytics feature so a regression in the
             # DuckDB behavioral path — which release binaries ship — blocks
             # the release. (Release binaries are built --features analytics.)
-            command: cargo test --workspace --all-features
+            command: |
+              cargo nextest run --workspace --all-features --lib --bins
+              cargo nextest run --workspace --all-features --test '*'
+              cargo test --workspace --all-features --doc
           - name: doc
             toolchain: stable
             command: cargo doc --workspace --no-deps --document-private-items --all-features
@@ -354,21 +426,17 @@ jobs:
             toolchain: "1.99"
             command: cargo check --workspace --all-features
     env:
-      RUSTDOCFLAGS: "-D warnings"
+      NEXTEST_PROFILE: ci
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Free up runner disk space
         if: matrix.name == 'test'
-        # The `test` entry runs `cargo test --workspace --all-features`, whose
-        # debug link of the bundled DuckDB + Arrow + ONNX Runtime closure (with
-        # full debuginfo, across every bin/test/example target) overruns the
-        # stock runner's ~14 GB root volume. rust-lld then dies with SIGBUS
-        # ("ld terminated with signal 7") writing its mmap'd output. ci.yml's
-        # test job already reclaims this space; the release gate must match it
-        # or green CI still ships a release that fails to link. Reclaim ~25-30
-        # GB of unused SDKs.
+        # The `test` entry runs `cargo nextest` across `--workspace --all-features`,
+        # whose debug link of the bundled DuckDB + Arrow + ONNX Runtime closure
+        # overruns the stock runner's ~14 GB root volume. Reclaim ~25-30 GB of
+        # unused SDKs to match ci.yml's test job.
         run: |
           sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc \
             /usr/local/.ghcup /opt/hostedtoolcache/CodeQL /usr/share/swift
@@ -405,47 +473,209 @@ jobs:
       - name: Install native build dependencies
         if: matrix.name != 'fmt'
         # cmake + a host C++ compiler build the bundled libduckdb that the
-        # --all-features gate compiles (analytics); ffmpeg + mold are only
-        # needed for the full test run.
+        # --all-features gate compiles (analytics); mold matches ci.yml's shared
+        # ci-debug-analytics cache for stable entries; ffmpeg is needed for test.
         run: |
           sudo apt-get update
           if [ "${{ matrix.name }}" = "test" ]; then
             sudo apt-get install -y --no-install-recommends cmake g++ ffmpeg mold
             echo "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS=-C link-arg=-fuse-ld=mold" >> "$GITHUB_ENV"
-          else
+          elif [ "${{ matrix.name }}" = "msrv" ]; then
             sudo apt-get install -y --no-install-recommends cmake g++
+          else
+            sudo apt-get install -y --no-install-recommends cmake g++ mold
+            echo "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS=-C link-arg=-fuse-ld=mold" >> "$GITHUB_ENV"
           fi
 
-      - name: Cache Cargo
-        if: matrix.name != 'fmt'
+      - name: Install cargo-nextest
+        if: matrix.name == 'test'
+        uses: taiki-e/install-action@6b1983e84476c97f6b18dcdbcd440e2c7b9cb579 # v2.91.0
+        with:
+          tool: cargo-nextest@0.9.152
+
+      - name: Cache Cargo (shared CI debug-analytics, read-only)
+        # Reuses main's ci-debug-analytics cache read-only instead of storing
+        # ~2 GiB of duplicate release-ci-* caches. Clearing RUSTUP_TOOLCHAIN
+        # here matches ci.yml::test's env hash (rust-toolchain.toml is stable).
+        if: matrix.name != 'fmt' && matrix.name != 'msrv'
+        env:
+          RUSTUP_TOOLCHAIN: ""
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          shared-key: release-ci-${{ matrix.name }}
+          shared-key: ci-debug-analytics
+          save-if: false
+          cache-bin: false
+
+      - name: Cache Cargo (shared CI MSRV, read-only)
+        if: matrix.name == 'msrv'
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: ci-msrv
+          save-if: false
+          cache-bin: false
+
+      - name: Restore ONNX Runtime prebuilt binaries (read-only)
+        if: matrix.name == 'clippy' || matrix.name == 'test'
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/ort.pyke.io
+          key: ${{ runner.os }}-${{ runner.arch }}-ort-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-${{ runner.arch }}-ort-
 
       - name: Clean incomplete cached DuckDB source unpacks
         if: matrix.name != 'fmt'
         run: bash tools/ci/clean-duckdb-sources.sh
 
       - name: ${{ matrix.name }}
+        env:
+          # Step-level so RUSTDOCFLAGS does not alter rust-cache's env hash above.
+          RUSTDOCFLAGS: "-D warnings"
         run: ${{ matrix.command }}
 
-# ── Job 3: Cross-compile release binaries for every supported target ─────────
+# ── Job 3a: Build x86_64 release binary (feeds upgrade immediately) ──────────
+  # Split out from the other targets so `upgrade` (which tests upgrading real
+  # systemd stations to the x86_64 tarball) starts as soon as x86_64 finishes
+  # instead of waiting behind slower `aarch64` fat-LTO or macOS builds.
+  build-x86_64:
+    name: Build x86_64-unknown-linux-gnu
+    needs: [validate, manual]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120  # observed 20m31s
+    env:
+      # The operator manual is rendered and PNG-compressed once in `manual`.
+      BNB_SKIP_DOCS: "1"
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master, 2026-10-15
+        with:
+          toolchain: stable
+          targets: x86_64-unknown-linux-gnu
+
+      - name: Install native build dependencies (Linux)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends cmake g++
+
+      - name: Cache Cargo
+        # Saved only on main (dry runs warm the cache for tag pushes; tag refs
+        # are isolated in GitHub Actions cache scoping and would be write-only).
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: release-build-x86_64-unknown-linux-gnu
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+          cache-bin: false
+
+      - name: Restore ONNX Runtime prebuilt binaries (read-only)
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/ort.pyke.io
+          key: ${{ runner.os }}-${{ runner.arch }}-ort-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-${{ runner.arch }}-ort-
+
+      - name: Clean incomplete cached DuckDB source unpacks
+        run: bash tools/ci/clean-duckdb-sources.sh
+
+      - name: Fetch behavioral DuckDB extension (matching bundled DuckDB version)
+        id: bundled_ext
+        shell: bash
+        run: |
+          set -eu
+          tmp="$RUNNER_TEMP/behavioral.duckdb_extension"
+          if bash tools/ci/fetch-duckdb-extension.sh behavioral linux_amd64 "$tmp"; then
+            echo "BIRDNET_BUNDLED_EXTENSION_FILE=$tmp" >> "$GITHUB_ENV"
+          else
+            echo "::error::no pinned behavioral extension for linux_amd64; this release embeds it or does not ship"
+            exit 1
+          fi
+
+      - name: Build release binary
+        run: |
+          cargo build \
+            --release \
+            --locked \
+            --target x86_64-unknown-linux-gnu \
+            --features analytics \
+            --bin birdnet-behavior
+
+      - name: Strip debug symbols
+        shell: bash
+        run: strip target/x86_64-unknown-linux-gnu/release/birdnet-behavior
+
+      - name: Download rendered operator manual
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-manual
+          path: help-manual
+
+      - name: Stage archive contents
+        shell: bash
+        run: |
+          set -euo pipefail
+          VERSION="${{ needs.validate.outputs.version }}"
+          NAME="birdnet-behavior-${VERSION}-x86_64-unknown-linux-gnu"
+          STAGE="staging/${NAME}"
+
+          mkdir -p "$STAGE"
+          cp target/x86_64-unknown-linux-gnu/release/birdnet-behavior "$STAGE/"
+          cp README.md LICENSE LICENSE-UPSTREAM NOTICE THIRD_PARTY_LICENSES.txt CHANGELOG.md install.sh uninstall.sh "$STAGE/"
+
+          if [ ! -f help-manual/index.html ]; then
+            echo "::error::Pre-rendered operator manual missing (help-manual/index.html not found)"
+            exit 1
+          fi
+          cp -a help-manual "$STAGE/help"
+          echo "::group::Staged operator manual"
+          du -sh "$STAGE/help" || true
+          echo "::endgroup::"
+
+          echo "NAME=${NAME}" >> "$GITHUB_ENV"
+          echo "STAGE=${STAGE}" >> "$GITHUB_ENV"
+
+      - name: Create tar.gz archive
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          tar -C staging -czf "dist/${NAME}.tar.gz" "${NAME}"
+
+          echo "::group::Archive contents"
+          tar -tzf "dist/${NAME}.tar.gz"
+          echo "::endgroup::"
+
+          echo "::group::Archive size"
+          ls -lh "dist/${NAME}.tar.gz"
+          echo "::endgroup::"
+
+      - name: Upload build artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: build-x86_64-unknown-linux-gnu
+          path: dist/${{ env.NAME }}.tar.gz
+          retention-days: 1
+          if-no-files-found: error
+
+# ── Job 3b: Cross-compile remaining release targets (aarch64 Linux & macOS) ──
   #
   # Toolchain note: we build with Ubuntu 24.04's native GCC 13 cross toolchain
-  # (aarch64) / native compiler (x86_64) rather than cargo-zigbuild.  Zig's
-  # `-lstdc++` does not provide the full GNU libstdc++ cxx11-ABI symbol set
-  # that the pyke.io prebuilt ONNX Runtime archives reference (std::__cxx11::
-  # basic_istringstream, std::__cxx11::basic_ofstream, std::codecvt_utf8, etc.),
-  # and the pyke binaries also require glibc >= 2.38 for `__isoc23_strtol`.
-  # Ubuntu 24.04 ships glibc 2.39 + GCC 13, which is exactly what pyke builds
-  # against, so the symbols resolve cleanly.  See commit 1b80c41 for the same
-  # diagnosis in the Docker pipeline.
+  # (aarch64) rather than cargo-zigbuild.  Zig's `-lstdc++` does not provide
+  # the full GNU libstdc++ cxx11-ABI symbol set that the pyke.io prebuilt ONNX
+  # Runtime archives reference (std::__cxx11::basic_istringstream,
+  # std::__cxx11::basic_ofstream, std::codecvt_utf8, etc.), and the pyke
+  # binaries also require glibc >= 2.38 for `__isoc23_strtol`. Ubuntu 24.04
+  # ships glibc 2.39 + GCC 13, which is exactly what pyke builds against, so
+  # the symbols resolve cleanly.  See commit 1b80c41 for the same diagnosis in
+  # the Docker pipeline.
   #
   # Consequence: release binaries require glibc >= 2.39 at runtime.  Raspberry
   # Pi OS Bookworm (glibc 2.36) is not supported; users must run Pi OS Trixie.
   build:
     name: Build ${{ matrix.target }}
-    needs: [validate, ci]
+    needs: [validate, manual]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 120  # observed 20m31s
     strategy:
@@ -456,10 +686,6 @@ jobs:
           - target: aarch64-unknown-linux-gnu
             os: ubuntu-24.04
             cross: true
-          # Standard 64-bit Linux (x86_64)
-          - target: x86_64-unknown-linux-gnu
-            os: ubuntu-24.04
-            cross: false
           # macOS on Apple Silicon (M-series). The macos-15 runner is arm64
           # (`macos-15-intel` is the x64 one), so ort-sys downloads the
           # aarch64-apple-darwin ONNX Runtime prebuilt and audio capture works
@@ -477,9 +703,10 @@ jobs:
           # would add ~30 min of CI time per release.  Pi 3 / Pi Zero 2W
           # users should build from source or run the 64-bit Pi OS.
     env:
+      # The operator manual is rendered and PNG-compressed once in `manual`.
+      BNB_SKIP_DOCS: "1"
       # Use the GNU cross toolchain from apt for aarch64 rather than Rust's
-      # default `cc` fallback.  These env vars are only consumed by the
-      # aarch64 build; on the x86_64 job they are harmless no-ops.
+      # default `cc` fallback.  On macOS these are harmless no-ops.
       CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: aarch64-linux-gnu-gcc
       CC_aarch64_unknown_linux_gnu: aarch64-linux-gnu-gcc
       CXX_aarch64_unknown_linux_gnu: aarch64-linux-gnu-g++
@@ -497,14 +724,10 @@ jobs:
       - name: Install native build dependencies (Linux)
         if: runner.os == 'Linux'
         # cmake + a host C++ compiler are required to compile the bundled
-        # libduckdb (the `analytics` feature) from source. GitHub's ubuntu-24.04
-        # image ships build-essential, but install cmake explicitly so the build
-        # doesn't silently depend on the runner image's default package set.
-        # imagemagick + pngquant downscale the operator-manual screenshots staged
-        # into the tarball (best-effort; the source/Pages copy stays full-res).
+        # libduckdb (the `analytics` feature) from source.
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends cmake g++ imagemagick pngquant
+          sudo apt-get install -y --no-install-recommends cmake g++
 
       - name: Install native build dependencies (macOS)
         if: runner.os == 'macOS'
@@ -536,9 +759,13 @@ jobs:
             binutils-aarch64-linux-gnu
 
       - name: Cache Cargo
+        # Saved only on main (dry runs warm the cache for tag pushes; tag refs
+        # are isolated in GitHub Actions cache scoping and would be write-only).
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           shared-key: release-build-${{ matrix.target }}
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+          cache-bin: false
 
       - name: Clean incomplete cached DuckDB source unpacks
         run: bash tools/ci/clean-duckdb-sources.sh
@@ -618,9 +845,16 @@ jobs:
             strip "$BIN"
           fi
 
+      - name: Download rendered operator manual
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-manual
+          path: help-manual
+
       - name: Stage archive contents
         shell: bash
         run: |
+          set -euo pipefail
           VERSION="${{ needs.validate.outputs.version }}"
           NAME="birdnet-behavior-${VERSION}-${{ matrix.target }}"
           STAGE="staging/${NAME}"
@@ -629,25 +863,16 @@ jobs:
           cp "target/${{ matrix.target }}/release/birdnet-behavior" "$STAGE/"
           cp README.md LICENSE LICENSE-UPSTREAM NOTICE THIRD_PARTY_LICENSES.txt CHANGELOG.md install.sh uninstall.sh "$STAGE/"
 
-          # Bundle the rendered operator manual so install.sh can serve it at
-          # /help/* fully offline (build.rs rendered it into
-          # docs/book/_generated/html during the cargo build above). Downscale
-          # the screenshots best-effort to keep the tarball lean — the committed
-          # source, and therefore the GitHub Pages site, stays full-res.
-          if [ -d docs/book/_generated/html ]; then
-            cp -a docs/book/_generated/html "$STAGE/help"
-            if command -v mogrify >/dev/null 2>&1 && command -v pngquant >/dev/null 2>&1; then
-              find "$STAGE/help/images" -type f -name '*.png' -print0 \
-                | xargs -0 -r mogrify -resize '1000x>' -strip || true
-              find "$STAGE/help/images" -type f -name '*.png' -print0 \
-                | xargs -0 -r pngquant --force --skip-if-larger --quality=65-90 --ext .png || true
-            fi
-            echo "::group::Staged operator manual"
-            du -sh "$STAGE/help" || true
-            echo "::endgroup::"
-          else
-            echo "::warning::docs/book/_generated/html not found — tarball ships without /help docs"
+          # Bundle the pre-rendered, PNG-compressed operator manual from `manual`
+          # so every target (including macOS) ships the exact same compact /help tree.
+          if [ ! -f help-manual/index.html ]; then
+            echo "::error::Pre-rendered operator manual missing (help-manual/index.html not found)"
+            exit 1
           fi
+          cp -a help-manual "$STAGE/help"
+          echo "::group::Staged operator manual"
+          du -sh "$STAGE/help" || true
+          echo "::endgroup::"
 
           echo "NAME=${NAME}" >> "$GITHUB_ENV"
           echo "STAGE=${STAGE}" >> "$GITHUB_ENV"
@@ -655,6 +880,7 @@ jobs:
       - name: Create tar.gz archive
         shell: bash
         run: |
+          set -euo pipefail
           mkdir -p dist
           tar -C staging -czf "dist/${NAME}.tar.gz" "${NAME}"
 
@@ -666,33 +892,18 @@ jobs:
           ls -lh "dist/${NAME}.tar.gz"
           echo "::endgroup::"
 
-      - name: Generate SHA-256 checksum
-        shell: bash
-        working-directory: dist
-        run: |
-          # macOS runners ship `shasum`, not GNU coreutils' `sha256sum`. Both
-          # emit the same "<hash>  <file>" format, so the sidecar is identical
-          # regardless of which produced it and `sha256sum -c` verifies either.
-          if command -v sha256sum >/dev/null 2>&1; then
-            sha256sum "${NAME}.tar.gz" | tee "${NAME}.tar.gz.sha256"
-          else
-            shasum -a 256 "${NAME}.tar.gz" | tee "${NAME}.tar.gz.sha256"
-          fi
-
       - name: Upload build artifact
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: build-${{ matrix.target }}
-          path: |
-            dist/${{ env.NAME }}.tar.gz
-            dist/${{ env.NAME }}.tar.gz.sha256
-          retention-days: 7
+          path: dist/${{ env.NAME }}.tar.gz
+          retention-days: 1
           if-no-files-found: error
 
 # ── Job 4: Aggregate artifacts, checksum, SBOM, and SLSA attestation ─────────
   package:
     name: Package and attest
-    needs: [validate, build]
+    needs: [validate, ci, build-x86_64, build]
     runs-on: ubuntu-24.04
     timeout-minutes: 45  # observed 30s
     permissions:
@@ -719,8 +930,7 @@ jobs:
         shell: bash
         run: |
           mkdir -p release
-          find raw -type f \( -name '*.tar.gz' -o -name '*.tar.gz.sha256' \) \
-            -exec cp -v {} release/ \;
+          find raw -type f -name '*.tar.gz' -exec cp -v {} release/ \;
           cp install.sh uninstall.sh release/
 
           echo "::group::Release artifacts"
@@ -803,10 +1013,6 @@ jobs:
           cat SHA256SUMS
           echo "::endgroup::"
 
-          # Remove the per-archive .sha256 sidecars now that SHA256SUMS is
-          # the canonical checksum file.
-          rm -f ./*.tar.gz.sha256
-
       # SLSA Level 2 build provenance — signs every release archive with a
       # workflow-scoped OIDC token. End users verify with:
       #   gh attestation verify --repo tomtom215/BirdNet-Behavior <archive>
@@ -835,7 +1041,7 @@ jobs:
         with:
           name: release-artifacts
           path: release/
-          retention-days: 90
+          retention-days: 5
           if-no-files-found: error
 
 # ── Job 4b: Upgrade the last releases to this one, and roll back ─────────────
@@ -863,7 +1069,7 @@ jobs:
 
   upgrade:
     name: Upgrade from v${{ matrix.prev }}
-    needs: [validate, build, upgrade-sources]
+    needs: [validate, build-x86_64, upgrade-sources]
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     strategy:
@@ -898,7 +1104,7 @@ jobs:
 # ── Job 5: Create or update the GitHub Release ───────────────────────────────
   github-release:
     name: Publish GitHub Release
-    needs: [validate, package, upgrade]
+    needs: [validate, ci, package, upgrade]
     # Tag pushes publish; workflow_dispatch runs are dry runs that stop after
     # `package` (build + SBOM + SLSA attestation all still run and are verified).
     if: github.event_name == 'push'
@@ -1140,6 +1346,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         shell: bash
         run: |
+          set -euo pipefail
           VERSION="${{ needs.validate.outputs.version }}"
           IS_PRE="${{ needs.validate.outputs.is_prerelease }}"
           TAG="v${VERSION}"
@@ -1151,35 +1358,32 @@ jobs:
             PRE_FLAG=(--prerelease)
           fi
 
-          # Idempotent: if a release already exists for this tag (created by
-          # an earlier workflow run or by a human via the web UI), update it
-          # in place rather than failing.
-          # Glob SBOM uploads through `compgen` so the workflow keeps
-          # working when the SBOM step hasn't produced anything (e.g.
-          # during a manual rerun with only the github-release job
-          # re-run). The two CycloneDX flavours (JSON + XML) are both
-          # uploaded so consumers can pick whichever their tooling
-          # natively understands.
+          # Collect CycloneDX SBOMs (JSON + XML) if present so consumers can
+          # pick whichever their tooling natively understands.
           SBOM_ASSETS=()
           for f in release/*.cdx.json release/*.cdx.xml; do
             [[ -e "$f" ]] && SBOM_ASSETS+=("$f")
           done
 
-          # Assets first, notes last. v0.16.0 published with zero binaries
-          # because `gh release edit` 422'd on an oversized body and `-e`
-          # killed this script before `gh release upload` ran. The binaries
-          # are what `install.sh` resolves and downloads; the notes are
-          # prose. In this order a notes problem can never again cost the
-          # release its assets.
+          # Atomic draft-then-publish:
+          #   1. Create as a DRAFT with the size-checked final notes (or reuse
+          #      an existing release on an idempotent rerun), so neither
+          #      `/releases/latest` nor watchers ever see an asset-less release
+          #      or placeholder notes while uploads are in flight.
+          #   2. Upload every asset with --clobber into the draft. If any upload
+          #      fails, the release remains a draft and `/releases/latest` keeps
+          #      serving the previous release cleanly.
+          #   3. Publish atomically with `--draft=false` once all assets and
+          #      final notes are verified in place.
           if gh release view "$TAG" >/dev/null 2>&1; then
             echo "::warning::Release ${TAG} already exists — updating in place."
           else
-            # Created with a placeholder body, not the real notes, so the
-            # upload below stays reachable even if the notes are unusable.
             gh release create "$TAG" \
+              --draft \
+              --verify-tag \
               "${PRE_FLAG[@]}" \
               --title "$TITLE" \
-              --notes "Publishing ${TAG}…"
+              --notes-file final_notes.md
           fi
 
           gh release upload "$TAG" \
@@ -1189,19 +1393,13 @@ jobs:
             release/install.sh \
             release/uninstall.sh \
             "${SBOM_ASSETS[@]}"
-          echo "::notice::Assets attached to $RELEASE_URL"
+          echo "::notice::Assets attached to draft $RELEASE_URL"
 
-          # A failure here leaves a fully usable release — every download
-          # link works — so it is reported loudly and fails the job, but
-          # only after the binaries are up.
-          NOTES_OK=true
-          if ! gh release edit "$TAG" \
-                 "${PRE_FLAG[@]}" \
-                 --title "$TITLE" \
-                 --notes-file final_notes.md; then
-            NOTES_OK=false
-            echo "::error::Assets are attached to ${RELEASE_URL}, but the release notes could not be applied. Downloads work; the body needs fixing by hand."
-          fi
+          gh release edit "$TAG" \
+            --draft=false \
+            "${PRE_FLAG[@]}" \
+            --title "$TITLE" \
+            --notes-file final_notes.md
           echo "::notice::Published $RELEASE_URL"
 
           {
@@ -1219,10 +1417,6 @@ jobs:
             ls -lh release/
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
-
-          if [[ "$NOTES_OK" != "true" ]]; then
-            exit 1
-          fi
 
 # ── Job 6: Prove the published Release is actually usable ────────────────────
 #

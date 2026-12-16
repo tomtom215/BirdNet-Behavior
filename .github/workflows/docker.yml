@@ -90,6 +90,9 @@ permissions:
 env:
   REGISTRY: ghcr.io
   IMAGE_NAME: ${{ github.repository_owner }}/birdnet-behavior
+  # Suppress BuildKit's automatic 90-day *.dockerbuild artifact uploads (hundreds
+  # of artifacts accumulated in Actions storage); job summaries stay enabled.
+  DOCKER_BUILD_RECORD_UPLOAD: "false"
 
 jobs:
   # ---------------------------------------------------------------------------
@@ -198,11 +201,11 @@ jobs:
             BEHAVIORAL_EXTENSION_TARGET=linux_${{ matrix.platform.arch }}
           labels: ${{ steps.meta.outputs.labels }}
           # Per-arch cache scope keeps the two platforms' caches from colliding.
-          # Only push/release builds write `mode=max` back to the GHA cache so
-          # PR builds reuse main's warm builder layers without thrashing the
-          # 10 GiB repo cache quota.
+          # Only pushes to main write `mode=max` back to the GHA cache so PR
+          # builds and tag pushes reuse main's warm builder layers without
+          # writing unreachable branch/tag copies into the 10 GiB cache quota.
           cache-from: type=gha,scope=${{ matrix.platform.arch }}
-          cache-to:   type=gha,mode=max,scope=${{ matrix.platform.arch }}
+          cache-to:   ${{ github.ref == 'refs/heads/main' && format('type=gha,mode=max,scope={0}', matrix.platform.arch) || '' }}
           provenance: true
           sbom:       true
           # Push as a digest-only image (no tags).  The merge job consumes

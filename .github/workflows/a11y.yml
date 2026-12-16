@@ -23,13 +23,14 @@ on:
       - "crates/birdnet-web/**"
       - "tools/visual-qa/**"
       - ".github/workflows/a11y.yml"
+  workflow_dispatch:
 
 permissions:
   contents: read
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  group: "${{ github.workflow }}-${{ (github.event_name == 'push' || github.event_name == 'pull_request') && github.ref || github.event_name }}"
+  cancel-in-progress: ${{ github.event_name == 'push' || github.event_name == 'pull_request' }}
 
 env:
   CARGO_TERM_COLOR: always
@@ -66,9 +67,14 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends cmake g++ mold
       - name: Cache Cargo
+        # Restores main's shared debug+analytics cache read-only (populated by
+        # ci.yml::test with matching toolchain, mold RUSTFLAGS, and bundled
+        # DuckDB features) instead of maintaining a duplicate ~600 MiB bucket.
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          shared-key: ci-a11y
+          shared-key: ci-debug-analytics
+          save-if: false
+          cache-bin: false
       - name: Cache ONNX Runtime prebuilt binaries
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
@@ -263,12 +269,25 @@ jobs:
           STRICT: "1"
           OUT: shots
         run: node qa.mjs
-      - name: Upload screenshots + report
-        if: always()
+      - name: Upload screenshots + report (on failure or manual dispatch)
+        # Full PNG screenshots are ~132 MiB/run. Uploading them unconditionally
+        # with GitHub's 90-day default retention accounted for >10 GiB of
+        # Actions storage; keep the full visual dump for failures (and on-demand
+        # manual dispatches) and upload only the tiny JSON report on green runs.
+        if: ${{ failure() || (!cancelled() && github.event_name == 'workflow_dispatch') }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: visual-qa-shots
           path: tools/visual-qa/shots/
+          retention-days: 5
+          if-no-files-found: ignore
+      - name: Upload visual-QA JSON report
+        if: success() && github.event_name != 'workflow_dispatch'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: visual-qa-report
+          path: tools/visual-qa/shots/report.json
+          retention-days: 5
           if-no-files-found: ignore
       - name: Stop screenshot server
         if: always()
