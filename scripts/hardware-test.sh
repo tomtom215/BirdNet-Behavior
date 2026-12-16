@@ -725,7 +725,7 @@ phase_detect() {
       if grep -q 'Pica pica' < <(curl -sf "${BASE}/api/v2/detections?limit=5" 2>/dev/null); then
         record PASS detect.inference \
           "Eurasian Magpie (Pica pica) stored from the injected recording (${before} → ${after})" \
-          "Real inference ran on this board against the 11k-species model, and the row reached SQLite."
+          "Real inference ran on this board against the installed classifier, and the row reached SQLite."
       else
         record FAIL detect.inference \
           "detections rose ${before} → ${after} but no Pica pica among the newest rows" \

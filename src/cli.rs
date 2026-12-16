@@ -805,7 +805,8 @@ pub struct Cli {
 
     /// Non-bird label names the noise filter watches, comma-separated.
     ///
-    /// Defaults to `Dog`. Other classes in the label set are `Siren`,
+    /// Defaults to `Dog,Canis familiaris` (covering both BirdNET V2.4 and
+    /// BirdNET+ V3.0.1). Other classes in the label set are `Siren`,
     /// `Engine`, `Power tools`, `Fireworks`, `Gun`, `Environmental` and
     /// `Noise` — the last two score highly on ordinary quiet recordings, so
     /// watching them will suppress a great deal. Names are matched exactly

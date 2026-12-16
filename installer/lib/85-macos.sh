@@ -241,7 +241,7 @@ macos_verify_archive_sha256() { # $1=version  $2=asset  $3=workdir
     fi
 
     sums_line="$(awk -v want="${asset}" '
-        { name = $2; sub(/^\*/, "", name); sub(/^.*\//, "", name)
+        { name = $2; sub(/\r$/, "", name); sub(/^\*/, "", name); sub(/^.*\//, "", name)
           if (name == want) printf "%s  %s\n", $1, name }
     ' "${workdir}/SHA256SUMS")"
 
@@ -293,7 +293,7 @@ macos_install() {
         url="https://github.com/${REPO}/releases/download/v${version}/${asset}"
     fi
 
-    if [ -n "${version}" ] && curl -fsIL "${url}" >/dev/null 2>&1; then
+    if [ -n "${version}" ] && curl "${CURL_HTTPS_ONLY[@]}" -fsIL "${url}" >/dev/null 2>&1; then
         info "Downloading prebuilt macOS binary (v${version})…"
         tmp="$(mktemp -d)"
         track_tmpdir "${tmp}"

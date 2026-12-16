@@ -221,7 +221,6 @@ select_classifier() {
                 "${V3_PREVIEW3_MODEL_FILE}" | *"/${V3_PREVIEW3_MODEL_FILE}")
                     CLASSIFIER="birdnet-v3"
                     how="model-v3-preview3"
-                    PREVIEW3_MODEL_EXPLICIT=1
                     ;;
                 *)
                     CLASSIFIER="birdnet-v3"
@@ -243,6 +242,15 @@ select_classifier() {
         CLASSIFIER="birdnet-v3"
         how="default"
     fi
+
+    # Detect explicit V3.0-preview3 BIRDNET_MODEL even when BIRDNET_CLASSIFIER
+    # is also set, so an 11K preview3 model is never paired with 12K V3.0.1
+    # labels.
+    case "${BIRDNET_MODEL:-}" in
+        "${V3_PREVIEW3_MODEL_FILE}" | *"/${V3_PREVIEW3_MODEL_FILE}")
+            PREVIEW3_MODEL_EXPLICIT=1
+            ;;
+    esac
 
     case "$CLASSIFIER" in
         "${V24_MODEL_ID}")
@@ -326,11 +334,11 @@ GEOMODEL_USER_SET=0
 [ -n "${BIRDNET_METADATA_MODEL:-}" ] && GEOMODEL_USER_SET=1
 
 # Preserve pre-v0.20.0 V3.0-preview3 volumes in place and pair an explicit
-# preview3 BIRDNET_MODEL with its own preview3 labels (never mis-pairing an
-# 11K preview3 model with V3.0.1's 12K labels CSV).
+# preview3 BIRDNET_MODEL with its own preview3 labels (never silently falling
+# back to V3.0.1's 12K labels CSV for an 11K preview3 model).
 if [ "${PREVIEW3_PRESERVED}" = "1" ]; then
     BIRDNET_MODEL="${MODEL_DIR}/${V3_PREVIEW3_MODEL_FILE}"
-    if [ "${LABELS_USER_SET}" = "0" ] && [ -f "${MODEL_DIR}/${V3_PREVIEW3_LABELS_FILE}" ]; then
+    if [ "${LABELS_USER_SET}" = "0" ]; then
         BIRDNET_LABELS="${MODEL_DIR}/${V3_PREVIEW3_LABELS_FILE}"
     fi
 elif [ "${PREVIEW3_MODEL_EXPLICIT}" = "1" ] && [ "${LABELS_USER_SET}" = "0" ]; then
@@ -339,10 +347,13 @@ elif [ "${PREVIEW3_MODEL_EXPLICIT}" = "1" ] && [ "${LABELS_USER_SET}" = "0" ]; t
         BIRDNET_LABELS="${p3_dir}/${V3_PREVIEW3_LABELS_FILE}"
     elif [ -f "${MODEL_DIR}/${V3_PREVIEW3_LABELS_FILE}" ]; then
         BIRDNET_LABELS="${MODEL_DIR}/${V3_PREVIEW3_LABELS_FILE}"
+    else
+        BIRDNET_LABELS="${p3_dir}/${V3_PREVIEW3_LABELS_FILE}"
     fi
 fi
 
-if { [ "${PREVIEW3_PRESERVED}" = "1" ] || [ "${PREVIEW3_MODEL_EXPLICIT}" = "1" ]; } \
+if [ "${CLASSIFIER}" = "${V3_MODEL_ID}" ] \
+    && { [ "${PREVIEW3_PRESERVED}" = "1" ] || [ "${PREVIEW3_MODEL_EXPLICIT}" = "1" ]; } \
     && [ "${GEOMODEL_USER_SET}" = "0" ] \
     && [ -f "${MODEL_DIR}/${V3_PREVIEW3_GEOMODEL_FILE}" ] \
     && [ -f "${MODEL_DIR}/${V3_PREVIEW3_GEOMODEL_LABELS_FILE}" ]; then

@@ -327,7 +327,7 @@ jobs:
     name: CI gate — ${{ matrix.name }}
     needs: validate
     runs-on: ubuntu-24.04
-    timeout-minutes: 60  # observed 14m03s
+    timeout-minutes: 60  # observed 21m08s
     strategy:
       fail-fast: true
       matrix:

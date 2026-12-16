@@ -66,7 +66,7 @@ jobs:
   candidate:
     name: Build the candidate tarball
     runs-on: ubuntu-24.04
-    timeout-minutes: 90  # observed 8m58s
+    timeout-minutes: 90  # observed 16m20s
     outputs:
       version: ${{ steps.pkg.outputs.version }}
       prev: ${{ steps.sources.outputs.prev }}

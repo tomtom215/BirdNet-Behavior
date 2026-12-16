@@ -7,7 +7,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-## [0.20.0] - 2026-12-15
+## [0.20.0] - 2026-12-16
 
 > **Downgrade / Rollback Note (`<= v0.19.0`):** Upgrading from `v0.19.0` or earlier is forward-compatible in place,
 > but rolling back to `<= v0.19.0` after `v0.20.0` has opened your databases is **not** a binary-only swap:
@@ -461,10 +461,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     downstream `on: release: published` triggers; added Incident 13 guard in `scripts/check-ci-config.py`.
   - Preserved existing `v0.17.1`–`v0.19.0` BirdNET+ V3.0-preview3 Docker volumes (`BirdNET+_V3.0-preview3_Global_11K_FP32.onnx`,
     `_Labels.csv`, and Geomodel V3.0.2) in `docker/entrypoint.sh` without silently downloading or orphaning 541 MB,
-    and ensured explicit `BIRDNET_MODEL=...preview3...` resolves its preview3 labels CSV.
-  - Corrected commented `PRIVACY_THRESHOLD=0.25` → `0.04` and swept stale V2.4-default / V3.0-preview guidance across
-    `README.md`, `CITATION.cff`, `RELEASING.md`, `STABILITY.md`, `Dockerfile`, `docker-compose*.yml`, `.env.example`,
-    `quickstart.sh`, `install.sh`, `src/cli.rs` (`cli-help.txt`), and 20 `docs/book/` pages.
+    and ensured explicit `BIRDNET_MODEL=...preview3...` (even alongside `BIRDNET_CLASSIFIER` or missing preview3
+    labels) never mis-pairs with V3.0.1's 12K labels CSV.
+  - Corrected commented `PRIVACY_THRESHOLD=0.25` → `0.04` and swept stale V2.4-default / V3.0-preview, `SENSITIVITY`,
+    `NOISE_CLASSES` (`Dog,Canis familiaris`), and BirdWeather `algorithm` guidance across `README.md`, `CITATION.cff`,
+    `RELEASING.md`, `STABILITY.md`, `Dockerfile`, `docker-compose*.yml`, `.env.example`, `quickstart.sh`, `install.sh`,
+    `src/cli.rs` (`cli-help.txt`), and `docs/book/`.
   - Removed hardcoded `BNB_STATION_LAT=0.0` / `BNB_STATION_LON=0.0` from the macOS LaunchAgent plist (which overrode
     `birdnet.conf` to Null Island) and added `SHA256SUMS` verification for macOS release tarballs in `installer/lib/85-macos.sh`.
   - Mirrored `POST /admin/species/manage/detections` to `AnalyticsDb` (preserving locked rows in both stores),

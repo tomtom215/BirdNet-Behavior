@@ -342,6 +342,31 @@ run_entrypoint "${vol}" BIRDNET_SKIP_MODEL_DOWNLOAD=1; rc=$?
     && pass "BIRDNET_SKIP_MODEL_DOWNLOAD=1 on a preview3 volume preserves preview3 model, labels, and geomodel" \
     || fail "preview3-skip: rc=${rc} model='$(denv BIRDNET_MODEL)' labels='$(denv BIRDNET_LABELS)' meta='$(denv BIRDNET_METADATA_MODEL)'"
 
+echo "=== 2h. explicit BIRDNET_CLASSIFIER=birdnet-v3 + BIRDNET_MODEL=...preview3... resolves preview3 labels and V3.0.2 geomodel ==="
+vol="${WORK}/explicit-v3-plus-preview3"
+preview3_volume "${vol}"
+seed "${vol}" "${V3_LABELS}"
+mkdir -p "${WORK}/custom-p3-combo"
+seed "${WORK}/custom-p3-combo" "${P3_MODEL}" "${P3_LABELS}"
+run_entrypoint "${vol}" BIRDNET_CLASSIFIER=birdnet-v3 BIRDNET_MODEL="${WORK}/custom-p3-combo/${P3_MODEL}"; rc=$?
+[ "${rc}" -eq 0 ] && [ "$(asked)" = "" ] \
+    && [ "$(denv BIRDNET_MODEL)" = "${WORK}/custom-p3-combo/${P3_MODEL}" ] \
+    && [ "$(denv BIRDNET_LABELS)" = "${WORK}/custom-p3-combo/${P3_LABELS}" ] \
+    && [ "$(denv BIRDNET_METADATA_MODEL)" = "${vol}/${P3_GEO_MODEL}" ] \
+    && pass "BIRDNET_CLASSIFIER=birdnet-v3 + explicit preview3 BIRDNET_MODEL resolves adjacent preview3 labels and preserves Geomodel V3.0.2" \
+    || fail "combo preview3: rc=${rc} asked='$(asked)' model='$(denv BIRDNET_MODEL)' labels='$(denv BIRDNET_LABELS)' meta='$(denv BIRDNET_METADATA_MODEL)'"
+
+echo "=== 2i. preview3 model with missing preview3 labels never silently mis-pairs with V3.0.1 12K labels ==="
+vol="${WORK}/preview3-missing-labels"
+seed "${vol}" "${P3_MODEL}" "${V3_LABELS}"
+run_entrypoint "${vol}" BIRDNET_MODEL="${vol}/${P3_MODEL}"; rc=$?
+[ "${rc}" -eq 0 ] \
+    && [ "$(denv BIRDNET_MODEL)" = "${vol}/${P3_MODEL}" ] \
+    && [ "$(denv BIRDNET_LABELS)" = "${vol}/${P3_LABELS}" ] \
+    && grep -q "Labels not found at ${vol}/${P3_LABELS}" "${WORK}/e2e.out" \
+    && pass "explicit preview3 with missing preview3 labels warns instead of pairing with V3.0.1 12K labels" \
+    || fail "missing-p3-labels: rc=${rc} labels='$(denv BIRDNET_LABELS)' out='$(grep -i labels "${WORK}/e2e.out" | tr '\n' ' ')'"
+
 echo "=== 3. BIRDNET_CLASSIFIER=birdnet-v3 on a new volume is V3.0 and its geomodel ==="
 vol="${WORK}/v3-new"
 run_entrypoint "${vol}" BIRDNET_CLASSIFIER=birdnet-v3
