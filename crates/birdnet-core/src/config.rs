@@ -309,10 +309,10 @@ pub const fn default_privacy_threshold_for_v301(is_v301: bool) -> f32 {
 /// `inference::model::logit_slope`).
 ///
 /// Like [`DEFAULT_CONFIDENCE_THRESHOLD`], this is shared by the daemon and the
-/// settings form so they cannot drift. Sensitivity only affects the V2.4 model
-/// path; the bundled BirdNET V3.0 model emits calibrated probabilities and
-/// ignores it, so this default is a no-op there and matters to operators who run
-/// a V2.4 model.
+/// settings form so they cannot drift. BirdNET+ V3.0.1 defaults to
+/// [`DEFAULT_V3_SENSITIVITY`] (`1.0`, calibrated probabilities untouched; other
+/// values apply upstream BirdNET's logit-bias shift), while BirdNET V2.4 keeps
+/// BirdNET-Pi's `1.25` (inverted sigmoid slope).
 pub const DEFAULT_SENSITIVITY: f32 = 1.25;
 
 /// Parsed BirdNET-Pi configuration.

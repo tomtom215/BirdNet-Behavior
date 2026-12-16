@@ -377,13 +377,13 @@ station can be listened to. The id is kept on the detection row
 still goes, without it. Posts are stamped with the station's local time and
 its UTC offset. `algorithm` is sent only for a model BirdWeather has a name
 for (`2p4`, the V2.4 classifier), and the code decides that from the classifier
-file's name without its extension: it recognises `v2.4` / `birdnet-v24` / `birdnet_v24`
-(such as `BirdNET_GLOBAL_6K_V2.4_Model_FP16` or `birdnet-v24.onnx`). BirdNET+ V3.0.1
-(and legacy V3.0-preview3) and Perch v2 are left unnamed
-rather than mislabelled. The file `--install-model birdnet-v24` writes is
-`birdnet-v24.onnx`, whose name does not contain `V2.4`, so by that rule a
-station on the default classifier sends no `algorithm`. That is read from
-`algorithm_for_model` and `model_name_of`, not observed against BirdWeather.
+file's name without its extension: it recognises `v2.4`, `birdnet-v24`, and
+`birdnet_v24` (case-insensitively, so both `BirdNET_GLOBAL_6K_V2.4_Model_FP16`
+and `--install-model birdnet-v24`'s `birdnet-v24.onnx` send `algorithm: "2p4"`).
+BirdNET+ V3.0.1 (the default `birdnet-v3.onnx`), legacy V3.0-preview3, and
+Perch v2 are left unnamed rather than mislabelled, so a station on the default
+classifier sends no `algorithm`. That is read from `algorithm_for_model` and
+`model_name_of`, not observed against BirdWeather.
 
 Uploads are **resilient to a flaky uplink**: a post that fails after its
 in-flight retries is parked in the local database and replayed **oldest-first**

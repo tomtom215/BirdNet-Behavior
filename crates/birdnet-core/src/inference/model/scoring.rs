@@ -11,8 +11,11 @@ use super::InferenceError;
 /// * [`Logit`](Self::Logit): BirdNET V2.4. Trained with a sigmoid and binary
 ///   cross-entropy, one independent yes/no per class, so each class's logit goes
 ///   through a sigmoid of its own, scaled by the `SENSITIVITY` setting.
-/// * [`Probability`](Self::Probability): BirdNET+ V3.0. Already a calibrated
-///   probability in `[0, 1]`; sensitivity does not apply.
+/// * [`Probability`](Self::Probability): BirdNET+ V3.0 / V3.0.1. Already a
+///   calibrated probability in `[0, 1]`; returned verbatim at the default
+///   `SENSITIVITY=1.0`, and shifted in recovered logit space by
+///   `(sensitivity - 1.0) × 10.0` (clamped to `±15`) when `SENSITIVITY != 1.0`
+///   to match upstream `birdnet-team/birdnet`.
 /// * [`Softmax`](Self::Softmax): Perch v2. Its classifier head is trained with a
 ///   **softmax** and cross-entropy over all 14 795 classes ("rather than the more
 ///   traditional sigmoid binary cross-entropy used in multi-label

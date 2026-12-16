@@ -8,8 +8,8 @@ Out of the box BirdNet-Behavior is tuned to be sensible. But every station is di
 
 | Symptom | What's happening | Turn this way |
 |---|---|---|
-| **Too many wrong birds** (false positives) | The model is logging low-quality guesses | *Raise* confidence / (V2.4 only) sensitivity *up* / add a per-species threshold |
-| **Missing birds you can hear** (false negatives) | The bar is too high, or the signal is poor | *Lower* confidence / (V2.4 only) sensitivity *down* / check mic levels first |
+| **Too many wrong birds** (false positives) | The model is logging low-quality guesses | *Raise* confidence / sensitivity *down* on V3.0.1 (*up* on V2.4) / add a per-species threshold |
+| **Missing birds you can hear** (false negatives) | The bar is too high, or the signal is poor | *Lower* confidence / sensitivity *up* on V3.0.1 (*down* on V2.4) / check mic levels first |
 
 If you're getting both at once, it's almost always an **audio** problem (wind, clipping, a bad mic position) — fix that first on the [Audio page](../admin/audio.md) before touching detection settings.
 
@@ -34,14 +34,11 @@ The [Quality dashboard](../admin/settings.md#data-quality) lists your lowest-con
 
 ### 3. Sensitivity
 
-The BirdNET sensitivity parameter (0.5–1.5; also `SENSITIVITY` in `birdnet.conf`), with BirdNET-Pi's meaning. It reshapes the confidence curve of a V2.4 model, whose raw scores are passed through a sigmoid with slope `clamp(2 − sensitivity, 0.5, 1.5)`:
+The BirdNET sensitivity parameter (0.5–1.5; also `SENSITIVITY` in `birdnet.conf`) reshapes scores differently depending on which classifier family you run:
 
-- **Higher (→1.5)** is a *flatter* curve. Every score moves toward 0.5, so at any confidence threshold above 0.5 fewer calls clear the bar, and the confidence you see for a strong call is lower.
-- **Lower (→0.5)** is a *steeper* curve: strong calls score higher and more of them clear the bar.
-- The default, 1.25, is a slope of 0.75: the same figure BirdNET-Pi gives a station with its defaults. A magpie whose raw score is 3.12 reads 91.2 % here and there.
-- Most stations leave this at the default and tune the confidence threshold instead. Reach for sensitivity only when the threshold alone can't find a good balance.
-- It only affects BirdNET V2.4 models; BirdNET+ V3.0.1's scores already come out as calibrated probabilities between 0 and 1, and it ignores `SENSITIVITY`.
-- birdnet-go's setting of the same name is the slope itself (its default, 1.0, is a plain sigmoid). To carry a birdnet-go value across, enter `2 − value`.
+- **BirdNET+ V3.0.1 (default `1.0`):** `1.0` leaves the model's calibrated probabilities completely untouched. Other values apply upstream BirdNET's recovered-logit bias shift (`logit + (sensitivity − 1.0) × 10.0`, clamped to `±15`): **higher (`> 1.0`)** shifts scores upward for *more* detections, and **lower (`< 1.0`)** shifts scores downward for *fewer*.
+- **BirdNET V2.4 (default `1.25`):** follows BirdNET-Pi's inverted sigmoid slope `clamp(2 − sensitivity, 0.5, 1.5)` — the opposite direction above 0.5: **higher (→1.5)** flattens the curve so *fewer* calls clear the bar, and **lower (→0.5)** steepens it so *more* clear the bar. The default, `1.25`, gives slope `0.75` (matching BirdNET-Pi: a magpie with raw logit 3.12 reads 91.2 % here and there). birdnet-go's `sensitivity` is the slope itself (default `1.0`); to carry a birdnet-go value across on V2.4, enter `2 − value`.
+- Most stations leave `SENSITIVITY` at its model-family default (`1.0` on V3.0.1, `1.25` on V2.4) and tune the confidence threshold instead. Reach for sensitivity only when the threshold alone can't find a good balance.
 
 ### 4. Species-frequency (SF) filter
 
@@ -136,8 +133,8 @@ the barking is regular — same dog, same garden, every evening — the phantom
 accumulates until it looks like a resident.
 
 ```text
-BIRDNET_NOISE_THRESHOLD=0.6      # 0 = off; typical 0.5–0.8
-BIRDNET_NOISE_CLASSES=Dog        # unset = Dog; empty = watch nothing
+BIRDNET_NOISE_THRESHOLD=0.6              # 0 = off; typical 0.5–0.8
+# BIRDNET_NOISE_CLASSES=Dog,Canis familiaris  # unset = Dog + Canis familiaris; empty = watch nothing
 ```
 
 When a watched class scores at or above the threshold, every detection in that
