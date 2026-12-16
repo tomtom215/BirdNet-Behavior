@@ -1339,15 +1339,26 @@ mod tests {
         )
         .unwrap();
 
+        // Inspect `/proc/self/fdinfo/*` rather than the global `/proc/locks`:
+        // `/proc/locks` iterates the system-wide lock list in 4 KiB `seq_file`
+        // chunks, so concurrent SQLite processes adding/removing locks can shift
+        // entries across page boundaries and hide our live lock on a single
+        // read. `/proc/self/fdinfo/<fd>` inspects only this process's own open
+        // descriptors (and opens procfs, never `birds.db`, so it cannot cancel
+        // SQLite's POSIX locks).
         let ino = std::fs::metadata(&db).unwrap().ino();
-        let pid = std::process::id();
         let has_db_posix_lock = || {
-            let locks = std::fs::read_to_string("/proc/locks").unwrap();
-            let pid_tok = format!(" {pid} ");
             let ino_tok = format!(":{ino} ");
-            locks
-                .lines()
-                .any(|l| l.contains("POSIX") && l.contains(&pid_tok) && l.contains(&ino_tok))
+            std::fs::read_dir("/proc/self/fdinfo")
+                .unwrap()
+                .flatten()
+                .any(|entry| {
+                    std::fs::read_to_string(entry.path()).is_ok_and(|info| {
+                        info.lines().any(|l| {
+                            l.starts_with("lock:") && l.contains("POSIX") && l.contains(&ino_tok)
+                        })
+                    })
+                })
         };
 
         assert!(
@@ -1372,5 +1383,14 @@ mod tests {
             has_db_posix_lock(),
             "backup_database canceled SQLite's POSIX lock on birds.db!"
         );
+
+        // Counterpart: confirm our `/proc/self/fdinfo` check detects the real
+        // SQLite §2.2.1 failure mode when another fd to `birds.db` is closed.
+        let _ = std::fs::File::open(&db).unwrap();
+        assert!(
+            !has_db_posix_lock(),
+            "counterpart: closing a second fd to birds.db must drop the POSIX lock"
+        );
+        drop(live);
     }
 }
