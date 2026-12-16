@@ -203,23 +203,29 @@ using `github.token` (`GITHUB_TOKEN`), and GitHub Actions suppresses downstream
 ### `release.yml` — binaries, SBOM, attestation, GitHub Release
 
 ```
-validate ─┬─► ci ──► build (matrix) ─┬─► package ───────────────┐
-          │                          │                          ├─► github-release ─► verify-release
-          └─► upgrade-sources ───────┴─► upgrade (one per row) ─┘   (tag push only)   (tag push only)
+validate ─┬─► ci (fmt, clippy, test, doc, msrv; read-only CI caches) ──────────────────┐
+          ├─► manual (render & compress /help once) ─┬─► build-x86_64 ─┬─► upgrade ────┼─► github-release ─► verify-release
+          │                                          │                 ├─► package ────┘   (tag push only)   (tag push only)
+          │                                          └─► build (arm64) ┘
+          └─► upgrade-sources ─────────────────────────────────────────► upgrade
 ```
 
-`github-release` needs `package` **and every `upgrade` row**, so a release that
-cannot be updated to is not published.
+`ci`, `manual` + `build-x86_64` + `build` run in parallel once `validate` passes,
+and `upgrade` starts as soon as `build-x86_64` finishes rather than waiting on
+`aarch64` or macOS. `package` (SLSA attestation) requires `ci` + all builds, and
+`github-release` needs `ci`, `package`, **and every `upgrade` row**, so a release
+that fails quality checks or cannot be updated to is never attested or published.
 
 | Job | Emits |
 |-----|-------|
 | `validate` | Confirms the tag is valid semver (see "Tag form" below the table) and that four files agree with it: `Cargo.toml` `workspace.package.version`, `CITATION.cff` `version` (the step also tells you to bump `date-released`), `crates/birdnet-web/openapi.json` `info.version`, and a non-empty `## [X.Y.Z] - YYYY-MM-DD` section in `CHANGELOG.md` (the heading must carry its date). On a tag push it also requires the tag to be **annotated** (`git tag -a`; a lightweight tag is refused) and its commit to be in the default branch's history. Detects `-pre` suffixes and marks the release as a pre-release. It also checks, before any build starts, that `Cargo.lock` is in step with the manifests (`cargo update --workspace --locked`), that every crate packages for crates.io (`cargo package --workspace --locked --no-verify`) with `LICENSE`, `LICENSE-UPSTREAM` and `NOTICE` in each tarball, and that `THIRD_PARTY_LICENSES.txt` is current. Also reports the `CHANGELOG` section's size and warns, without failing, when it is large enough to be truncated in the Release body. |
-| `ci` | Full quality gate: `fmt`, `clippy -D warnings`, `test`, Rustdoc (`-D warnings`, private intra-doc links), and an MSRV (Rust 1.99) check. |
-| `build` | A release binary per target, built with **`--features analytics`** (DuckDB statically linked in and on by default, in `<database>.duckdb` beside the SQLite file; `--analytics-db ""` turns it off). Stripped, archived as `.tar.gz` with a per-archive SHA-256. |
-| `package` | Combined `SHA256SUMS`; a CycloneDX 1.5 SBOM (JSON + XML); and a **SLSA build-provenance attestation** over the archives, the SBOMs, `install.sh`, `uninstall.sh` and `SHA256SUMS`, signed via GitHub OIDC. |
+| `manual` | Renders the operator manual once with `mdbook` (pinned to match `mdbook-driver` in `Cargo.lock`), link-checks it with `scripts/check-book-links.py`, downscales/compresses its PNG screenshots once (`mogrify` + `pngquant`), and passes the tree to every build target (including macOS) so all tarballs ship identical compact `/help` docs. |
+| `ci` | Full quality gate running in parallel with the release builds (reusing `main`'s CI caches read-only): `fmt`, `clippy -D warnings`, `test` (`cargo nextest` + doctests), Rustdoc (`-D warnings`, private intra-doc links), and an MSRV (Rust 1.99) check. |
+| `build-x86_64` & `build` | A release binary per target (`x86_64-unknown-linux-gnu` in `build-x86_64` so `upgrade` can start immediately; `aarch64-unknown-linux-gnu` and `aarch64-apple-darwin` in `build`), built with **`--features analytics`** (DuckDB statically linked in and on by default, in `<database>.duckdb` beside the SQLite file; `--analytics-db ""` turns it off). Stripped, staged with the pre-rendered `help/` manual, and archived as `.tar.gz`. |
+| `package` | Combined `SHA256SUMS`; a CycloneDX 1.5 SBOM (JSON + XML); and a **SLSA build-provenance attestation** over the archives, the SBOMs, `install.sh`, `uninstall.sh` and `SHA256SUMS`, signed via GitHub OIDC (only after `ci` and all builds succeed). |
 | `upgrade-sources` | Picks the four newest published releases older than this one (`scripts/upgrade-sources.sh`: not drafts, not pre-releases, and only those that carry `install.sh`, `SHA256SUMS` and an x86_64 archive) as the rows of `upgrade`. Fails if there is none. |
-| `upgrade` | One row per release picked (`Upgrade from vA.B.C`, `fail-fast: false` so every row reports): installs that published release under real systemd, records detections, updates in place to **this build's** x86_64 archive, then rolls back with the command the update printed (`installer/test/upgrade-e2e.sh`). 0.17.0 was published without this check and broke stations that updated in place. |
-| `github-release` | Needs `package` and every `upgrade` row. Creates/updates the GitHub Release idempotently, **attaches the archives, `SHA256SUMS`, `install.sh`, `uninstall.sh` and SBOMs first**, then sets the body from the extracted `CHANGELOG` section plus appended install, Docker, verify and (for a stable release) documentation notes, the last linking that version's own manual at `/vX.Y.Z/`. GitHub caps a release body at 125,000 characters, so an oversized section is truncated at a `###` heading boundary and linked to `CHANGELOG.md` for the remainder. The upload deliberately precedes the body edit: in v0.16.0 the order was reversed, a 270,796-character body was rejected with HTTP 422, and `bash -e` killed the step before a single binary was attached. |
+| `upgrade` | One row per release picked (`Upgrade from vA.B.C`, `fail-fast: false` so every row reports): starts as soon as `build-x86_64` completes; installs each published release under real systemd, records detections, updates in place to **this build's** x86_64 archive, then rolls back with the command the update printed (`installer/test/upgrade-e2e.sh`). 0.17.0 was published without this check and broke stations that updated in place. |
+| `github-release` | Needs `ci`, `package`, and every `upgrade` row. Assembles and size-checks the release body from the extracted `CHANGELOG` section plus install, Docker, verify and (for a stable release) documentation notes (linking `/vX.Y.Z/`, truncated at a `###` boundary under GitHub's 125,000-character limit). Creates the GitHub Release as a **draft** (`--draft --verify-tag`) idempotently, uploads all archives, `SHA256SUMS`, `install.sh`, `uninstall.sh` and SBOMs with `--clobber`, and then publishes atomically with `gh release edit --draft=false` so `/releases/latest` and release notifications never observe a release with missing assets or placeholder notes. |
 | `verify-release` | Reads the published Release back and refuses to call it done unless it is usable: not a draft, body not still the pre-upload placeholder, and every file the published `SHA256SUMS` names downloadable **unauthenticated** from the public URL and matching its checksum, and each of them (and `SHA256SUMS`) carrying a valid build-provenance attestation from this repository (`gh attestation verify`). Driven by the manifest, not a hard-coded list, so a new build target is covered as soon as it joins the matrix. |
 
 **Tag form.** A release tag is `vX.Y.Z`, or `vX.Y.Z-<suffix>` for a pre-release.

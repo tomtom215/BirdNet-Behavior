@@ -85,9 +85,13 @@ jobs:
           sudo apt-get install -y --no-install-recommends cmake g++ mold
 
       - name: Cache Cargo
+        # Shared with model-e2e.yml (identical fast-release analytics profile +
+        # mold linker). Saved on main only so PRs reuse main's cache read-only.
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          shared-key: upgrade-candidate
+          shared-key: ci-release-fast
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+          cache-bin: false
 
       - name: Cache ONNX Runtime prebuilt binaries
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -140,7 +144,7 @@ jobs:
         with:
           name: upgrade-candidate
           path: dist/*.tar.gz
-          retention-days: 3
+          retention-days: 1
           if-no-files-found: error
 
   upgrade:

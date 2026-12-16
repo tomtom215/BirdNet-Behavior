@@ -929,14 +929,6 @@ jobs:
           fi
           exit 0
 
-      - name: Upload mutants report
-        if: always() && steps.gate.outputs.run == 'true'
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: mutants-report-${{ matrix.slug }}
-          path: mutants.out
-          retention-days: 14
-
       - name: Summarise mutants
         if: always() && steps.gate.outputs.run == 'true'
         id: summary
@@ -1075,3 +1067,16 @@ jobs:
             echo "::error::$missed mutants survived in ${{ matrix.file }} (limit $limit); tighten the assertions"
             exit 1
           fi
+
+      - name: Upload mutants report
+        # On main pushes and weekly cron (49 shards = ~39 MiB/run), green shards
+        # with 0 missed already record their summary table in GITHUB_STEP_SUMMARY.
+        # Upload full mutants.out only when a shard fails, misses a mutant, or
+        # runs on a PR (where the sticky PR comment links to the artifact).
+        if: ${{ !cancelled() && steps.gate.outputs.run == 'true' && (failure() || steps.summary.outputs.missed != '0' || github.event_name == 'pull_request') }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: mutants-report-${{ matrix.slug }}
+          path: mutants.out
+          retention-days: 5
+          if-no-files-found: ignore
