@@ -360,7 +360,7 @@ jobs:
           fi
 
       - name: Install mdBook
-        uses: taiki-e/install-action@6b1983e84476c97f6b18dcdbcd440e2c7b9cb579 # v2.91.0
+        uses: taiki-e/install-action@f3a5dec8ce3745cc672898b7480dc5425573cb87 # v2.91.8
         with:
           tool: mdbook@${{ env.MDBOOK_VERSION }}
 
@@ -489,7 +489,7 @@ jobs:
 
       - name: Install cargo-nextest
         if: matrix.name == 'test'
-        uses: taiki-e/install-action@6b1983e84476c97f6b18dcdbcd440e2c7b9cb579 # v2.91.0
+        uses: taiki-e/install-action@f3a5dec8ce3745cc672898b7480dc5425573cb87 # v2.91.8
         with:
           tool: cargo-nextest@0.9.152
 
@@ -945,7 +945,7 @@ jobs:
       # version so a transitive bug in the generator can't silently
       # poison the release artifact set.
       - name: Install cargo-cyclonedx
-        uses: taiki-e/install-action@6b1983e84476c97f6b18dcdbcd440e2c7b9cb579 # v2.91.0
+        uses: taiki-e/install-action@f3a5dec8ce3745cc672898b7480dc5425573cb87 # v2.91.8
         with:
           tool: cargo-cyclonedx@0.5.7
 
